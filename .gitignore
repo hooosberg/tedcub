@@ -1,13 +1,12 @@
 node_modules/
 dist/
+data/
 .env
 .env.local
 .DS_Store
-data/
+*.log
 *.db
 *.db-shm
 *.db-wal
-*.dmg
-*.log
 __pycache__/
 *.pyc

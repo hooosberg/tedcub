@@ -1,40 +1,104 @@
-<p align="right"><strong>English</strong> · <a href="./README.zh-CN.md">简体中文</a></p>
+<div align="center">
+  <img src="./docs/assets/tedcub-icon.png" alt="Tedcub App Icon" width="112" height="112" />
+  <h1>Tedcub</h1>
+  <p><strong>Bring-Your-Own-AI, Local-First Desktop Chat OS — The Flagship Reference App of <a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong></p>
+  <p>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/download/v0.1.0/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
+    <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Powered%20by-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
+    <img src="https://img.shields.io/badge/Language-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="Bilingual EN / 中文" />
+  </p>
+  <p>
+    <strong>English</strong> ·
+    <a href="./README.zh-CN.md">简体中文</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest">Download macOS DMG</a> ·
+    <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
+    <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
+  </p>
+</div>
 
-# Tedcub
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/welcome-dark-en.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/welcome-light-en.png" />
+    <img src="./docs/assets/welcome-light-en.png" alt="Tedcub Welcome & 10-Second AI Pairing Screen" width="920" />
+  </picture>
+</p>
 
-**Bring-Your-Own-AI, SOP-native desktop chat OS** powered by [Pi Agent Core](https://github.com/badlogic/pi-mono) and [SOP.md](https://github.com/hooosberg/SOP.md).
-
-Tedcub is intentionally **model-free and local-first**: your chats, segmented long-term memory, contacts, and group workflows stay 100% in local SQLite on your machine, while your existing AI tool acts as both the installer and brain.
+> **Built on [SOP.md](https://github.com/hooosberg/SOP.md)** — While **[SOP.md](https://github.com/hooosberg/SOP.md)** defines the open plain-text workflow contract, bounded time-decaying routing memory (`trails.log`), and resumable execution checkpoints (`run.yaml`), **Tedcub** is its real-world desktop reference implementation: turning multi-agent SOP orchestration, segmented memory, and explicit human approval gates into an everyday chat workbench.
 
 ---
 
-## 10-Second Zero-Friction Setup (For Everyone)
+## Why Tedcub?
 
-1. **Prerequisite**: Have any AI tool on your computer (Antigravity `agy`, Claude Code `claude`, Codex `codex`, OpenCode `opencode`, WorkBuddy, Cursor, Doubao, Qwen, etc.).
-2. **Launch Tedcub**: Open `Tedcub-macOS.dmg`, drag **Tedcub** into **Applications**, and launch it (or run from source).
-3. **Paste One Prompt**: On the welcome screen (supports one-click **EN / 中文** switching), pick the AI tool you already use and click **Copy Prompt**. Paste it into your AI tool — it automatically:
-   - Pairs directly with your local CLI (`agy` / `claude` / `codex` / `opencode`) with zero extra API keys, **or**
+Most AI chat apps lock you into one vendor's model subscription, drown long sessions in context bloat, or hide agent execution inside opaque terminal logs. **Tedcub** flips the model:
+
+| Capability | What Tedcub Does |
+| :--- | :--- |
+| **Zero-Friction 10-Second Setup** | Ships with **no locked-in models**. Pick the AI tool you already use, copy one tailored prompt, and let your external AI pair Tedcub automatically — no manual JSON editing or config forms. |
+| **6-Way Bring-Your-Own-AI Bridge** | Connects natively to local CLIs (**Antigravity `agy`**, **Claude Code `claude`**, **Codex `codex`**, **OpenCode `opencode`**), any **OpenAI-compatible API**, or zero-cost local fallbacks (**ZenGate** / **Ollama**). |
+| **Multi-Agent Group Pipelines** | Spin up reusable AI personas in a group chat, watch real-time execution states on the **Task Mindmap**, pause or interrupt mid-flight, inject corrections, and resume cleanly without restarting from scratch. |
+| **Segmented Memory & Handoff Batons** | Long conversations roll over losslessly into bounded segments with auto-generated handoff batons — keeping KV prefix cache warm while preserving full local SQLite history, search, and Trash recovery. |
+| **SOP.md Native Core** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`) for sparse workflow activation, cross-session `trails.log` pitfall avoidance, and resumable `run.yaml` execution state. |
+| **Local-First Privacy & Permission Gate** | Zero cloud account, zero tracking. Every high-risk file edit or shell command passes through an explicit local authorization gate before execution. |
+
+---
+
+## Visual Tour
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/dmg-installer.png" alt="Tedcub macOS DMG Installer Window" /><br />
+      <sub><strong>1. Clean macOS Installer</strong> — Silver installer disk volume clearly separated from <code>Tedcub.app</code>.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/welcome-prompt-en.png" alt="Tailored AI Setup & Maintenance Prompts" /><br />
+      <sub><strong>2. One-Prompt Setup & Zero-Button Maintenance</strong> — Copy a tailored prompt to pair CLIs, APIs, Ollama, or MCP tools.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 10-Second Quick Start (macOS)
+
+1. **Prerequisite**: Have **Node.js 22+** (Homebrew, `nvm`, `volta`, `fnm`, `mise`, or `asdf`) and any AI tool you already use (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, `WorkBuddy`, `Cursor`, `Doubao`, `Qwen`, etc.).
+2. **Install**: Download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
+3. **Pair in 10 Seconds**: Launch Tedcub (supports one-click **EN / 中文** switching), select your existing AI tool, click **Copy Prompt**, and paste it into that AI tool. It automatically:
+   - Bridges your signed-in local CLI (`agy` / `claude` / `codex` / `opencode`) with **zero extra API keys**, **or**
    - Connects your OpenAI-compatible API, **or**
-   - Sets up **ZenGate** / local Ollama as a zero-cost working fallback when your host AI has no CLI port.
-   - Optionally configures recommended external MCP tools (browser automation, desktop automation, `sop-md`) cleanly outside Tedcub's source tree.
-4. **Maintain via AI**: Switch models, install new MCP tools, or upgrade later using the built-in maintenance prompts in **Settings → Models & Context**.
+   - Configures **ZenGate** or local **Ollama** (loopback endpoints need no API key) as a zero-cost working fallback.
+   - Optionally sets up external MCP tools (`@playwright/mcp`, `sop-md`) cleanly outside Tedcub's source tree.
+4. **Maintain via AI**: Switch models, install new MCP plugins, or check for updates anytime using the one-click maintenance prompts in **Settings → Models & Context**.
 
 ---
 
-## Architecture (Clean Core Trunk)
+## How Tedcub Connects to SOP.md
+
+```mermaid
+flowchart LR
+    U["You (Desktop Chat UI)"] <--> TC["Tedcub Desktop OS<br/>Personas · Group Pipelines · Task Mindmap"]
+    TC <--> SK["SOP.md Protocol Core<br/>github.com/hooosberg/SOP.md<br/>activate · trails.log · run.yaml"]
+    TC <--> PI["Pi Agent Core + Auth Gate<br/>Local SQLite · Segmented Batons · Permissions"]
+    PI <--> AI["Your Existing AI Brain<br/>agy · claude · codex · opencode · API · Ollama · ZenGate"]
+```
+
+### Clean Core Trunk
 
 ```
 packages/
-├── sop-kernel/        # SQLite chat store, segmented memory rollover, contacts & trash, SOP.md kernel
-├── harness-auth/      # Unified tool authorization & approval gate
+├── sop-kernel/        # Local SQLite chat store, segmented memory rollover, contacts & trash, SOP.md kernel
+├── harness-auth/      # Unified local tool authorization & approval gate
 ├── provider-plugins/  # 6-way provider registry (agy / claude / codex / opencode / OpenAI API / ZenGate)
 ├── harness-pi/        # Pi Agent Core runtime, external CLI streaming bridges, watchdog & process guard
 ├── server/            # Local Hono HTTP/SSE server + /api/mcp bridge + /api/setup/diagnostics
 └── web-chat/          # React + Tailwind + Radix UI bilingual desktop interface & AI Setup Prompt
 shells/
-└── macos/             # Native Swift WKWebView thin shell, auto-updater & styled DMG packager
+└── macos/             # Native Swift WKWebView thin shell, auto-updater & silver-disk DMG packager
 vendor/
-└── sop-md/            # Vendored SOP.md core protocol
+└── sop-md/            # Vendored SOP.md core protocol (synced from hooosberg/SOP.md)
 ```
 
 ---
@@ -52,14 +116,15 @@ npm run build:web
 # Start local dev server + web UI
 npm run dev
 
-# Build standalone macOS app & branded DMG installer
+# Build standalone macOS app & branded silver-disk DMG installer
 npm run build:macos:app
 npm run package:macos:dmg
 ```
 
 ---
 
-## License & Acknowledgments
+## Related Ecosystem & License
 
-Released under the [MIT License](./LICENSE).
-See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (including Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, and Lucide).
+- **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
+- **License**: Released under the [MIT License](./LICENSE).
+- **Acknowledgments**: See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, Lucide, and more).
