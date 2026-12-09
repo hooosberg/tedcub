@@ -28,33 +28,6 @@
 
 ---
 
-## 基于 SOP.md 理论打造 · 底层规范与同源实践
-
-**Tedcub** 并非凭空造轮子，而是严格按照 **[SOP.md](https://github.com/hooosberg/SOP.md)** 的纯文本契约与时间衰减长期记忆哲学做出的桌面实战产品。点击下方图标，可查看驱动本项目的理论地基，以及用同一套长期记忆思路打造的兄弟工具：
-
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/SOP.md">
-        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md 图标" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
-      <sub>底层理论地基与开源协议</sub><br /><br />
-      <sub>驱动 Tedcub 内核的纯文本工作流契约、仅追加半衰期避坑路由（<code>trails.log</code>）与跨会话断点规范（<code>run.yaml</code>），附零依赖 CLI 与 MCP 服务。</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/NeedleVox-App">
-        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="轻声说 NeedleVox 图标" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/NeedleVox-App">轻声说 NeedleVox</a></strong><br />
-      <sub>同源实践 · 4.7 MB Mac 离线语音输入</sub><br /><br />
-      <sub>同样基于 <code>SOP.md</code> 长期记忆范式打造的轻量语音工具——用三库分离明文语料与时间衰减分级替代重型本地大模型，仅占 ~20 MB 内存，随时交给外部 AI 进化词库。</sub>
-    </td>
-  </tr>
-</table>
-
----
-
 ## 核心特色
 
 | 核心能力 | Tedcub 解决了什么痛点 |
@@ -146,9 +119,34 @@ npm run package:macos:dmg
 
 ---
 
-## 相关生态与开源协议
+## 基于 SOP.md 理论打造 · 底层规范与同源实践
 
-- **底层协议仓库**：[**SOP.md**](https://github.com/hooosberg/SOP.md) — 为 Tedcub 提供工作流契约、时间衰减避坑路由（`trails.log`）与断点续跑规范的底层开源协议。
-- **同源兄弟应用**：[**轻声说 NeedleVox**](https://github.com/hooosberg/NeedleVox-App) — 基于同一套 `SOP.md` 纯文本时间衰减长期记忆哲学打造的 4.7 MB 原生离线 Mac 语音输入工具。
+**Tedcub** 并非凭空造轮子，而是严格按照 **[SOP.md](https://github.com/hooosberg/SOP.md)** 的纯文本契约与时间衰减长期记忆哲学做出的桌面实战产品。点击下方图标，可查看驱动本项目的理论地基，以及用同一套长期记忆思路打造的兄弟工具：
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://github.com/hooosberg/SOP.md">
+        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md 图标" width="72" height="72" />
+      </a><br />
+      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
+      <sub>底层理论地基与开源协议</sub><br /><br />
+      <sub>驱动 Tedcub 内核的纯文本工作流契约、仅追加半衰期避坑路由（<code>trails.log</code>）与跨会话断点规范（<code>run.yaml</code>），附零依赖 CLI 与 MCP 服务。</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://github.com/hooosberg/NeedleVox-App">
+        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="轻声说 NeedleVox 图标" width="72" height="72" />
+      </a><br />
+      <strong><a href="https://github.com/hooosberg/NeedleVox-App">轻声说 NeedleVox</a></strong><br />
+      <sub>同源实践 · 4.7 MB Mac 离线语音输入</sub><br /><br />
+      <sub>同样基于 <code>SOP.md</code> 长期记忆范式打造的轻量语音工具——用三库分离明文语料与时间衰减分级替代重型本地大模型，仅占 ~20 MB 内存，随时交给外部 AI 进化词库。</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 开源协议与鸣谢
+
 - **开源协议**：本项目采用 [MIT 协议](./LICENSE) 开源。
 - **鸣谢清单**：完整第三方开源组件与许可证请查阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)（包含 Pi Agent Core、SOP.md、DiceBear Pixel Art 像素头像、Hono、React、Radix UI、Tailwind CSS、Lucide 等）。

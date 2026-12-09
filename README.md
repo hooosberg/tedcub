@@ -31,33 +31,6 @@
 
 ---
 
-## Built on SOP.md · Theory & Sibling Practice
-
-Tedcub was built as a hands-on desktop implementation of the **[SOP.md](https://github.com/hooosberg/SOP.md)** long-term memory architecture — proving that inspectable plain-text contracts and bounded time-decaying memory can replace heavy, opaque agent frameworks. Click an icon below to explore the underlying theory or its companion voice app:
-
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/SOP.md">
-        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
-      <sub>Core Theory &amp; Open Protocol</sub><br /><br />
-      <sub>The plain-text workflow contract, append-only half-life routing log (<code>trails.log</code>), and cross-session checkpoint specification (<code>run.yaml</code>) that power Tedcub's core kernel.</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/NeedleVox-App">
-        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="NeedleVox" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/NeedleVox-App">NeedleVox (轻声说)</a></strong><br />
-      <sub>Sibling App · 4.7 MB macOS Offline Voice Input</sub><br /><br />
-      <sub>Another real-world practice of the same <code>SOP.md</code> long-term memory philosophy — using Lazy 3-Corpus plain-text files with hit-decay scoring instead of bloated local LLMs (~20 MB RAM, 100% offline).</sub>
-    </td>
-  </tr>
-</table>
-
----
-
 ## Why Tedcub?
 
 Most AI chat apps lock you into one vendor's model subscription, drown long sessions in context bloat, or hide agent execution inside opaque terminal logs. **Tedcub** flips the model:
@@ -151,9 +124,34 @@ npm run package:macos:dmg
 
 ---
 
-## Related Ecosystem & License
+## Built on SOP.md · Theory & Sibling Practice
 
-- **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
-- **Sibling App**: [**NeedleVox (轻声说)**](https://github.com/hooosberg/NeedleVox-App) — 4.7 MB native macOS offline voice input for Vibe Coding built on the same `SOP.md` plain-text time-decaying long-term memory philosophy.
+Tedcub was built as a hands-on desktop implementation of the **[SOP.md](https://github.com/hooosberg/SOP.md)** long-term memory architecture — proving that inspectable plain-text contracts and bounded time-decaying memory can replace heavy, opaque agent frameworks. Click an icon below to explore the underlying theory or its companion voice app:
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <a href="https://github.com/hooosberg/SOP.md">
+        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md" width="72" height="72" />
+      </a><br />
+      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
+      <sub>Core Theory &amp; Open Protocol</sub><br /><br />
+      <sub>The plain-text workflow contract, append-only half-life routing log (<code>trails.log</code>), and cross-session checkpoint specification (<code>run.yaml</code>) that power Tedcub's core kernel.</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <a href="https://github.com/hooosberg/NeedleVox-App">
+        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="NeedleVox" width="72" height="72" />
+      </a><br />
+      <strong><a href="https://github.com/hooosberg/NeedleVox-App">NeedleVox (轻声说)</a></strong><br />
+      <sub>Sibling App · 4.7 MB macOS Offline Voice Input</sub><br /><br />
+      <sub>Another real-world practice of the same <code>SOP.md</code> long-term memory philosophy — using Lazy 3-Corpus plain-text files with hit-decay scoring instead of bloated local LLMs (~20 MB RAM, 100% offline).</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## License & Acknowledgments
+
 - **License**: Released under the [MIT License](./LICENSE).
 - **Acknowledgments**: See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, Lucide, and more).
