@@ -14,13 +14,16 @@
     <strong>简体中文</strong> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest">下载 macOS 安装包</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
-    <a href="https://github.com/hooosberg/NeedleVox-App">轻声说 NeedleVox</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
   </p>
 </div>
 
 <p align="center">
-  <img src="./docs/assets/welcome-zh-fallback.png" alt="Tedcub 中文一键配对与 ZenGate 保底引导" width="920" />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-squad-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-squad-light.png" />
+    <img src="./docs/assets/hero-squad-light.png" alt="Tedcub 多角色像素头像群聊与实时任务脑图" width="940" />
+  </picture>
 </p>
 
 > **为什么是 [SOP.md](https://github.com/hooosberg/SOP.md) 的参考实例？**
@@ -46,12 +49,22 @@
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="./docs/assets/dmg-installer.png" alt="Tedcub macOS 精装 DMG 安装窗口" /><br />
-      <sub><strong>1. 精装 macOS 安装包</strong> — 银色安装盘图标与 <code>Tedcub.app</code> 本体清晰区分，拖入 Applications 即完成安装。</sub>
+      <img src="./docs/assets/showcase-avatars-sidebar.png" alt="多角色像素头像通讯录与群聊列表" /><br />
+      <sub><strong>1. 缤纷像素小头像搭档与群聊</strong> — 每个人都有专属像素形象，群内临时角色与外层通讯录分层管理不爆炸。</sub>
     </td>
     <td width="50%" align="center">
-      <img src="./docs/assets/welcome-light-en.png" alt="英文冷启动与中英一键切换" /><br />
-      <sub><strong>2. 英文优先 · 中英一键切换</strong> — 实时探测本机已安装 CLI，自动适配 macOS 浅色/深色系统外观。</sub>
+      <img src="./docs/assets/welcome-zh-fallback.png" alt="一键中文切换与 WorkBuddy ZenGate 保底引导" /><br />
+      <sub><strong>2. 10 秒零配置配对（含中文 & ZenGate 保底）</strong> — 无 CLI 端口的宿主机 AI 自动降级 ZenGate 或本地 Ollama 保底。</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="./docs/assets/dmg-installer.png" alt="Tedcub macOS 精装 DMG 安装窗口" /><br />
+      <sub><strong>3. 精装 macOS 银色安装盘</strong> — 安装盘图标与 <code>Tedcub.app</code> 本体清晰区分，拖入 Applications 即完成安装。</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/welcome-prompt-en.png" alt="零按钮后期运维提示词" /><br />
+      <sub><strong>4. 后期零按钮运维</strong> — 换模型、装 MCP 插件、查更新全部复制一段提示词交给外部 AI 自动执行。</sub>
     </td>
   </tr>
 </table>
@@ -119,34 +132,8 @@ npm run package:macos:dmg
 
 ---
 
-## 基于 SOP.md 理论打造 · 底层规范与同源实践
+## 相关生态与开源协议
 
-**Tedcub** 并非凭空造轮子，而是严格按照 **[SOP.md](https://github.com/hooosberg/SOP.md)** 的纯文本契约与时间衰减长期记忆哲学做出的桌面实战产品。点击下方图标，可查看驱动本项目的理论地基，以及用同一套长期记忆思路打造的兄弟工具：
-
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/SOP.md">
-        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md 图标" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
-      <sub>底层理论地基与开源协议</sub><br /><br />
-      <sub>驱动 Tedcub 内核的纯文本工作流契约、仅追加半衰期避坑路由（<code>trails.log</code>）与跨会话断点规范（<code>run.yaml</code>），附零依赖 CLI 与 MCP 服务。</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/NeedleVox-App">
-        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="轻声说 NeedleVox 图标" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/NeedleVox-App">轻声说 NeedleVox</a></strong><br />
-      <sub>同源实践 · 4.7 MB Mac 离线语音输入</sub><br /><br />
-      <sub>同样基于 <code>SOP.md</code> 长期记忆范式打造的轻量语音工具——用三库分离明文语料与时间衰减分级替代重型本地大模型，仅占 ~20 MB 内存，随时交给外部 AI 进化词库。</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## 开源协议与鸣谢
-
+- **底层协议仓库**：[**SOP.md**](https://github.com/hooosberg/SOP.md) — 为 Tedcub 提供工作流契约、时间衰减避坑路由（`trails.log`）与断点续跑规范的底层开源协议。
 - **开源协议**：本项目采用 [MIT 协议](./LICENSE) 开源。
 - **鸣谢清单**：完整第三方开源组件与许可证请查阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)（包含 Pi Agent Core、SOP.md、DiceBear Pixel Art 像素头像、Hono、React、Radix UI、Tailwind CSS、Lucide 等）。

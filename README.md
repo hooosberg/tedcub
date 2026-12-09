@@ -14,16 +14,15 @@
     <a href="./README.zh-CN.md">简体中文</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest">Download macOS DMG</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
-    <a href="https://github.com/hooosberg/NeedleVox-App">NeedleVox</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
   </p>
 </div>
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/welcome-dark-en.png" />
-    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/welcome-light-en.png" />
-    <img src="./docs/assets/welcome-light-en.png" alt="Tedcub Welcome & 10-Second AI Pairing Screen" width="920" />
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hero-squad-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hero-squad-light.png" />
+    <img src="./docs/assets/hero-squad-light.png" alt="Tedcub Multi-Agent Group Chat with Pixel Avatars & Live Task Map" width="940" />
   </picture>
 </p>
 
@@ -51,12 +50,22 @@ Most AI chat apps lock you into one vendor's model subscription, drown long sess
 <table>
   <tr>
     <td width="50%" align="center">
+      <img src="./docs/assets/showcase-avatars-sidebar.png" alt="Multi-Agent Crew & Pixel Avatars Sidebar" /><br />
+      <sub><strong>1. Colorful Pixel-Art AI Crew</strong> — Build reusable partners & multi-agent group chats with DiceBear pixel avatars and clean contact separation.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="./docs/assets/welcome-light-en.png" alt="10-Second Zero-Friction AI Setup" /><br />
+      <sub><strong>2. 10-Second Bring-Your-Own-AI Setup</strong> — Auto-detects local CLIs (<code>agy</code>, <code>claude</code>, <code>codex</code>, <code>opencode</code>) or falls back to Ollama / ZenGate.</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
       <img src="./docs/assets/dmg-installer.png" alt="Tedcub macOS DMG Installer Window" /><br />
-      <sub><strong>1. Clean macOS Installer</strong> — Silver installer disk volume clearly separated from <code>Tedcub.app</code>.</sub>
+      <sub><strong>3. Clean macOS Installer</strong> — Silver installer disk volume clearly separated from <code>Tedcub.app</code>.</sub>
     </td>
     <td width="50%" align="center">
       <img src="./docs/assets/welcome-prompt-en.png" alt="Tailored AI Setup & Maintenance Prompts" /><br />
-      <sub><strong>2. One-Prompt Setup & Zero-Button Maintenance</strong> — Copy a tailored prompt to pair CLIs, APIs, Ollama, or MCP tools.</sub>
+      <sub><strong>4. Zero-Button Maintenance</strong> — Copy one prompt for your external AI to switch models, install MCP tools, or upgrade.</sub>
     </td>
   </tr>
 </table>
@@ -124,34 +133,8 @@ npm run package:macos:dmg
 
 ---
 
-## Built on SOP.md · Theory & Sibling Practice
+## Related Ecosystem & License
 
-Tedcub was built as a hands-on desktop implementation of the **[SOP.md](https://github.com/hooosberg/SOP.md)** long-term memory architecture — proving that inspectable plain-text contracts and bounded time-decaying memory can replace heavy, opaque agent frameworks. Click an icon below to explore the underlying theory or its companion voice app:
-
-<table>
-  <tr>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/SOP.md">
-        <img src="https://raw.githubusercontent.com/hooosberg/SOP.md/main/docs/assets/sop-md-icon.svg" alt="SOP.md" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong><br />
-      <sub>Core Theory &amp; Open Protocol</sub><br /><br />
-      <sub>The plain-text workflow contract, append-only half-life routing log (<code>trails.log</code>), and cross-session checkpoint specification (<code>run.yaml</code>) that power Tedcub's core kernel.</sub>
-    </td>
-    <td width="50%" align="center" valign="top">
-      <a href="https://github.com/hooosberg/NeedleVox-App">
-        <img src="https://raw.githubusercontent.com/hooosberg/NeedleVox-App/main/assets/app-icon.png" alt="NeedleVox" width="72" height="72" />
-      </a><br />
-      <strong><a href="https://github.com/hooosberg/NeedleVox-App">NeedleVox (轻声说)</a></strong><br />
-      <sub>Sibling App · 4.7 MB macOS Offline Voice Input</sub><br /><br />
-      <sub>Another real-world practice of the same <code>SOP.md</code> long-term memory philosophy — using Lazy 3-Corpus plain-text files with hit-decay scoring instead of bloated local LLMs (~20 MB RAM, 100% offline).</sub>
-    </td>
-  </tr>
-</table>
-
----
-
-## License & Acknowledgments
-
+- **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
 - **License**: Released under the [MIT License](./LICENSE).
 - **Acknowledgments**: See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, Lucide, and more).
