@@ -1,0 +1,111 @@
+/**
+ * Layer 1 (UI Layer) Modular Plugin Registry.
+ * Strictly owns presentation-side plugins (right-side preview drawer, squad structure board,
+ * composer triggers, read-only Pi capabilities inspector). Execution tools, MCP, and Skills stay in Layer 2C (harness-pi).
+ */
+
+export type UiPluginId =
+  | "artifact-preview"
+  | "squad-board"
+  | "pi-capabilities"
+  | "persona-mention";
+
+export interface UiPluginDescriptor {
+  id: UiPluginId;
+  name: string;
+  nameZh: string;
+  version: string;
+  layer: "ui-layer";
+  category: "preview" | "inspector" | "composer";
+  description: string;
+  descriptionZh: string;
+  defaultEnabled: boolean;
+}
+
+export const BUILTIN_UI_PLUGINS: UiPluginDescriptor[] = [
+  {
+    id: "squad-board",
+    name: "Squad Delegation & Mindmap Board",
+    nameZh: "分线协作派单与右侧结构看板",
+    version: "1.0.0",
+    layer: "ui-layer",
+    category: "preview",
+    description:
+      "Decoupled multi-agent squad plugin: drafts delegation plans, spawns group workspaces, and visualizes task flow and member memory in the right sidebar.",
+    descriptionZh:
+      "零底层耦合的浅层分线协作插件（可随时关闭卸载）：支持主控角色一键拟定分线班子派单卡、自动拉群注入共享简报，并在右侧栏以单向像素拓扑图透视总主线、分线派单/回执与各角色记忆。",
+    defaultEnabled: true,
+  },
+  {
+    id: "pi-capabilities",
+    name: "Pi Runtime Inspector (MCP / Skills / Tools)",
+    nameZh: "Pi 底层能力透视（MCP / Skills / Tools）",
+    version: "1.0.0",
+    layer: "ui-layer",
+    category: "inspector",
+    description:
+      "Read-only view of built-in tools, local Skills, and MCP servers discovered by Layer 2C (harness-pi).",
+    descriptionZh:
+      "只读透传底层 Layer 2C (harness-pi) 扫描到的内置工具、本地 Skills 与 MCP Servers 状态，UI 层零重复实现。",
+    defaultEnabled: true,
+  },
+  {
+    id: "persona-mention",
+    name: "@ Partner Summary Mention",
+    nameZh: "@ 搭档摘要接入",
+    version: "1.0.0",
+    layer: "ui-layer",
+    category: "composer",
+    description:
+      "Type @ in the composer to reference any partner and inject a lightweight summary of their past context.",
+    descriptionZh:
+      "在输入框键入 @ 唤起最近捏好的搭档列表，选中后在当前对话轻量接入该搭档的历史摘要上下文。",
+    defaultEnabled: true,
+  },
+];
+
+const PLUGIN_STORAGE_KEY = "tedcub_ui_plugins_enabled_v1";
+
+export type UiPluginStateMap = Record<UiPluginId, boolean>;
+
+export function loadUiPluginStates(): UiPluginStateMap {
+  const defaults: UiPluginStateMap = {
+    "artifact-preview": true,
+    "squad-board": true,
+    "pi-capabilities": true,
+    "persona-mention": true,
+  };
+  try {
+    const raw = window.localStorage.getItem(PLUGIN_STORAGE_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw) as Partial<UiPluginStateMap>;
+    return {
+      "artifact-preview":
+        typeof parsed["artifact-preview"] === "boolean"
+          ? parsed["artifact-preview"]
+          : defaults["artifact-preview"],
+      "squad-board":
+        typeof parsed["squad-board"] === "boolean"
+          ? parsed["squad-board"]
+          : defaults["squad-board"],
+      "pi-capabilities":
+        typeof parsed["pi-capabilities"] === "boolean"
+          ? parsed["pi-capabilities"]
+          : defaults["pi-capabilities"],
+      "persona-mention":
+        typeof parsed["persona-mention"] === "boolean"
+          ? parsed["persona-mention"]
+          : defaults["persona-mention"],
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+export function saveUiPluginStates(states: UiPluginStateMap): void {
+  try {
+    window.localStorage.setItem(PLUGIN_STORAGE_KEY, JSON.stringify(states));
+  } catch {
+    // ignore storage errors
+  }
+}

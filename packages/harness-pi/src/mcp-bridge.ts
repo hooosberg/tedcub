@@ -1,0 +1,507 @@
+import type { SopKernel, TrailSign } from "@chat-sop/sop-kernel";
+
+export interface McpJsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+export interface McpHttpResult {
+  status: number;
+  body: Record<string, unknown> | null;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+const SUPPORTED_PROTOCOL_VERSION = "2025-03-26";
+
+export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: "tedcub_query_chat_dataset",
+    description:
+      "Search Tedcub's local SQLite chat archive (chat.db) across ALL rooms/partners by keyword, roomId, or ISO time window (~8ms). Use this instead of scanning disk or external host histories when recalling prior conversations.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Keyword to search across all rooms and partners" },
+        roomId: { type: "string", description: "Optional specific room ID to filter" },
+        since: { type: "string", description: "Optional ISO start timestamp" },
+        until: { type: "string", description: "Optional ISO end timestamp" },
+        limit: { type: "number", description: "Max records to return (default 12, max 30)" },
+      },
+    },
+  },
+  {
+    name: "tedcub_search_chat_history",
+    description:
+      "Search verbatim historical messages inside a specific Tedcub room across all archived segments.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "Search keyword" },
+        roomId: { type: "string", description: "Optional room ID (defaults to active room header)" },
+        limit: { type: "number", description: "Max hits (default 8)" },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "tedcub_get_hot_context",
+    description:
+      "Read the shared cross-client working-focus ledger (hot-context.yaml: active project roots, reusable scripts, recent decisions) plus expanded SOP hub mounts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "tedcub_register_asset",
+    description:
+      "Register an important discovered file, project folder, script, or URL into the current room's assets AND global hot-context.yaml so future chats can jump straight to it.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        label: { type: "string", description: "Short human-readable label" },
+        location: { type: "string", description: "Absolute file/folder path or URL" },
+        kind: {
+          type: "string",
+          enum: ["file", "folder", "url", "note"],
+          description: "Asset kind (default file)",
+        },
+        pin: { type: "boolean", description: "Optionally pin the project root in hot-context.yaml" },
+        roomId: { type: "string", description: "Optional room ID (defaults to active room header)" },
+      },
+      required: ["label", "location"],
+    },
+  },
+  {
+    name: "tedcub_update_sop_state",
+    description:
+      "Update the current room's external SOP state (goal, currentStep, lastDecision, status) and mirror confirmed decisions into shared hot-context.yaml.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        goal: { type: "string", description: "Current room goal" },
+        currentStep: { type: "string", description: "Current step title" },
+        lastDecision: { type: "string", description: "Confirmed decision to preserve across sessions" },
+        status: {
+          type: "string",
+          enum: ["idle", "running", "waiting_approval", "done"],
+        },
+        roomId: { type: "string", description: "Optional room ID (defaults to active room header)" },
+      },
+    },
+  },
+  {
+    name: "tedcub_append_trail",
+    description:
+      "Append a stigmergic trail (+ / - / x / ~ / !) to the connected SOP hub trails.log (defaults to targetHub=true when hub is connected) so hard blocks [x], cooldowns [~], and preconditions [!] protect all future sessions.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sign: {
+          type: "string",
+          enum: ["+", "-", "x", "~", "!"],
+          description: "+ positive, - friction, x hard-inhibit, ~ cooldown, ! precondition gate",
+        },
+        target: { type: "string", description: "Target slug (e.g. hn-show, reddit-r-macapps, zed-ext)" },
+        note: { type: "string", description: "Concise verified reason / observation" },
+        until: { type: "string", description: "Optional strict YYYY-MM-DD expiry for ~ cooldown" },
+        req: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional precondition keys for ! gate",
+        },
+        targetHub: {
+          type: "boolean",
+          description: "Write to connected SOP hub trails.log (default true when hub connected)",
+        },
+      },
+      required: ["sign", "target", "note"],
+    },
+  },
+  {
+    name: "tedcub_sop_backprop",
+    description:
+      "Atomically persist a verified operational lesson ([verified: YYYY-MM]) into a registered SOP unit's Field Notes via SOP.md core backprop.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        unitRef: { type: "string", description: "Registered SOP unit ref (e.g. global/platform-constraints)" },
+        title: { type: "string", description: "Short title for the Field Note" },
+        note: { type: "string", description: "Actionable verified operational lesson" },
+      },
+      required: ["unitRef", "title", "note"],
+    },
+  },
+  {
+    name: "tedcub_sop_update_run",
+    description:
+      "Create or atomically update a standard SOP.md runs/<run_id>/run.yaml state file in the connected SOP hub (or local workspace) for multi-step workflow tracking across clients.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["init", "update"],
+          description: "init to create a new run.yaml, update to advance stage/status/artifacts",
+        },
+        runId: { type: "string", description: "Run identifier (e.g. tedcub-v1-release)" },
+        masterId: { type: "string", description: "Master SOP id (required for init)" },
+        stage: { type: "string", description: "Current workflow stage name" },
+        status: {
+          type: "string",
+          enum: ["running", "blocked", "awaiting_signoff", "staged_for_signoff", "completed", "abandoned"],
+          description: "SPEC-compliant run lifecycle status",
+        },
+        unit: { type: "string", description: "Optional unit id inside units: to update" },
+        unitStatus: {
+          type: "string",
+          enum: ["pending", "running", "completed", "blocked", "awaiting_signoff", "staged_for_signoff", "skipped"],
+          description: "Optional new status for `unit`",
+        },
+        note: { type: "string", description: "Optional concise progress/decision note" },
+        artifact: { type: "string", description: "Optional `key=value` or file path/URL artifact to attach" },
+        blocker: { type: "string", description: "Optional blocker description to append" },
+        clearBlockers: { type: "boolean", description: "Set true to reset blockers to []" },
+        archive: { type: "boolean", description: "Set true to move completed run into runs/archive/" },
+      },
+      required: ["runId"],
+    },
+  },
+];
+
+function jsonRpcResult(id: string | number | null | undefined, result: unknown): McpHttpResult {
+  return {
+    status: 200,
+    body: {
+      jsonrpc: "2.0",
+      id: id ?? null,
+      result,
+    },
+  };
+}
+
+function jsonRpcError(
+  id: string | number | null | undefined,
+  code: number,
+  message: string,
+): McpHttpResult {
+  return {
+    status: 200,
+    body: {
+      jsonrpc: "2.0",
+      id: id ?? null,
+      error: { code, message },
+    },
+  };
+}
+
+function toolOk(text: string): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text }],
+    isError: false,
+  };
+}
+
+function toolErr(text: string): Record<string, unknown> {
+  return {
+    content: [{ type: "text", text }],
+    isError: true,
+  };
+}
+
+function resolveRoomId(kernel: SopKernel, explicitRoomId?: unknown, headerRoomId?: string): string | null {
+  if (typeof explicitRoomId === "string" && explicitRoomId.trim()) {
+    return explicitRoomId.trim();
+  }
+  if (headerRoomId && headerRoomId.trim()) {
+    return headerRoomId.trim();
+  }
+  const rooms = kernel.listRooms();
+  return rooms[0]?.id || null;
+}
+
+/**
+ * Pure JSON-RPC 2.0 Streamable HTTP MCP handler for Tedcub memory & SOP tools.
+ * Mounted at `/api/mcp` on the local Tedcub HTTP server and injected into `agy acp`
+ * via `mcpServers: [{ type: "http", name: "tedcub-memory", url, headers }]`.
+ */
+export function handleTedcubMcpRequest(
+  kernel: SopKernel,
+  payload: unknown,
+  context?: { defaultRoomId?: string },
+): McpHttpResult {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return jsonRpcError(null, -32600, "Invalid JSON-RPC request object");
+  }
+
+  const req = payload as McpJsonRpcRequest;
+  const method = String(req.method || "").trim();
+  const hasId = req.id !== undefined && req.id !== null;
+
+  if (!method) {
+    return jsonRpcError(req.id, -32600, "Missing JSON-RPC method");
+  }
+
+  // Notifications without id receive 202 Accepted with empty body per MCP Streamable HTTP spec
+  if (!hasId && method.startsWith("notifications/")) {
+    return { status: 202, body: null };
+  }
+
+  if (method === "initialize") {
+    const requestedVersion =
+      typeof req.params?.protocolVersion === "string"
+        ? req.params.protocolVersion
+        : SUPPORTED_PROTOCOL_VERSION;
+    return jsonRpcResult(req.id, {
+      protocolVersion: requestedVersion || SUPPORTED_PROTOCOL_VERSION,
+      capabilities: {
+        tools: { listChanged: false },
+      },
+      serverInfo: {
+        name: "tedcub-memory",
+        version: "1.0.0",
+      },
+    });
+  }
+
+  if (method === "ping") {
+    return jsonRpcResult(req.id, {});
+  }
+
+  if (method === "tools/list") {
+    return jsonRpcResult(req.id, { tools: TEDCUB_MCP_TOOLS });
+  }
+
+  if (method === "tools/call") {
+    const params = (req.params || {}) as {
+      name?: string;
+      arguments?: Record<string, unknown>;
+    };
+    const toolName = String(params.name || "").trim();
+    const args = (params.arguments && typeof params.arguments === "object"
+      ? params.arguments
+      : {}) as Record<string, unknown>;
+
+    try {
+      switch (toolName) {
+        case "tedcub_query_chat_dataset":
+        case "query_chat_dataset": {
+          const limit = Math.max(1, Math.min(30, Number(args.limit) || 12));
+          const records = kernel.queryChatDataset({
+            query: typeof args.query === "string" ? args.query : undefined,
+            roomId: typeof args.roomId === "string" ? args.roomId : undefined,
+            since: typeof args.since === "string" ? args.since : undefined,
+            until: typeof args.until === "string" ? args.until : undefined,
+            limit,
+          });
+          if (records.length === 0) {
+            return jsonRpcResult(req.id, toolOk("未在本地 chat.db 中查到匹配记录。"));
+          }
+          const text = records
+            .map(
+              (r) =>
+                `[${r.createdAt.replace("T", " ").slice(0, 19)}] [${r.roomName} (${r.roomId})] ${r.role === "user" ? "用户" : r.personaName || "助手"}: ${r.content.slice(0, 280)}`,
+            )
+            .join("\n");
+          return jsonRpcResult(req.id, toolOk(text));
+        }
+
+        case "tedcub_search_chat_history":
+        case "search_chat_history": {
+          const query = String(args.query || "").trim();
+          if (!query) {
+            return jsonRpcResult(req.id, toolErr("query is required"));
+          }
+          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          if (!targetRoomId) {
+            return jsonRpcResult(req.id, toolErr("No active room found"));
+          }
+          const limit = Math.max(1, Math.min(20, Number(args.limit) || 8));
+          const hits = kernel.searchChatHistory(targetRoomId, query, limit);
+          if (hits.length === 0) {
+            return jsonRpcResult(req.id, toolOk(`当前房间未找到包含「${query}」的历史消息。`));
+          }
+          const text = hits
+            .map(
+              (h) =>
+                `[${h.createdAt.replace("T", " ").slice(0, 16)}] [${h.segmentId}] ${h.role === "user" ? "用户" : h.personaName || "助手"}: ${h.content.slice(0, 280)}`,
+            )
+            .join("\n");
+          return jsonRpcResult(req.id, toolOk(text));
+        }
+
+        case "tedcub_get_hot_context":
+        case "get_hot_context": {
+          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          const hot = kernel.getHotContext();
+          const hub = kernel.getHubSnapshot();
+          const projects = hot.projects.slice(0, 10);
+          const scripts = hot.scripts.slice(0, 8);
+          const decisions = hot.decisions.slice(0, 8);
+          const payloadOut = {
+            hotContextPath: kernel.getHotContextPath(),
+            defaultWorkDir: kernel.resolveDefaultWorkDir(targetRoomId || undefined),
+            mounts: hub.mounts,
+            projects,
+            scripts,
+            decisions,
+            activeProjects: projects,
+            recentAssets: scripts,
+            recentDecisions: decisions,
+          };
+          return jsonRpcResult(req.id, toolOk(JSON.stringify(payloadOut, null, 2)));
+        }
+
+        case "tedcub_register_asset":
+        case "tedcub_register_logical_asset":
+        case "register_logical_asset":
+        case "register_asset": {
+          const label = String(args.label || "").trim();
+          const location = String(args.location || "").trim();
+          const kind = (["file", "folder", "url", "note"].includes(String(args.kind))
+            ? String(args.kind)
+            : "file") as "file" | "folder" | "url" | "note";
+          if (!label || !location) {
+            return jsonRpcResult(req.id, toolErr("label and location are required"));
+          }
+          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          if (targetRoomId && kernel.getRoom(targetRoomId)) {
+            kernel.registerAsset(targetRoomId, { label, location, kind });
+          } else {
+            kernel.recordHotPath({ filePath: location, topic: label });
+          }
+          if (args.pin === true) {
+            kernel.pinHotProject(location, label);
+          }
+          return jsonRpcResult(
+            req.id,
+            toolOk(`已登记资产并同步到 hot-context：${label} -> ${location}`),
+          );
+        }
+
+        case "tedcub_update_sop_state":
+        case "update_sop_state": {
+          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          if (!targetRoomId || !kernel.getRoom(targetRoomId)) {
+            return jsonRpcResult(req.id, toolErr("Target room not found"));
+          }
+          const patch: Record<string, unknown> = {};
+          if (typeof args.goal === "string") patch.goal = args.goal;
+          if (typeof args.currentStep === "string") patch.currentStep = args.currentStep;
+          if (typeof args.lastDecision === "string") patch.lastDecision = args.lastDecision;
+          if (
+            typeof args.status === "string" &&
+            ["idle", "running", "waiting_approval", "done"].includes(args.status)
+          ) {
+            patch.status = args.status;
+          }
+          const updated = kernel.updateRunState(targetRoomId, patch as any);
+          if (typeof args.lastDecision === "string" && args.lastDecision.trim()) {
+            const partner =
+              updated.personas.find((p) => p.id === updated.activePersonaId)?.name ||
+              updated.personas[0]?.name ||
+              updated.name;
+            kernel.recordHotDecision({
+              decision: args.lastDecision.trim(),
+              roomName: updated.name,
+              partnerName: partner,
+            });
+          }
+          return jsonRpcResult(
+            req.id,
+            toolOk(
+              `SOP 状态已更新：goal=${updated.runState.goal} | step=${updated.runState.currentStep} | lastDecision=${updated.runState.lastDecision}`,
+            ),
+          );
+        }
+
+        case "tedcub_append_trail":
+        case "append_trail": {
+          const sign = String(args.sign || "").trim() as TrailSign;
+          const target = String(args.target || "").trim();
+          const note = String(args.note || "").trim();
+          if (!["+", "-", "x", "~", "!"].includes(sign) || !target || !note) {
+            return jsonRpcResult(req.id, toolErr("sign (+/-/x/~/!), target, and note are required"));
+          }
+          const hubConnected = kernel.getHubSnapshot().connected;
+          const targetHub =
+            typeof args.targetHub === "boolean" ? args.targetHub : hubConnected;
+          const entry = kernel.appendTrail(sign, target, note, {
+            until: typeof args.until === "string" && args.until.trim() ? args.until.trim() : undefined,
+            req: Array.isArray(args.req) ? args.req.map(String).filter(Boolean) : undefined,
+            targetHub,
+          });
+          return jsonRpcResult(
+            req.id,
+            toolOk(
+              `已写入痕量（${targetHub ? "SOP 中枢 trails.log" : "本地 trails.log"}）：[${entry.sign}] ${entry.target} - ${entry.note}`,
+            ),
+          );
+        }
+
+        case "tedcub_sop_backprop":
+        case "sop_backprop": {
+          const unitRef = String(args.unitRef || "").trim();
+          const title = String(args.title || "").trim();
+          const note = String(args.note || "").trim();
+          if (!unitRef || !title || !note) {
+            return jsonRpcResult(req.id, toolErr("unitRef, title, and note are required"));
+          }
+          const res = kernel.backpropFieldNote(unitRef, title, note);
+          if (!res.ok) {
+            return jsonRpcResult(req.id, toolErr(res.error || "backprop failed"));
+          }
+          return jsonRpcResult(
+            req.id,
+            toolOk(
+              res.skippedDuplicate
+                ? `Field Note 已存在于 ${res.unitRef}，自动去重跳过。`
+                : `已沉淀 Field Note 到 ${res.unitRef}（共 ${res.fieldNotesCount ?? "?"} 条）：${res.entry || ""}`,
+            ),
+          );
+        }
+
+        case "tedcub_sop_update_run":
+        case "sop_update_run": {
+          const runId = String(args.runId || "").trim();
+          if (!runId) {
+            return jsonRpcResult(req.id, toolErr("runId is required"));
+          }
+          const action = args.action === "init" ? "init" : "update";
+          const res = kernel.upsertSopRun({
+            action,
+            runId,
+            masterId: typeof args.masterId === "string" ? args.masterId.trim() : undefined,
+            stage: typeof args.stage === "string" ? args.stage.trim() : undefined,
+            status: typeof args.status === "string" ? args.status.trim() : undefined,
+            unit: typeof args.unit === "string" ? args.unit.trim() : undefined,
+            unitStatus: typeof args.unitStatus === "string" ? args.unitStatus.trim() : undefined,
+            note: typeof args.note === "string" ? args.note.trim() : undefined,
+            artifact: typeof args.artifact === "string" ? args.artifact.trim() : undefined,
+            blocker: typeof args.blocker === "string" ? args.blocker.trim() : undefined,
+            clearBlockers: args.clearBlockers === true,
+            archive: args.archive === true,
+          });
+          if (!res.ok) {
+            return jsonRpcResult(req.id, toolErr(res.error || "run.yaml update failed"));
+          }
+          return jsonRpcResult(req.id, toolOk(JSON.stringify(res, null, 2)));
+        }
+
+        default:
+          return jsonRpcError(req.id, -32601, `Unknown tool: ${toolName}`);
+      }
+    } catch (err) {
+      return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+    }
+  }
+
+  return jsonRpcError(req.id, -32601, `Method not found: ${method}`);
+}

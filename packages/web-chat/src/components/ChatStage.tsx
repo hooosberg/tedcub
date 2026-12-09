@@ -1,0 +1,1819 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  Bookmark,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  FileText,
+  GitBranch,
+  History,
+  Layers,
+  Loader2,
+  Menu,
+  MoreHorizontal,
+  PanelLeft,
+  PanelRight,
+  Play,
+  RotateCcw,
+  Square,
+  X,
+  ZoomIn,
+} from "lucide-react";
+import {
+  type ApprovalDecision,
+  type ChatAttachment,
+  type ChatMessage,
+  type ExecutionStep,
+  type GroupOriginContext,
+  type HealthInfo,
+  type InteractivePromptPayload,
+  type PendingApprovalRequest,
+  type Persona,
+  type SopHubSnapshot,
+  type VirtualRoom,
+} from "../api";
+import { handleFramelessTopbarMouseDown } from "../shell-bridge";
+import { ChatComposer } from "./ChatComposer";
+import { ExecutionTimeline } from "./ExecutionTimeline";
+import type { LiveReviewState } from "./GroupReviewStage";
+import { MarkdownRenderer } from "./MarkdownRenderer";
+import { PermissionPromptCard } from "./PermissionPromptCard";
+import { PersonaAvatar } from "./PersonaAvatar";
+import {
+  InteractivePromptTray,
+  type InteractivePromptSubmitDetail,
+} from "./InteractivePromptTray";
+import { TaskPlanTray, type LiveTaskPlanState } from "./TaskPlanTray";
+import {
+  extractArtifactsFromMessage,
+  isLikelyLocalFilePath,
+  normalizeArtifactPath,
+} from "../plugins/artifact-extractor";
+import {
+  FileFormatIcon,
+  getCleanFileName,
+  InlineFileLink,
+} from "../utils/file-link";
+import {
+  extractSquadPlanFromMessage,
+  SquadDispatchCard,
+  type SquadDelegateSpec,
+  type SquadDispatchRunRecord,
+  type SquadPlanSpec,
+  type SquadRemoveSpec,
+} from "../plugins/squad-board";
+import { useAppPreferences } from "../preferences";
+import {
+  formatBubbleTimestamp,
+  formatClockTime,
+  formatDayDividerLabel,
+  formatFullTimestampTooltip,
+  shouldShowDayDivider,
+  shouldShowWithinDayTimePill,
+} from "../utils/chat-time";
+
+interface ChatStageProps {
+  room: VirtualRoom;
+  /** Live pixel width of the center column; triggers pre-paint reading-anchor lock on pane toggle/resize */
+  layoutWidthPx?: number;
+  messages: ChatMessage[];
+  oldestPrevSegId: string | null;
+  hasMoreOlder?: boolean;
+  loadingOlder?: boolean;
+  nextSegId: string | null;
+  viewingSegmentId: string | null;
+  viewingSegmentTopic?: string;
+  hub: SopHubSnapshot | null;
+  health?: HealthInfo | null;
+  inputText: string;
+  attachments: ChatAttachment[];
+  sending: boolean;
+  stopping?: boolean;
+  streamingText: string;
+  streamingSteps: ExecutionStep[];
+  taskPlan?: LiveTaskPlanState | null;
+  onDismissTaskPlan?: () => void;
+  interactivePrompt?: InteractivePromptPayload | null;
+  onSubmitInteractivePrompt?: (
+    formattedReply: string,
+    detail?: InteractivePromptSubmitDetail,
+  ) => void | Promise<void>;
+  onDismissInteractivePrompt?: () => void;
+  pendingApprovals?: PendingApprovalRequest[];
+  streamingPersona?: Persona | null;
+  streamingBadgeText?: string | null;
+  streamingStartedAt?: number | null;
+  allPersonas?: Persona[];
+  allRooms?: VirtualRoom[];
+  reviewRunning: boolean;
+  liveReview: LiveReviewState | null;
+  composerRef?: React.RefObject<HTMLTextAreaElement | null>;
+  onInputChange: (val: string) => void;
+  onAttachmentsChange: (next: ChatAttachment[]) => void;
+  onSend: () => void;
+  onStop: () => void;
+  onResolveApproval?: (requestId: string, decision: ApprovalDecision) => Promise<void>;
+  onRewindToMessage: (msg: ChatMessage, mode: "after" | "before") => void;
+  onContinueAborted: (msg: ChatMessage) => void;
+  onLoadOlderSegment: () => void;
+  onLoadNextSegment: () => void;
+  onBackToLatestSegment: () => void;
+  chatInfoOpen?: boolean;
+  onOpenInfoSheet: () => void;
+  onOpenPersonaProfile: (persona: Persona) => void;
+  highlightedMessageId?: string | null;
+  onOpenOriginRoom?: (roomId: string, leadPersonaId?: string) => void;
+  returnToGroup?: { id: string; name: string } | null;
+  onReturnToGroup?: (groupRoomId: string) => void;
+  onToggleMobileSidebar: () => void;
+  leftSidebarCollapsed?: boolean;
+  onExpandLeftSidebar?: () => void;
+  enableArtifactPreview?: boolean;
+  artifactDrawerOpen?: boolean;
+  onToggleArtifactDrawer?: () => void;
+  enableMentions?: boolean;
+  enableSquadPlugin?: boolean;
+  squadBoardOpen?: boolean;
+  onOpenSquadBoard?: (groupRoomId?: string) => void;
+  onExecuteSquadPlan?: (
+    plan: SquadPlanSpec,
+    selectedDelegates: SquadDelegateSpec[],
+    recordKey: string,
+    selectedRemovals?: SquadRemoveSpec[],
+  ) => Promise<void>;
+  onOpenArtifact?: (path: string, label?: string) => void;
+  onSelectModel?: (modelId: string) => Promise<void> | void;
+  onOpenModelSettings?: () => void;
+  onNotice?: (message: string) => void;
+}
+
+function ChatDayDivider({ label }: { label: string }) {
+  if (!label) return null;
+  return (
+    <div
+      role="separator"
+      aria-label={label}
+      className="my-1.5 flex items-center gap-3 select-none"
+    >
+      <div className="h-px flex-1 bg-gradient-to-r from-transparent via-slate-200/90 to-slate-200/90" />
+      <span className="shrink-0 rounded-full border border-slate-200/80 bg-white/90 px-3 py-0.5 text-[11px] font-medium tracking-tight text-slate-500 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+        {label}
+      </span>
+      <div className="h-px flex-1 bg-gradient-to-l from-transparent via-slate-200/90 to-slate-200/90" />
+    </div>
+  );
+}
+
+function ChatTimeClusterPill({ label }: { label: string }) {
+  if (!label) return null;
+  return (
+    <div className="flex justify-center py-0.5 select-none">
+      <span className="rounded-full bg-slate-200/65 px-2.5 py-0.5 font-mono text-[10.5px] text-slate-500">
+        {label}
+      </span>
+    </div>
+  );
+}
+
+function formatBytes(size: number): string {
+  if (size < 1024) return `${size}B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+/**
+ * Throttles incoming SSE deltas on a steady ~36ms frame cadence so fast model bursts
+ * render like calm, legible typing instead of flickering every millisecond.
+ */
+function useSmoothedStreamingText(rawText: string, active: boolean): string {
+  const [displayed, setDisplayed] = useState(rawText);
+  const latestRef = useRef(rawText);
+  latestRef.current = rawText;
+
+  useEffect(() => {
+    if (!active) {
+      setDisplayed(rawText);
+      return;
+    }
+    if (!rawText) {
+      setDisplayed("");
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setDisplayed((prev) => {
+        const target = latestRef.current;
+        if (prev === target) return prev;
+        // Catch up smoothly in calm chunks when large bursts arrive
+        const gap = target.length - prev.length;
+        if (gap <= 18) return target;
+        const step = Math.max(12, Math.ceil(gap * 0.42));
+        return target.slice(0, prev.length + step);
+      });
+    }, 36);
+    return () => window.clearInterval(timer);
+  }, [active, rawText === ""]);
+
+  return active ? displayed : rawText;
+}
+
+function UserPlainTextWithLinks({
+  text,
+  onOpenArtifact,
+}: {
+  text: string;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const parts = useMemo(() => {
+    if (!text) return [];
+    const tokenRe =
+      /(https?:\/\/[^\s<>()]+|(?:file:\/\/\/|\/api\/uploads\/|~\/|\/Users\/|\/private\/tmp\/|\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g;
+    const result: Array<
+      | { kind: "text"; value: string }
+      | { kind: "url"; href: string }
+      | { kind: "file"; path: string }
+    > = [];
+    let lastIdx = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRe.exec(text)) !== null) {
+      const rawToken = match[0];
+      const start = match.index;
+      if (start > lastIdx) {
+        result.push({ kind: "text", value: text.slice(lastIdx, start) });
+      }
+      const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>]+)?$/.exec(rawToken);
+      const core = trimmedMatch ? trimmedMatch[1] : rawToken;
+      const trailing = trimmedMatch?.[2] || "";
+
+      if (/^https?:\/\//i.test(core)) {
+        result.push({ kind: "url", href: core });
+        if (trailing) result.push({ kind: "text", value: trailing });
+      } else {
+        const norm = normalizeArtifactPath(core);
+        if (onOpenArtifact && isLikelyLocalFilePath(norm)) {
+          result.push({ kind: "file", path: norm });
+          if (trailing) result.push({ kind: "text", value: trailing });
+        } else {
+          result.push({ kind: "text", value: rawToken });
+        }
+      }
+      lastIdx = start + rawToken.length;
+    }
+    if (lastIdx < text.length) {
+      result.push({ kind: "text", value: text.slice(lastIdx) });
+    }
+    return result;
+  }, [text, Boolean(onOpenArtifact)]);
+
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (part.kind === "url") {
+          return (
+            <a
+              key={i}
+              href={part.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={(e) => e.stopPropagation()}
+              className="break-all font-medium text-white underline decoration-white/70 underline-offset-[3px] transition hover:text-blue-50 hover:decoration-white"
+            >
+              {part.href}
+            </a>
+          );
+        }
+        if (part.kind === "file") {
+          return onOpenArtifact ? (
+            <InlineFileLink
+              key={i}
+              targetPath={part.path}
+              onDark
+              onOpenArtifact={onOpenArtifact}
+            />
+          ) : (
+            <React.Fragment key={i}>{getCleanFileName(part.path)}</React.Fragment>
+          );
+        }
+        return <React.Fragment key={i}>{part.value}</React.Fragment>;
+      })}
+    </>
+  );
+}
+
+/**
+ * Mainstream AI-tool style collapsible user bubble body:
+ * - Keeps long user prompts compact while always showing an explicit Expand/Collapse pill
+ *   so users NEVER mistake a collapsed long message for truncated/missing content.
+ */
+const USER_BUBBLE_COLLAPSED_PX = 216;
+const USER_BUBBLE_TRIGGER_PX = 260;
+
+function CollapsibleUserMessage({
+  content,
+  onOpenArtifact,
+}: {
+  content: string;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const { language } = useAppPreferences();
+  const isEn = language === "en";
+  const [expanded, setExpanded] = useState(false);
+  const [isCollapsible, setIsCollapsible] = useState(false);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = bodyRef.current;
+    if (!el) return;
+    const measure = () => {
+      setIsCollapsible(el.scrollHeight > USER_BUBBLE_TRIGGER_PX);
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(() => measure());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [content]);
+
+  const collapsed = isCollapsible && !expanded;
+
+  const handleToggle = () => {
+    if (!isCollapsible) return;
+    const sel = typeof window !== "undefined" ? window.getSelection()?.toString() : "";
+    if (sel && sel.length > 0) return;
+    setExpanded((prev) => !prev);
+  };
+
+  return (
+    <div className="min-w-0">
+      <div
+        ref={bodyRef}
+        onClick={handleToggle}
+        style={
+          collapsed
+            ? {
+                maxHeight: `${USER_BUBBLE_COLLAPSED_PX}px`,
+              }
+            : undefined
+        }
+        className={`relative whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[14px] leading-relaxed ${
+          isCollapsible ? "cursor-pointer" : ""
+        } ${collapsed ? "overflow-hidden tedcub-user-bubble-collapsed-body" : ""}`}
+      >
+        <UserPlainTextWithLinks text={content} onOpenArtifact={onOpenArtifact} />
+      </div>
+      {isCollapsible && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((prev) => !prev);
+          }}
+          className="mt-1.5 inline-flex items-center gap-1 rounded-md bg-white/15 px-2 py-0.5 text-[11px] font-medium text-white/95 transition hover:bg-white/25 hover:text-white"
+        >
+          {expanded ? (
+            <>
+              <ChevronUp className="h-3 w-3" />
+              <span>{isEn ? "Collapse" : "收起"}</span>
+            </>
+          ) : (
+            <>
+              <ChevronDown className="h-3 w-3" />
+              <span>
+                {isEn
+                  ? `Show full message (${content.length} chars)`
+                  : `展开全文（共 ${content.length} 字）`}
+              </span>
+            </>
+          )}
+        </button>
+      )}
+    </div>
+  );
+}
+
+function MessageAttachments({
+  attachments,
+  isUser,
+  onPreviewImage,
+  onOpenArtifact,
+}: {
+  attachments?: ChatAttachment[];
+  isUser: boolean;
+  onPreviewImage: (url: string, name: string) => void;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  if (!attachments || attachments.length === 0) return null;
+  return (
+    <div className={`mb-2 flex flex-wrap gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
+      {attachments.map((att) => {
+        const cleanName = getCleanFileName(att.url || att.name, att.name);
+        return att.kind === "image" && att.url ? (
+          <div
+            key={att.id}
+            className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-2xs"
+          >
+            <button
+              type="button"
+              onClick={() =>
+                onOpenArtifact ? onOpenArtifact(att.url!, cleanName) : onPreviewImage(att.url!, cleanName)
+              }
+              title={cleanName}
+              className="block cursor-pointer transition hover:opacity-95"
+            >
+              <img
+                src={att.url}
+                alt={cleanName}
+                className="max-h-48 max-w-[220px] object-cover"
+              />
+            </button>
+          </div>
+        ) : onOpenArtifact && att.url ? (
+          <button
+            key={att.id}
+            type="button"
+            onClick={() => onOpenArtifact(att.url!, cleanName)}
+            title={cleanName}
+            className={`inline-flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left text-xs transition ${
+              isUser
+                ? "border-blue-200/85 bg-blue-50/90 text-blue-700 hover:border-blue-300 hover:bg-blue-100/80"
+                : "border-slate-200 bg-white text-blue-600 hover:border-blue-300 hover:bg-blue-50/50"
+            }`}
+          >
+            <FileFormatIcon pathOrName={att.url || cleanName} onDark={false} className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-medium">{cleanName}</span>
+          </button>
+        ) : (
+          <a
+            key={att.id}
+            href={att.url || "#"}
+            target="_blank"
+            rel="noreferrer"
+            className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs transition ${
+              isUser
+                ? "border-blue-200/85 bg-blue-50/90 text-blue-700 hover:border-blue-300 hover:bg-blue-100/80"
+                : "border-slate-200 bg-white text-blue-600 hover:bg-slate-50"
+            }`}
+          >
+            <FileFormatIcon pathOrName={cleanName} onDark={false} className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate font-medium">{cleanName}</span>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
+
+function CopyBubbleButton({
+  text,
+  alignRight = false,
+}: {
+  text: string;
+  alignRight?: boolean;
+}) {
+  const { t } = useAppPreferences();
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Clipboard write unavailable; ignore silently without intrusive popup
+    }
+  };
+
+  return (
+    <button
+      type="button"
+      onClick={handleCopy}
+      title={t("common.copy")}
+      className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 transition hover:bg-slate-200/60 hover:text-slate-700 ${
+        alignRight ? "flex-row-reverse" : ""
+      }`}
+    >
+      {copied ? (
+        <Check className="h-3 w-3 text-emerald-600" />
+      ) : (
+        <Copy className="h-3 w-3" />
+      )}
+      <span>{copied ? t("common.copied") : t("common.copy")}</span>
+    </button>
+  );
+}
+
+function GroupOriginContextCard({
+  origin,
+  onOpenOriginRoom,
+}: {
+  origin: GroupOriginContext;
+  onOpenOriginRoom?: (roomId: string, leadPersonaId?: string) => void;
+}) {
+  const { language } = useAppPreferences();
+  const isEn = language === "en";
+  const [expanded, setExpanded] = useState(false);
+
+  const firstUser =
+    origin.excerpts.find((e) => e.role === "user") || origin.excerpts[0] || null;
+  const firstPreview = firstUser
+    ? firstUser.content.replace(/\s+/g, " ").trim().slice(0, 72)
+    : "";
+
+  return (
+    <div className="mx-auto w-full max-w-2xl rounded-2xl border border-slate-200/80 bg-slate-50/75 text-left shadow-2xs">
+      <button
+        type="button"
+        onClick={() => setExpanded((v) => !v)}
+        className="flex w-full items-center justify-between gap-2.5 px-3.5 py-2.5 text-left transition hover:bg-slate-100/70 rounded-2xl"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-slate-700">
+            <History className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            <span className="truncate">
+              {isEn
+                ? `Earlier 1-on-1 with ${origin.leadPersonaName} (${origin.totalTurns} messages)`
+                : `前期与「${origin.leadPersonaName}」的单聊脉络（共 ${origin.totalTurns} 条）`}
+            </span>
+          </div>
+          {!expanded && firstPreview && (
+            <p className="mt-0.5 truncate pl-5 text-[11px] text-slate-500">
+              {isEn ? `Earliest prompt: ${firstPreview}` : `最早提问：${firstPreview}`}
+              {firstUser && firstUser.content.length > 72 ? "…" : ""}
+            </p>
+          )}
+        </div>
+        <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-500">
+          <span>{expanded ? (isEn ? "Collapse" : "收起") : isEn ? "View" : "展开前情"}</span>
+          {expanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+        </span>
+      </button>
+
+      {expanded && (
+        <div className="border-t border-slate-200/70 px-3.5 py-3">
+          <div className="max-h-72 space-y-2.5 overflow-y-auto pr-1">
+            {origin.excerpts.map((item, idx) => (
+              <div
+                key={`${item.role}_${idx}`}
+                className="rounded-xl border border-slate-200/70 bg-white px-3 py-2 text-xs leading-relaxed"
+              >
+                <div className="mb-1 flex items-center justify-between gap-2 text-[10.5px]">
+                  <span
+                    className={`font-semibold ${
+                      item.role === "user" ? "text-blue-600" : "text-slate-700"
+                    }`}
+                  >
+                    {item.role === "user" ? (isEn ? "Me" : "我") : item.speakerName}
+                  </span>
+                  {item.createdAt && (
+                    <span className="text-slate-400">{formatClockTime(item.createdAt)}</span>
+                  )}
+                </div>
+                <p className="whitespace-pre-wrap break-words text-slate-700">{item.content}</p>
+              </div>
+            ))}
+          </div>
+          {origin.sourceRoomId && onOpenOriginRoom && (
+            <div className="mt-2.5 flex justify-end border-t border-slate-200/60 pt-2">
+              <button
+                type="button"
+                onClick={() => onOpenOriginRoom(origin.sourceRoomId!, origin.leadPersonaId)}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 transition hover:text-blue-700"
+              >
+                <span>
+                  {isEn
+                    ? `Open full 1-on-1 chat with ${origin.leadPersonaName}`
+                    : `回到「${origin.leadPersonaName}」单聊查看完整上下文`}
+                </span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+const ChatMessageList = React.memo(function ChatMessageList({
+  messages,
+  room,
+  isGroup,
+  activePersona,
+  personaMap,
+  isViewingHistoricalSegment,
+  sending,
+  reviewRunning,
+  enableArtifactPreview,
+  enableSquadPlugin,
+  highlightedMessageId,
+  onOpenPersonaProfile,
+  onOpenOriginRoom,
+  onPreviewImage,
+  onOpenArtifact,
+  onOpenSquadBoard,
+  onExecuteSquadPlan,
+  onRewindToMessage,
+  onContinueAborted,
+}: {
+  messages: ChatMessage[];
+  room: VirtualRoom;
+  isGroup: boolean;
+  activePersona: Persona | null;
+  personaMap: Map<string, Persona>;
+  isViewingHistoricalSegment: boolean;
+  sending: boolean;
+  reviewRunning: boolean;
+  enableArtifactPreview: boolean;
+  enableSquadPlugin?: boolean;
+  highlightedMessageId?: string | null;
+  onOpenPersonaProfile: (persona: Persona) => void;
+  onOpenOriginRoom?: (roomId: string, leadPersonaId?: string) => void;
+  onPreviewImage: (url: string, name: string) => void;
+  onOpenArtifact?: (path: string, label?: string) => void;
+  onOpenSquadBoard?: (groupRoomId?: string) => void;
+  onExecuteSquadPlan?: (
+    plan: SquadPlanSpec,
+    selectedDelegates: SquadDelegateSpec[],
+    recordKey: string,
+    selectedRemovals?: SquadRemoveSpec[],
+  ) => Promise<void>;
+  onRewindToMessage: (msg: ChatMessage, mode: "after" | "before") => void;
+  onContinueAborted: (msg: ChatMessage) => void;
+}) {
+  const { language, t } = useAppPreferences();
+
+  const resolvePersonaForMessage = (msg: ChatMessage): Persona | null => {
+    if (msg.personaId && personaMap.has(msg.personaId)) {
+      return personaMap.get(msg.personaId) || null;
+    }
+    if (!isGroup) return room.personas[0] || null;
+    if (msg.personaName) {
+      return {
+        id: msg.personaId || `inline_${msg.id}`,
+        name: msg.personaName,
+        avatar: msg.personaAvatar || "🤖",
+        role: msg.meta?.personaRole || "群成员",
+        bio: msg.meta?.personaRole || "群内协作搭档",
+        systemPrompt: "",
+        accentColor: "#2563EB",
+        profileInitialized: true,
+      };
+    }
+    return activePersona;
+  };
+
+  return (
+    <>
+      {messages.map((msg, idx) => {
+        const prevMsg = idx > 0 ? messages[idx - 1] : undefined;
+        const showDayDivider = shouldShowDayDivider(prevMsg?.createdAt, msg.createdAt);
+        const showTimeCluster =
+          !showDayDivider && shouldShowWithinDayTimePill(prevMsg?.createdAt, msg.createdAt);
+
+        if (msg.role === "system") {
+          const originContext =
+            msg.meta?.kind === "group_origin_context" ? msg.meta.originContext : undefined;
+          return (
+            <React.Fragment key={msg.id}>
+              {showDayDivider && (
+                <ChatDayDivider label={formatDayDividerLabel(msg.createdAt, language)} />
+              )}
+              {showTimeCluster && (
+                <ChatTimeClusterPill label={formatClockTime(msg.createdAt)} />
+              )}
+              {originContext && originContext.excerpts?.length > 0 ? (
+                <div data-message-id={msg.id}>
+                  <GroupOriginContextCard
+                    origin={originContext}
+                    onOpenOriginRoom={onOpenOriginRoom}
+                  />
+                </div>
+              ) : (
+                <div data-message-id={msg.id} className="flex justify-center">
+                  <div className="max-w-xl rounded-2xl bg-slate-200/60 px-3.5 py-1.5 text-center text-[11.5px] leading-relaxed text-slate-500 break-words">
+                    {msg.content}
+                  </div>
+                </div>
+              )}
+            </React.Fragment>
+          );
+        }
+
+        const isUser = msg.role === "user";
+        const isReviewTopic = msg.meta?.kind === "group_review_topic";
+        const isReviewOpinion = msg.meta?.kind === "group_review_opinion";
+        const isAbortedReply = !isUser && Boolean(msg.meta?.aborted);
+        const isTempMsg =
+          msg.id.startsWith("temp_") || msg.id.startsWith("reattach_temp_");
+        const hasLaterMessages = idx < messages.length - 1 || isViewingHistoricalSegment;
+        const isLatestMessage = idx === messages.length - 1 && !isViewingHistoricalSegment;
+        const msgPersona = !isUser ? resolvePersonaForMessage(msg) : null;
+        const isUnknownMsgPersona = !isGroup && msgPersona?.profileInitialized === false;
+        const msgAvatar = msgPersona?.avatar || msg.personaAvatar;
+
+        return (
+          <React.Fragment key={msg.id}>
+            {showDayDivider && (
+              <ChatDayDivider label={formatDayDividerLabel(msg.createdAt, language)} />
+            )}
+            {showTimeCluster && (
+              <ChatTimeClusterPill label={formatClockTime(msg.createdAt)} />
+            )}
+
+            <div
+              data-message-id={msg.id}
+              className={`group/msg flex w-full min-w-0 gap-2.5 rounded-2xl transition-colors duration-300 ${
+                isUser ? "flex-row-reverse" : "flex-row"
+              } ${
+                highlightedMessageId === msg.id
+                  ? "bg-blue-50/80 p-2 -mx-2 ring-1 ring-blue-300/80"
+                  : ""
+              }`}
+            >
+              {/* Avatar (Click to view WeChat-style Persona Profile) */}
+              {isUser ? (
+                <div className="tedcub-user-avatar flex h-8 w-8 shrink-0 items-center justify-center rounded-xl text-xs font-medium">
+                  {t("common.me")}
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (msgPersona) onOpenPersonaProfile(msgPersona);
+                  }}
+                  title={`查看 ${msg.personaName || msgPersona?.name || "搭档"} 的资料`}
+                  className="h-8 w-8 shrink-0 rounded-xl shadow-2xs transition hover:scale-[1.04]"
+                >
+                  <PersonaAvatar
+                    avatar={msgAvatar}
+                    name={msg.personaName || msgPersona?.name}
+                    unknown={isUnknownMsgPersona}
+                    className="h-8 w-8 rounded-xl"
+                    emojiClassName="text-base"
+                  />
+                </button>
+              )}
+
+              {/* Bubble Column (Strict min-w-0 to prevent horizontal overflow) */}
+              <div
+                className={`flex min-w-0 max-w-[85%] flex-col sm:max-w-[78%] ${
+                  isUser ? "items-end" : "items-start"
+                }`}
+              >
+                {/* Name Row (only show in group or for review cards) */}
+                {!isUser && (isGroup || isReviewOpinion) && (
+                  <div className="mb-1 flex max-w-full items-center gap-1.5 px-0.5 text-[11px] text-slate-400">
+                    <span className="truncate font-medium text-slate-500">
+                      {msg.personaName || msgPersona?.name || "搭档"}
+                    </span>
+                    {isReviewOpinion && (
+                      <span className="shrink-0 rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600">
+                        {t("chat.crossReviewBadge")}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {/* Calm single-line collapsible thinking record */}
+                {!isUser && msg.meta?.steps && msg.meta.steps.length > 0 && (
+                  <ExecutionTimeline
+                    steps={msg.meta.steps}
+                    sopActivation={msg.meta.sopActivation}
+                    totalDurationMs={msg.meta.durationMs}
+                  />
+                )}
+
+                {/* Attachments above text */}
+                <MessageAttachments
+                  attachments={msg.attachments}
+                  isUser={isUser}
+                  onPreviewImage={onPreviewImage}
+                  onOpenArtifact={onOpenArtifact}
+                />
+
+                {/* Message Bubble */}
+                <div
+                  className={`min-w-0 max-w-full overflow-hidden rounded-2xl px-3.5 py-2.5 ${
+                    isUser
+                      ? "tedcub-user-bubble"
+                      : isReviewOpinion
+                        ? "border border-indigo-200/80 bg-[#f8fafc] text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                        : "border border-slate-200/80 bg-[#f8fafc] text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                  }`}
+                >
+                  {isReviewTopic && (
+                    <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-white/18 px-2 py-0.5 text-[10.5px] font-medium text-white/95">
+                      <span>📢 @所有人 {t("chat.crossReviewBadge")}</span>
+                    </div>
+                  )}
+                  {isUser ? (
+                    <CollapsibleUserMessage
+                      content={msg.content}
+                      onOpenArtifact={onOpenArtifact}
+                    />
+                  ) : (
+                    (() => {
+                      const squadParsed = enableSquadPlugin
+                        ? extractSquadPlanFromMessage(msg.content, language)
+                        : { displayMarkdown: msg.content, plan: null, streamingDraftPending: false };
+                      const recordKey = `${room.id}:${msg.id}`;
+                      return (
+                        <>
+                          <MarkdownRenderer
+                            text={squadParsed.displayMarkdown}
+                            onOpenArtifact={onOpenArtifact}
+                          />
+                          {enableSquadPlugin && squadParsed.plan && (
+                            <SquadDispatchCard
+                              recordKey={recordKey}
+                              plan={squadParsed.plan}
+                              disabled={sending || reviewRunning}
+                              onExecute={
+                                onExecuteSquadPlan
+                                  ? (p, sel, rem) => onExecuteSquadPlan(p, sel, recordKey, rem)
+                                  : undefined
+                              }
+                              onOpenBoard={onOpenSquadBoard}
+                            />
+                          )}
+                          {onOpenArtifact &&
+                            (() => {
+                              // Only surface tool-step artifacts that weren't already rendered inline in the message text
+                              const stepOnlyArtifacts = extractArtifactsFromMessage(msg).filter(
+                                (a) => a.source === "tool-step",
+                              );
+                              if (stepOnlyArtifacts.length === 0) return null;
+                              return (
+                                <div className="mt-2.5 flex flex-wrap gap-2 border-t border-slate-200/70 pt-2 text-[12.5px]">
+                                  {stepOnlyArtifacts.slice(0, 6).map((art) => {
+                                    const cleanName = getCleanFileName(art.path, art.label);
+                                    return (
+                                      <InlineFileLink
+                                        key={art.path}
+                                        targetPath={art.path}
+                                        label={cleanName}
+                                        onOpenArtifact={onOpenArtifact}
+                                      />
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })()}
+                          {isAbortedReply && (
+                            <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80">
+                              <Square className="h-2.5 w-2.5 fill-current" />
+                              <span>{t("chat.stoppedBadge")}</span>
+                            </div>
+                          )}
+                        </>
+                      );
+                    })()
+                  )}
+                </div>
+
+                {/* Subtle Footer under EVERY bubble: Timestamp + AI Control Actions */}
+                <div
+                  className={`mt-1 flex flex-wrap items-center gap-1.5 px-0.5 text-[10.5px] text-slate-400 ${
+                    isUser ? "flex-row-reverse" : "flex-row"
+                  }`}
+                >
+                  <span
+                    className="font-mono"
+                    title={formatFullTimestampTooltip(msg.createdAt)}
+                  >
+                    {formatBubbleTimestamp(msg.createdAt, language)}
+                    {msg.meta?.model ? ` · ${msg.meta.model}` : ""}
+                  </span>
+                  <CopyBubbleButton text={msg.content} alignRight={isUser} />
+
+                  {/* User message control: Rewind to before this turn & restore text to composer */}
+                  {isUser && !isTempMsg && !sending && !reviewRunning && (
+                    <button
+                      type="button"
+                      onClick={() => onRewindToMessage(msg, "before")}
+                      title={t("chat.rewindEditTitle")}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 opacity-0 transition hover:bg-slate-200/60 hover:text-slate-700 group-hover/msg:opacity-100"
+                    >
+                      <RotateCcw className="h-3 w-3" />
+                      <span>{t("chat.rewindEdit")}</span>
+                    </button>
+                  )}
+
+                  {/* Aborted AI reply shortcut: Continue generation right away */}
+                  {isAbortedReply && isLatestMessage && !sending && !reviewRunning && (
+                    <button
+                      type="button"
+                      onClick={() => onContinueAborted(msg)}
+                      title={t("chat.continueGenTitle")}
+                      className="inline-flex items-center gap-1 rounded-md bg-slate-900 px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-slate-800"
+                    >
+                      <Play className="h-2.5 w-2.5 fill-current" />
+                      <span>{t("chat.continueGen")}</span>
+                    </button>
+                  )}
+
+                  {/* Rewind / Restore checkpoint to any earlier AI reply */}
+                  {!isUser && hasLaterMessages && !sending && !reviewRunning && (
+                    <button
+                      type="button"
+                      onClick={() => onRewindToMessage(msg, "after")}
+                      title={t("chat.restoreHereTitle")}
+                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 opacity-0 transition hover:bg-amber-100/80 hover:text-amber-800 group-hover/msg:opacity-100"
+                    >
+                      <History className="h-3 w-3" />
+                      <span>{t("chat.restoreHere")}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </React.Fragment>
+        );
+      })}
+    </>
+  );
+});
+
+export function ChatStage({
+  room,
+  layoutWidthPx,
+  messages,
+  oldestPrevSegId,
+  hasMoreOlder = false,
+  loadingOlder = false,
+  nextSegId,
+  viewingSegmentId,
+  viewingSegmentTopic,
+  hub,
+  health,
+  inputText,
+  attachments,
+  sending,
+  stopping = false,
+  streamingText,
+  streamingSteps,
+  taskPlan = null,
+  onDismissTaskPlan,
+  interactivePrompt = null,
+  onSubmitInteractivePrompt,
+  onDismissInteractivePrompt,
+  pendingApprovals = [],
+  streamingPersona,
+  streamingBadgeText = null,
+  streamingStartedAt = null,
+  allPersonas = [],
+  allRooms = [],
+  reviewRunning,
+  liveReview,
+  composerRef,
+  onInputChange,
+  onAttachmentsChange,
+  onSend,
+  onStop,
+  onResolveApproval,
+  onRewindToMessage,
+  onContinueAborted,
+  onLoadOlderSegment,
+  onLoadNextSegment,
+  onBackToLatestSegment,
+  chatInfoOpen = false,
+  onOpenInfoSheet,
+  onOpenPersonaProfile,
+  highlightedMessageId = null,
+  onOpenOriginRoom,
+  returnToGroup = null,
+  onReturnToGroup,
+  onToggleMobileSidebar,
+  leftSidebarCollapsed = false,
+  onExpandLeftSidebar,
+  enableArtifactPreview = true,
+  artifactDrawerOpen = false,
+  onToggleArtifactDrawer,
+  enableMentions = true,
+  enableSquadPlugin = false,
+  squadBoardOpen = false,
+  onOpenSquadBoard,
+  onExecuteSquadPlan,
+  onOpenArtifact,
+  onSelectModel,
+  onOpenModelSettings,
+  onNotice,
+}: ChatStageProps) {
+  const isGroup = room.kind === "group" || room.personas.length > 1;
+  const activePersona: Persona | null =
+    room.personas.find((p) => p.id === room.activePersonaId) || room.personas[0] || null;
+  const isViewingHistoricalSegment = Boolean(
+    viewingSegmentId && nextSegId && viewingSegmentId !== room.activeSegmentId,
+  );
+
+  const personaMap = useMemo(() => {
+    const map = new Map<string, Persona>();
+    for (const p of allPersonas) map.set(p.id, p);
+    for (const p of room.personas) map.set(p.id, p);
+    return map;
+  }, [allPersonas, room.personas]);
+
+  const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const scrollContentRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const initialScrollSettledRef = useRef<boolean>(false);
+  const autoLoadLockRef = useRef<boolean>(false);
+  const pendingPrependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  type ReadingAnchor =
+    | { pinnedBottom: true }
+    | {
+        pinnedBottom: false;
+        messageId: string;
+        mode: "top" | "ratio";
+        viewportOffsetPx: number;
+        ratioInMessage: number;
+      };
+  const readingAnchorRef = useRef<ReadingAnchor>({ pinnedBottom: true });
+  const isResizeLockActiveRef = useRef<boolean>(false);
+  const resizeLockTimerRef = useRef<number | null>(null);
+  const lastContainerSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
+  const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
+  const highlightedMessageIdRef = useRef<string | null>(highlightedMessageId);
+  highlightedMessageIdRef.current = highlightedMessageId;
+
+  const captureReadingAnchor = useCallback((el: HTMLElement): ReadingAnchor => {
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distance < 90 || isNearBottomRef.current) {
+      return { pinnedBottom: true };
+    }
+    const containerRect = el.getBoundingClientRect();
+    if (containerRect.height < 40) {
+      return readingAnchorRef.current;
+    }
+    const readingLineOffset = Math.min(120, Math.round(containerRect.height * 0.25));
+    const readingLineY = containerRect.top + readingLineOffset;
+    const nodes = el.querySelectorAll<HTMLElement>("[data-message-id]");
+    let fallbackNode: HTMLElement | null = null;
+    let fallbackRect: DOMRect | null = null;
+
+    for (let i = 0; i < nodes.length; i += 1) {
+      const node = nodes[i];
+      const rect = node.getBoundingClientRect();
+      if (rect.height <= 0) continue;
+      if (rect.top <= readingLineY && rect.bottom >= readingLineY) {
+        const messageId = node.dataset.messageId;
+        if (messageId) {
+          const ratio = Math.max(0, Math.min(1, (readingLineY - rect.top) / Math.max(1, rect.height)));
+          return {
+            pinnedBottom: false,
+            messageId,
+            mode: "ratio",
+            viewportOffsetPx: readingLineOffset,
+            ratioInMessage: ratio,
+          };
+        }
+      }
+      if (!fallbackNode && rect.bottom > containerRect.top + 8) {
+        fallbackNode = node;
+        fallbackRect = rect;
+      }
+    }
+
+    if (fallbackNode?.dataset.messageId && fallbackRect) {
+      return {
+        pinnedBottom: false,
+        messageId: fallbackNode.dataset.messageId,
+        mode: "top",
+        viewportOffsetPx: fallbackRect.top - containerRect.top,
+        ratioInMessage: 0,
+      };
+    }
+    return { pinnedBottom: true };
+  }, []);
+
+  const restoreReadingAnchor = useCallback((el: HTMLElement) => {
+    const anchor = readingAnchorRef.current;
+    if (!anchor) return;
+    if (anchor.pinnedBottom) {
+      const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - maxTop) >= 0.5) {
+        el.scrollTop = maxTop;
+      }
+      isNearBottomRef.current = true;
+      return;
+    }
+    const target = el.querySelector<HTMLElement>(
+      `[data-message-id="${CSS.escape(anchor.messageId)}"]`,
+    );
+    if (!target) return;
+    const containerRect = el.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    if (containerRect.height < 40 || targetRect.height <= 0) return;
+
+    const targetAbsTop = el.scrollTop + (targetRect.top - containerRect.top);
+    const rawNextTop =
+      anchor.mode === "ratio"
+        ? targetAbsTop + anchor.ratioInMessage * targetRect.height - anchor.viewportOffsetPx
+        : targetAbsTop - anchor.viewportOffsetPx;
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const clampedTop = Math.max(0, Math.min(maxTop, rawNextTop));
+    if (Math.abs(el.scrollTop - clampedTop) >= 0.5) {
+      el.scrollTop = clampedTop;
+    }
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    isNearBottomRef.current = distance < 90;
+  }, []);
+
+  const handlePreviewImage = useCallback((url: string, name: string) => {
+    setPreviewImage({ url, name });
+  }, []);
+
+  const handleTriggerLoadOlder = useCallback(() => {
+    if (loadingOlder || autoLoadLockRef.current) return;
+    autoLoadLockRef.current = true;
+    const el = scrollContainerRef.current;
+    if (el) {
+      pendingPrependAnchorRef.current = {
+        scrollHeight: el.scrollHeight,
+        scrollTop: el.scrollTop,
+      };
+    }
+    onLoadOlderSegment();
+  }, [loadingOlder, onLoadOlderSegment]);
+
+  // Release auto-load lock (and stale anchor if fetch returned 0 items or failed) once older fetch settles
+  useEffect(() => {
+    if (!loadingOlder) {
+      autoLoadLockRef.current = false;
+      pendingPrependAnchorRef.current = null;
+    }
+  }, [loadingOlder, messages.length]);
+
+  // Preserve exact 1x scroll anchor when prepending older messages at the top
+  // (assigning prevScrollTop + deltaH is idempotent even if browser scroll-anchoring runs)
+  useLayoutEffect(() => {
+    const anchor = pendingPrependAnchorRef.current;
+    if (!anchor) return;
+    const el = scrollContainerRef.current;
+    if (el && el.scrollHeight > anchor.scrollHeight) {
+      el.scrollTop = anchor.scrollTop + (el.scrollHeight - anchor.scrollHeight);
+      pendingPrependAnchorRef.current = null;
+    }
+  }, [messages.length]);
+
+  const smoothStreamingText = useSmoothedStreamingText(streamingText, sending);
+
+  const scrollToBottom = (smooth = false) => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    if (smooth) {
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+    } else {
+      el.scrollTop = el.scrollHeight;
+    }
+    isNearBottomRef.current = true;
+    readingAnchorRef.current = { pinnedBottom: true };
+    setShowScrollBottomBtn(false);
+  };
+
+  // Snap to bottom cleanly when switching rooms (with timer fallback when rAF is throttled in background tabs)
+  useEffect(() => {
+    pendingPrependAnchorRef.current = null;
+    initialScrollSettledRef.current = false;
+    autoLoadLockRef.current = false;
+    isNearBottomRef.current = true;
+    readingAnchorRef.current = { pinnedBottom: true };
+    isResizeLockActiveRef.current = false;
+    if (resizeLockTimerRef.current !== null) {
+      window.clearTimeout(resizeLockTimerRef.current);
+      resizeLockTimerRef.current = null;
+    }
+    setShowScrollBottomBtn(false);
+    let settled = false;
+    const settle = () => {
+      if (settled) return;
+      settled = true;
+      if (
+        !isViewingHistoricalSegment &&
+        isNearBottomRef.current &&
+        !highlightedMessageIdRef.current
+      ) {
+        scrollToBottom(false);
+      } else if (scrollContainerRef.current) {
+        readingAnchorRef.current = captureReadingAnchor(scrollContainerRef.current);
+      }
+      if (scrollContainerRef.current) {
+        lastContainerSizeRef.current = {
+          w: scrollContainerRef.current.clientWidth,
+          h: scrollContainerRef.current.clientHeight,
+        };
+      }
+      initialScrollSettledRef.current = true;
+    };
+    const raf = requestAnimationFrame(settle);
+    const timer = window.setTimeout(settle, 80);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(timer);
+    };
+  }, [room.id, isViewingHistoricalSegment, captureReadingAnchor]);
+
+  const triggerResizeAnchorLock = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (!container || pendingPrependAnchorRef.current !== null) return;
+    if (container.clientWidth < 120 || container.clientHeight < 60) return;
+
+    isResizeLockActiveRef.current = true;
+    if (resizeLockTimerRef.current !== null) {
+      window.clearTimeout(resizeLockTimerRef.current);
+    }
+    resizeLockTimerRef.current = window.setTimeout(() => {
+      isResizeLockActiveRef.current = false;
+      resizeLockTimerRef.current = null;
+    }, 300);
+
+    restoreReadingAnchor(container);
+  }, [restoreReadingAnchor]);
+
+  // Pre-paint synchronous reading-anchor lock whenever center column width changes
+  // (left/right pane toggle, ResizableDivider drag, or window resize) -> zero 1-frame jump!
+  const prevLayoutWidthPropRef = useRef<number | undefined>(layoutWidthPx);
+  useLayoutEffect(() => {
+    const prev = prevLayoutWidthPropRef.current;
+    prevLayoutWidthPropRef.current = layoutWidthPx;
+    if (prev === undefined || layoutWidthPx === undefined || Math.abs(layoutWidthPx - prev) < 1) {
+      return;
+    }
+    triggerResizeAnchorLock();
+  }, [layoutWidthPx, triggerResizeAnchorLock]);
+
+  // Viewport Reading-Anchor Lock: keep the exact message & reading position visually pinned
+  // when left/right panes toggle open/closed, dividers are dragged, or the window resizes.
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    const content = scrollContentRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+
+    lastContainerSizeRef.current = {
+      w: container.clientWidth,
+      h: container.clientHeight,
+    };
+
+    let pendingRaf: number | null = null;
+    const releaseResizeLock = () => {
+      isResizeLockActiveRef.current = false;
+      if (resizeLockTimerRef.current !== null) {
+        window.clearTimeout(resizeLockTimerRef.current);
+        resizeLockTimerRef.current = null;
+      }
+    };
+
+    const scheduleAnchorRestore = () => {
+      if (!initialScrollSettledRef.current || pendingPrependAnchorRef.current !== null) return;
+      if (container.clientWidth < 120 || container.clientHeight < 60) return;
+
+      triggerResizeAnchorLock();
+      if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
+      pendingRaf = requestAnimationFrame(() => {
+        pendingRaf = null;
+        if (isResizeLockActiveRef.current) {
+          restoreReadingAnchor(container);
+        }
+      });
+    };
+
+    const containerRo = new ResizeObserver(() => {
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      // Ignore temporary collapse when right pane expands fullscreen so anchor stays intact
+      if (w < 120 || h < 60) return;
+      const prev = lastContainerSizeRef.current;
+      const changed = Math.abs(w - prev.w) >= 1 || Math.abs(h - prev.h) >= 1;
+      lastContainerSizeRef.current = { w, h };
+      if (!changed) return;
+      scheduleAnchorRestore();
+    });
+    containerRo.observe(container);
+
+    // Also re-lock if inner bubbles reflow 1 frame after a width change (e.g. collapsible bubbles / images)
+    let contentRo: ResizeObserver | null = null;
+    if (content) {
+      contentRo = new ResizeObserver(() => {
+        if (!isResizeLockActiveRef.current) return;
+        if (pendingPrependAnchorRef.current !== null) return;
+        restoreReadingAnchor(container);
+      });
+      contentRo.observe(content);
+    }
+
+    // Any deliberate user scroll immediately releases resize-lock so manual scrolling stays 100% responsive
+    const onUserScrollIntent = () => {
+      if (isResizeLockActiveRef.current) {
+        releaseResizeLock();
+      }
+    };
+    container.addEventListener("wheel", onUserScrollIntent, { passive: true });
+    container.addEventListener("touchstart", onUserScrollIntent, { passive: true });
+    container.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+
+    return () => {
+      containerRo.disconnect();
+      contentRo?.disconnect();
+      container.removeEventListener("wheel", onUserScrollIntent);
+      container.removeEventListener("touchstart", onUserScrollIntent);
+      container.removeEventListener("pointerdown", onUserScrollIntent);
+      if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
+      releaseResizeLock();
+    };
+  }, [room.id, restoreReadingAnchor, triggerResizeAnchorLock]);
+
+  // Smart stick-to-bottom: only follows when user is already near bottom (and not prepending older history or jumping to a search hit)
+  useLayoutEffect(() => {
+    if (
+      isViewingHistoricalSegment ||
+      pendingPrependAnchorRef.current !== null ||
+      Boolean(highlightedMessageIdRef.current)
+    ) {
+      return;
+    }
+    if (isNearBottomRef.current) {
+      scrollToBottom(false);
+    }
+  }, [
+    messages.length,
+    sending,
+    streamingSteps.length,
+    smoothStreamingText,
+    liveReview?.members.map((m) => m.text.length).join(","),
+    isViewingHistoricalSegment,
+  ]);
+
+  // Scroll smoothly to a search-targeted message when highlightedMessageId is present in current feed
+  useEffect(() => {
+    if (!highlightedMessageId) return;
+    const exists = messages.some((m) => m.id === highlightedMessageId);
+    if (!exists) return;
+    const raf = requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      const target = container?.querySelector<HTMLElement>(
+        `[data-message-id="${CSS.escape(highlightedMessageId)}"]`,
+      );
+      if (target) {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        isNearBottomRef.current = false;
+        readingAnchorRef.current = {
+          pinnedBottom: false,
+          messageId: highlightedMessageId,
+          mode: "ratio",
+          viewportOffsetPx: Math.round((container?.clientHeight || 400) * 0.5),
+          ratioInMessage: 0.5,
+        };
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [highlightedMessageId, messages]);
+
+  const { language, t } = useAppPreferences();
+  const canLoadOlder = Boolean(hasMoreOlder || oldestPrevSegId);
+
+  const handleScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    // Ignore synthetic scroll events triggered while locking reading anchor during pane width changes
+    if (isResizeLockActiveRef.current) return;
+    if (!initialScrollSettledRef.current) {
+      initialScrollSettledRef.current = true;
+    }
+
+    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distance < 90;
+    isNearBottomRef.current = near;
+    readingAnchorRef.current = captureReadingAnchor(el);
+    setShowScrollBottomBtn(!near && distance > 200);
+
+    // Seamless WeChat-style auto-load when user scrolls near the very top
+    if (
+      initialScrollSettledRef.current &&
+      canLoadOlder &&
+      !loadingOlder &&
+      !autoLoadLockRef.current &&
+      el.scrollHeight > el.clientHeight + 24 &&
+      el.scrollTop <= 80
+    ) {
+      handleTriggerLoadOlder();
+    }
+  };
+
+  return (
+    <div className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-white">
+      {/* Clean 52px Floating Card Header (aligned with Sidebar & RightPaneHost) */}
+      <header
+        onMouseDown={handleFramelessTopbarMouseDown}
+        className="flex h-[52px] w-full min-w-0 shrink-0 select-none items-center justify-between gap-2 border-b border-slate-100 bg-white pl-5 pr-3"
+      >
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <button
+            type="button"
+            onClick={onToggleMobileSidebar}
+            title={t("chat.openMobileSidebar")}
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 md:hidden"
+          >
+            <Menu className="h-4 w-4" />
+          </button>
+
+          {leftSidebarCollapsed && onExpandLeftSidebar && (
+            <button
+              type="button"
+              onClick={onExpandLeftSidebar}
+              title={t("chat.openLeftSidebar")}
+              aria-label={t("chat.openLeftSidebar")}
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 md:flex"
+            >
+              <PanelLeft className="h-[15px] w-[15px]" />
+            </button>
+          )}
+
+          {returnToGroup && onReturnToGroup && (
+            <button
+              type="button"
+              onClick={() => onReturnToGroup(returnToGroup.id)}
+              title={
+                language === "en"
+                  ? `Back to group: ${returnToGroup.name}`
+                  : `返回群聊：${returnToGroup.name}`
+              }
+              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-slate-100/90 px-2 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-200/80 hover:text-slate-900"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+              <span>{language === "en" ? "Back to group" : "返回群聊"}</span>
+            </button>
+          )}
+
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-slate-900">
+              {room.name}
+            </h1>
+            {isGroup && (
+              <span className="shrink-0 text-xs font-normal text-slate-400">
+                ({room.personas.length})
+              </span>
+            )}
+          </div>
+        </div>
+
+        {!artifactDrawerOpen && onToggleArtifactDrawer && (
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={onToggleArtifactDrawer}
+              title={t("chat.openRightPane")}
+              aria-label={t("chat.openRightPane")}
+              aria-pressed={false}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+            >
+              <PanelRight className="h-[15px] w-[15px]" />
+            </button>
+          </div>
+        )}
+      </header>
+
+      {/* Historical Segment Bookmark Banner (only shown when inspecting an older segment) */}
+      {isViewingHistoricalSegment && (
+        <div className="flex w-full min-w-0 shrink-0 items-center justify-between gap-2 border-b border-blue-200/80 bg-blue-50/90 px-4 py-2 text-xs text-blue-800">
+          <div className="flex min-w-0 items-center gap-2">
+            <Bookmark className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+            <span className="truncate">
+              {language === "en" ? "History" : "历史记录"}
+              {viewingSegmentTopic ? `「${viewingSegmentTopic}」` : ""}
+              <span className="ml-1 font-mono text-[11px] text-blue-600">
+                ({viewingSegmentId})
+              </span>
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {nextSegId && (
+              <button
+                type="button"
+                onClick={onLoadNextSegment}
+                className="inline-flex items-center gap-1 rounded-lg bg-white px-2.5 py-1 text-[11px] font-medium text-blue-700 ring-1 ring-blue-200 hover:bg-blue-100/50"
+              >
+                <span>{language === "en" ? "Next" : "下一段"}</span>
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onBackToLatestSegment}
+              className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>{language === "en" ? "Latest" : "回到最新"}</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Message Stream */}
+      <section
+        ref={scrollContainerRef}
+        onScroll={handleScroll}
+        style={{ overflowAnchor: "none" }}
+        className="w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-5 sm:px-6"
+      >
+        <div
+          ref={scrollContentRef}
+          className="mx-auto flex min-h-[calc(100%+1px)] w-full max-w-3xl min-w-0 flex-col gap-4"
+        >
+          {canLoadOlder && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                disabled={loadingOlder}
+                onClick={handleTriggerLoadOlder}
+                className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3.5 py-1 text-xs text-slate-600 shadow-2xs transition hover:border-slate-300 hover:text-slate-900 disabled:opacity-50"
+              >
+                {loadingOlder ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Layers className="h-3.5 w-3.5" />
+                )}
+                <span>{loadingOlder ? t("chat.loadingOlder") : t("chat.loadOlder")}</span>
+              </button>
+            </div>
+          )}
+
+          {messages.length === 0 && !sending && !liveReview && (
+            <div className="py-16 text-center text-xs leading-relaxed text-slate-400">
+              {isGroup
+                ? t("chat.emptyGroup")
+                : `${t("chat.emptyDirectPrefix")} ${room.name}${t("chat.emptyDirectSuffix") ? ` ${t("chat.emptyDirectSuffix")}` : ""}`}
+            </div>
+          )}
+
+          <ChatMessageList
+            messages={messages}
+            room={room}
+            isGroup={isGroup}
+            activePersona={activePersona}
+            personaMap={personaMap}
+            isViewingHistoricalSegment={isViewingHistoricalSegment}
+            sending={sending}
+            reviewRunning={reviewRunning}
+            enableArtifactPreview={enableArtifactPreview}
+            enableSquadPlugin={enableSquadPlugin}
+            highlightedMessageId={highlightedMessageId}
+            onOpenPersonaProfile={onOpenPersonaProfile}
+            onOpenOriginRoom={onOpenOriginRoom}
+            onPreviewImage={handlePreviewImage}
+            onOpenArtifact={onOpenArtifact}
+            onOpenSquadBoard={onOpenSquadBoard}
+            onExecuteSquadPlan={onExecuteSquadPlan}
+            onRewindToMessage={onRewindToMessage}
+            onContinueAborted={onContinueAborted}
+          />
+
+          {/* Live Streaming Single/Host Reply */}
+          {sending && (() => {
+            const liveSpeaker = streamingPersona || activePersona;
+            return (
+              <div className="flex w-full min-w-0 gap-2.5">
+                <PersonaAvatar
+                  avatar={liveSpeaker?.avatar}
+                  name={liveSpeaker?.name}
+                  unknown={!isGroup && liveSpeaker?.profileInitialized === false}
+                  className="h-8 w-8 rounded-xl shadow-2xs"
+                  emojiClassName="text-base"
+                />
+                <div className="flex min-w-0 max-w-[85%] flex-col items-start sm:max-w-[78%]">
+                  {isGroup && liveSpeaker && (
+                    <div className="mb-1 flex items-center gap-1.5 px-0.5 text-[11px] font-medium text-slate-500">
+                      <span>{liveSpeaker.name}</span>
+                      {streamingBadgeText && (
+                        <span className="inline-flex items-center rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 ring-1 ring-indigo-200/70">
+                          {streamingBadgeText}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  <ExecutionTimeline
+                    steps={
+                      streamingSteps.length > 0
+                        ? streamingSteps
+                        : [
+                            {
+                              id: "boot",
+                              kind: "thinking",
+                              title: language === "en" ? "Thinking" : "正在思考",
+                              state: "active",
+                            },
+                          ]
+                    }
+                    live
+                    startedAt={streamingStartedAt}
+                    hasStartedText={Boolean(smoothStreamingText)}
+                  />
+
+                  {pendingApprovals.length > 0 && onResolveApproval && (
+                    <div className="w-full space-y-2">
+                      {pendingApprovals.map((req) => (
+                        <PermissionPromptCard
+                          key={req.requestId}
+                          request={req}
+                          onResolve={onResolveApproval}
+                        />
+                      ))}
+                    </div>
+                  )}
+
+                  {smoothStreamingText && (() => {
+                    const liveSquad = enableSquadPlugin
+                      ? extractSquadPlanFromMessage(smoothStreamingText, language)
+                      : { displayMarkdown: smoothStreamingText, plan: null, streamingDraftPending: false };
+                    return (
+                      <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+                        {liveSquad.displayMarkdown && (
+                          <MarkdownRenderer
+                            text={liveSquad.displayMarkdown}
+                            streaming
+                            onOpenArtifact={onOpenArtifact}
+                          />
+                        )}
+                        {liveSquad.streamingDraftPending && (
+                          <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/70">
+                            <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
+                            <span>
+                              {language === "en" ? "Preparing team plan…" : "正在整理群聊分工方案…"}
+                            </span>
+                          </div>
+                        )}
+                        {liveSquad.plan && (
+                          <SquadDispatchCard
+                            recordKey={`${room.id}:streaming`}
+                            plan={liveSquad.plan}
+                            disabled
+                          />
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </div>
+            );
+          })()}
+
+          {/* Live Parallel Cross-Review (`@所有人`) Cards Inline in Group Stream */}
+          {liveReview && (
+            <div className="w-full min-w-0 space-y-2.5">
+              <div className="flex justify-end">
+                <div className="tedcub-user-bubble max-w-[85%] rounded-2xl px-3.5 py-2.5 sm:max-w-[78%]">
+                  <div className="mb-1 flex items-center justify-between gap-3 text-[10.5px] font-medium text-white/95">
+                    <span>📢 @所有人 · 并行交叉审核中</span>
+                  </div>
+                  <div className="whitespace-pre-wrap break-words text-[14px] leading-relaxed">
+                    {liveReview.topic}
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                {liveReview.members.map((m) => (
+                  <div
+                    key={m.personaId}
+                    className="flex min-w-0 flex-col overflow-hidden rounded-2xl border border-indigo-200/80 bg-white p-3.5 shadow-2xs"
+                  >
+                    <div className="mb-2 flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                      <div className="flex min-w-0 items-center gap-2">
+                        <PersonaAvatar
+                          avatar={m.avatar}
+                          name={m.name}
+                          className="h-7 w-7 rounded-lg"
+                          emojiClassName="text-sm"
+                        />
+                        <span className="truncate text-xs font-semibold text-slate-900">
+                          {m.name}
+                        </span>
+                      </div>
+                      <span className="shrink-0 text-[10.5px] text-slate-400">
+                        {m.status === "done" ? (
+                          <span className="inline-flex items-center gap-1 text-emerald-600">
+                            <CheckCircle2 className="h-3 w-3" /> 完成
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 text-slate-500">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            {m.status === "streaming" ? "输入中" : "思考中"}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <div className="min-w-0 flex-1 text-xs text-slate-700">
+                      {m.text ? (
+                        <MarkdownRenderer
+                          text={m.text}
+                          streaming={m.status === "streaming"}
+                          onOpenArtifact={onOpenArtifact}
+                        />
+                      ) : (
+                        <div className="py-3 text-slate-400">正在独立审阅…</div>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Codex-style Minimalist Bottom Composer + Seamless Top-Docked Drawer (Steps / Interactive Q&A) */}
+      <footer className="w-full min-w-0 shrink-0 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc] to-transparent px-3 pb-4 pt-1.5 sm:px-6">
+        <div className="relative mx-auto w-full max-w-3xl min-w-0">
+          {/* Floating Scroll-to-Bottom Button: anchored dead-center right above the composer & any docked tray */}
+          {showScrollBottomBtn && (
+            <button
+              type="button"
+              onClick={() => scrollToBottom(true)}
+              title={language === "en" ? "Scroll to bottom" : "回到底部"}
+              aria-label={language === "en" ? "Scroll to bottom" : "回到底部"}
+              className="absolute bottom-full left-1/2 z-20 mb-2.5 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-slate-200/90 bg-white/95 text-slate-600 shadow-md backdrop-blur-sm transition-all hover:bg-slate-900 hover:text-white"
+            >
+              <ArrowDown className="h-4 w-4" />
+            </button>
+          )}
+          {!sending &&
+          !reviewRunning &&
+          interactivePrompt &&
+          onSubmitInteractivePrompt &&
+          onDismissInteractivePrompt ? (
+            <InteractivePromptTray
+              prompt={interactivePrompt}
+              disabled={sending || reviewRunning}
+              onSubmit={onSubmitInteractivePrompt}
+              onDismiss={onDismissInteractivePrompt}
+            />
+          ) : taskPlan && onDismissTaskPlan ? (
+            <TaskPlanTray plan={taskPlan} onDismiss={onDismissTaskPlan} />
+          ) : null}
+          <div className="relative z-10">
+            <ChatComposer
+              value={inputText}
+              attachments={attachments}
+              disabled={sending || reviewRunning}
+              streaming={sending || reviewRunning}
+              stopping={stopping}
+              allowSendWhileStreaming={true}
+              isGroup={isGroup}
+              currentRoomId={room.id}
+              groupMembers={room.personas}
+              rooms={allRooms}
+              hub={hub}
+              health={health}
+              enableMentions={enableMentions}
+              placeholder={
+                sending || reviewRunning
+                  ? language === "en"
+                    ? "Running… type to append & merge mid-flight, or press Esc to stop"
+                    : "AI 思考/执行中… 可直接输入追加想法点击发送（断点续传），或按 Esc 停止"
+                  : isGroup
+                    ? t("chat.composerGroupPlaceholder")
+                    : t("chat.composerPlaceholder")
+              }
+              onChange={onInputChange}
+              onAttachmentsChange={onAttachmentsChange}
+              onSubmit={onSend}
+              onStop={onStop}
+              onSelectModel={onSelectModel}
+              onOpenModelSettings={onOpenModelSettings}
+              onOpenArtifact={onOpenArtifact}
+              onNotice={onNotice}
+              inputRefExternal={composerRef}
+            />
+          </div>
+        </div>
+      </footer>
+
+      {/* Image Lightbox Preview */}
+      {previewImage && (
+        <div
+          onClick={() => setPreviewImage(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 p-6"
+        >
+          <button
+            type="button"
+            onClick={() => setPreviewImage(null)}
+            className="absolute right-5 top-5 flex h-9 w-9 items-center justify-center rounded-full bg-white/15 text-white hover:bg-white/25"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={previewImage.url}
+            alt={previewImage.name}
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[88vh] max-w-[92vw] rounded-xl object-contain shadow-2xl"
+          />
+        </div>
+      )}
+    </div>
+  );
+}

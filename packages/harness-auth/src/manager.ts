@@ -1,0 +1,426 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { createPresetPolicy, evaluatePolicy, normalizeDirPath } from "./policy.js";
+import type {
+  ApprovalDecision,
+  AuthAuditEntry,
+  AuthorizationResult,
+  HarnessAuthPolicy,
+  PendingApprovalRequest,
+  PermissionCheckInput,
+  PermissionProfilePreset,
+} from "./types.js";
+
+interface PendingEntry {
+  request: PendingApprovalRequest;
+  grantKey: string;
+  targetPaths: string[];
+  resolve: (decision: ApprovalDecision | "timeout" | "aborted") => void;
+  timer: NodeJS.Timeout;
+  cleanupAbort?: () => void;
+}
+
+export type AuthEvent =
+  | { type: "permission_request"; request: PendingApprovalRequest }
+  | {
+      type: "permission_resolved";
+      requestId: string;
+      roomId?: string;
+      allowed: boolean;
+      decision: AuthorizationResult["decision"];
+      reason: string;
+    };
+
+export type AuthEventListener = (ev: AuthEvent) => void;
+
+export interface HarnessAuthManagerOptions {
+  dataDir: string;
+  defaultAllowedDirectories?: string[];
+  approvalTimeoutMs?: number;
+}
+
+/**
+ * Cross-platform Harness Authorization Manager (Layer 2B).
+ * Combines Codex-style sandbox/approval modes with OpenCode-style capability rules
+ * and an async interactive ApprovalGate shared by BOTH our own Pi Harness tools
+ * AND external CLI/IDE runner plugins (like `agy acp`).
+ */
+export class HarnessAuthManager {
+  private readonly policyFilePath: string;
+  private readonly approvalTimeoutMs: number;
+  private policy: HarnessAuthPolicy;
+  private readonly sessionGrants = new Map<string, Set<string>>();
+  private readonly pending = new Map<string, PendingEntry>();
+  private readonly auditLog: AuthAuditEntry[] = [];
+  private readonly listeners = new Set<AuthEventListener>();
+
+  constructor(opts: HarnessAuthManagerOptions) {
+    this.policyFilePath = path.join(opts.dataDir, "permissions.json");
+    this.approvalTimeoutMs = opts.approvalTimeoutMs ?? 5 * 60 * 1000;
+    this.policy = this.loadOrInitPolicy(opts.defaultAllowedDirectories || []);
+  }
+
+  private loadOrInitPolicy(defaultAllowedDirs: string[]): HarnessAuthPolicy {
+    try {
+      if (fs.existsSync(this.policyFilePath)) {
+        const raw = fs.readFileSync(this.policyFilePath, "utf-8");
+        const parsed = JSON.parse(raw) as Partial<HarnessAuthPolicy>;
+        const base = createPresetPolicy(parsed.preset || "workspace", defaultAllowedDirs);
+        return {
+          ...base,
+          ...parsed,
+          capabilities: {
+            ...base.capabilities,
+            ...(parsed.capabilities || {}),
+          },
+          allowedDirectories: Array.isArray(parsed.allowedDirectories)
+            ? parsed.allowedDirectories
+            : base.allowedDirectories,
+          commandRules: Array.isArray(parsed.commandRules)
+            ? parsed.commandRules
+            : base.commandRules,
+          deniedPaths: Array.isArray(parsed.deniedPaths)
+            ? parsed.deniedPaths
+            : base.deniedPaths,
+        };
+      }
+    } catch {
+      // Fall through to clean default policy
+    }
+    const fresh = createPresetPolicy("workspace", defaultAllowedDirs);
+    this.savePolicy(fresh);
+    return fresh;
+  }
+
+  private savePolicy(next: HarnessAuthPolicy): void {
+    try {
+      fs.mkdirSync(path.dirname(this.policyFilePath), { recursive: true });
+      fs.writeFileSync(this.policyFilePath, `${JSON.stringify(next, null, 2)}\n`, "utf-8");
+    } catch {
+      // Ignore write failures in read-only test contexts
+    }
+  }
+
+  private emit(ev: AuthEvent): void {
+    for (const fn of Array.from(this.listeners)) {
+      try {
+        fn(ev);
+      } catch {
+        // Ignore subscriber error
+      }
+    }
+  }
+
+  subscribe(listener: AuthEventListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  getPolicy(): HarnessAuthPolicy {
+    return structuredClone(this.policy);
+  }
+
+  applyPreset(preset: PermissionProfilePreset): HarnessAuthPolicy {
+    const next = createPresetPolicy(preset, this.policy.allowedDirectories);
+    this.policy = next;
+    this.savePolicy(next);
+    return this.getPolicy();
+  }
+
+  updatePolicy(patch: Partial<HarnessAuthPolicy>): HarnessAuthPolicy {
+    const base = patch.preset && patch.preset !== this.policy.preset
+      ? createPresetPolicy(patch.preset, patch.allowedDirectories ?? this.policy.allowedDirectories)
+      : this.policy;
+
+    const next: HarnessAuthPolicy = {
+      ...base,
+      ...patch,
+      capabilities: {
+        ...base.capabilities,
+        ...(patch.capabilities || {}),
+      },
+      allowedDirectories: Array.isArray(patch.allowedDirectories)
+        ? Array.from(new Set(patch.allowedDirectories.map((d) => d.trim()).filter(Boolean)))
+        : base.allowedDirectories,
+      commandRules: Array.isArray(patch.commandRules) ? patch.commandRules : base.commandRules,
+      deniedPaths: Array.isArray(patch.deniedPaths) ? patch.deniedPaths : base.deniedPaths,
+      updatedAt: new Date().toISOString(),
+    };
+    this.policy = next;
+    this.savePolicy(next);
+    return this.getPolicy();
+  }
+
+  addAllowedDirectory(dirPath: string): HarnessAuthPolicy {
+    const trimmed = dirPath.trim();
+    if (!trimmed) return this.getPolicy();
+    const norm = normalizeDirPath(trimmed);
+    const exists = this.policy.allowedDirectories.some((d) => normalizeDirPath(d) === norm);
+    if (!exists) {
+      this.policy = {
+        ...this.policy,
+        allowedDirectories: [...this.policy.allowedDirectories, trimmed],
+        updatedAt: new Date().toISOString(),
+      };
+      this.savePolicy(this.policy);
+    }
+    return this.getPolicy();
+  }
+
+  removeAllowedDirectory(dirPath: string): HarnessAuthPolicy {
+    const norm = normalizeDirPath(dirPath);
+    this.policy = {
+      ...this.policy,
+      allowedDirectories: this.policy.allowedDirectories.filter(
+        (d) => d !== dirPath && normalizeDirPath(d) !== norm,
+      ),
+      updatedAt: new Date().toISOString(),
+    };
+    this.savePolicy(this.policy);
+    return this.getPolicy();
+  }
+
+  clearSessionGrants(roomId?: string): void {
+    if (roomId) {
+      this.sessionGrants.delete(roomId);
+    } else {
+      this.sessionGrants.clear();
+    }
+  }
+
+  listPending(roomId?: string): PendingApprovalRequest[] {
+    const all = Array.from(this.pending.values()).map((e) => e.request);
+    return roomId ? all.filter((r) => !r.roomId || r.roomId === roomId) : all;
+  }
+
+  /**
+   * Immediately cancels and rejects all pending interactive approval requests belonging to a room
+   * (e.g. when the room is deleted, cleared, hidden, or terminated by the process whitelist reaper).
+   */
+  cancelPendingForRoom(
+    roomId: string,
+    options?: { clearSessionGrants?: boolean },
+  ): number {
+    let cancelled = 0;
+    for (const [requestId, entry] of Array.from(this.pending.entries())) {
+      if (entry.request.roomId !== roomId) continue;
+      clearTimeout(entry.timer);
+      entry.cleanupAbort?.();
+      this.pending.delete(requestId);
+      entry.resolve("aborted");
+      cancelled += 1;
+    }
+    if (options?.clearSessionGrants) {
+      this.sessionGrants.delete(roomId);
+    }
+    return cancelled;
+  }
+
+  getAuditLog(limit = 30): AuthAuditEntry[] {
+    return this.auditLog.slice(-limit).reverse();
+  }
+
+  private recordAudit(
+    input: PermissionCheckInput,
+    result: AuthorizationResult,
+  ): void {
+    this.auditLog.push({
+      id: `aud_${crypto.randomBytes(4).toString("hex")}`,
+      timestamp: new Date().toISOString(),
+      roomId: input.roomId,
+      source: input.source,
+      toolName: input.toolName,
+      capability: result.capability,
+      title: input.title,
+      detail: input.command || input.detail,
+      allowed: result.allowed,
+      decision: result.decision,
+      reason: result.reason,
+    });
+    if (this.auditLog.length > 200) {
+      this.auditLog.splice(0, this.auditLog.length - 200);
+    }
+  }
+
+  resolveRequest(requestId: string, decision: ApprovalDecision): boolean {
+    const entry = this.pending.get(requestId);
+    if (!entry) return false;
+    clearTimeout(entry.timer);
+    entry.cleanupAbort?.();
+    this.pending.delete(requestId);
+
+    const roomKey = entry.request.roomId || "__global__";
+    if (decision === "allow_session") {
+      let set = this.sessionGrants.get(roomKey);
+      if (!set) {
+        set = new Set<string>();
+        this.sessionGrants.set(roomKey, set);
+      }
+      set.add(entry.grantKey);
+    } else if (decision === "allow_always") {
+      if (entry.request.capability === "external_directory" && entry.targetPaths.length > 0) {
+        for (const tp of entry.targetPaths) {
+          this.addAllowedDirectory(tp);
+        }
+      } else {
+        this.updatePolicy({
+          capabilities: {
+            ...this.policy.capabilities,
+            [entry.request.capability]: "allow",
+          },
+        });
+      }
+    }
+
+    entry.resolve(decision);
+    return true;
+  }
+
+  async authorize(
+    input: PermissionCheckInput,
+    options?: {
+      signal?: AbortSignal;
+      onPending?: (request: PendingApprovalRequest) => void;
+    },
+  ): Promise<AuthorizationResult> {
+    const roomKey = input.roomId || "__global__";
+    const grants = this.sessionGrants.get(roomKey);
+    const evaluated = evaluatePolicy(this.policy, input, grants);
+
+    if (evaluated.action === "allow") {
+      const res: AuthorizationResult = {
+        allowed: true,
+        decision: grants?.has(evaluated.grantKey) ? "allow_session_grant" : "allow_policy",
+        reason: evaluated.reason,
+        capability: evaluated.capability,
+      };
+      this.recordAudit(input, res);
+      return res;
+    }
+
+    if (evaluated.action === "deny") {
+      const res: AuthorizationResult = {
+        allowed: false,
+        decision: "deny_policy",
+        reason: evaluated.reason,
+        capability: evaluated.capability,
+      };
+      this.recordAudit(input, res);
+      return res;
+    }
+
+    // Action === "ask": pause and request interactive user approval
+    const requestId = `perm_${crypto.randomBytes(5).toString("hex")}`;
+    const request: PendingApprovalRequest = {
+      requestId,
+      roomId: input.roomId,
+      source: input.source,
+      toolName: input.toolName,
+      capability: evaluated.capability,
+      title: input.title,
+      detail: input.detail,
+      command: input.command,
+      targetPaths: evaluated.targetPaths.length > 0 ? evaluated.targetPaths : undefined,
+      reason: evaluated.reason,
+      createdAt: new Date().toISOString(),
+    };
+
+    const userOutcome = await new Promise<ApprovalDecision | "timeout" | "aborted">((resolve) => {
+      if (options?.signal?.aborted) {
+        resolve("aborted");
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        const existing = this.pending.get(requestId);
+        if (existing) {
+          existing.cleanupAbort?.();
+          this.pending.delete(requestId);
+          resolve("timeout");
+        }
+      }, this.approvalTimeoutMs);
+      timer.unref();
+
+      let cleanupAbort: (() => void) | undefined;
+      if (options?.signal) {
+        const onAbort = () => {
+          const existing = this.pending.get(requestId);
+          if (existing) {
+            clearTimeout(existing.timer);
+            this.pending.delete(requestId);
+            resolve("aborted");
+          }
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        cleanupAbort = () => options.signal?.removeEventListener("abort", onAbort);
+      }
+
+      this.pending.set(requestId, {
+        request,
+        grantKey: evaluated.grantKey,
+        targetPaths: evaluated.targetPaths,
+        resolve,
+        timer,
+        cleanupAbort,
+      });
+
+      options?.onPending?.(request);
+      this.emit({ type: "permission_request", request });
+    });
+
+    let result: AuthorizationResult;
+    if (userOutcome === "allow_once" || userOutcome === "allow_session" || userOutcome === "allow_always") {
+      const reasonMap: Record<ApprovalDecision, string> = {
+        allow_once: "用户已批准本次执行",
+        allow_session: "用户已批准本会话同类操作放行",
+        allow_always: "用户已设为持久放行策略",
+        deny: "用户拒绝了本次操作",
+      };
+      result = {
+        allowed: true,
+        decision: userOutcome,
+        reason: reasonMap[userOutcome],
+        capability: evaluated.capability,
+        requestId,
+      };
+    } else if (userOutcome === "timeout") {
+      result = {
+        allowed: false,
+        decision: "deny_timeout",
+        reason: "等待用户授权超时，已自动安全拒绝",
+        capability: evaluated.capability,
+        requestId,
+      };
+    } else if (userOutcome === "aborted") {
+      result = {
+        allowed: false,
+        decision: "deny_aborted",
+        reason: "对话已中止，取消授权请求",
+        capability: evaluated.capability,
+        requestId,
+      };
+    } else {
+      result = {
+        allowed: false,
+        decision: "deny_user",
+        reason: "用户拒绝了本次操作",
+        capability: evaluated.capability,
+        requestId,
+      };
+    }
+
+    this.recordAudit(input, result);
+    this.emit({
+      type: "permission_resolved",
+      requestId,
+      roomId: input.roomId,
+      allowed: result.allowed,
+      decision: result.decision,
+      reason: result.reason,
+    });
+    return result;
+  }
+}

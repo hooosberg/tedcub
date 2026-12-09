@@ -1,0 +1,222 @@
+import React from "react";
+import {
+  FileArchive,
+  FileCode2,
+  FileImage,
+  FileSpreadsheet,
+  FileText,
+  Film,
+  Folder,
+  Globe,
+  Music,
+} from "lucide-react";
+import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
+
+export function getFileExt(rawPath: string): string {
+  const clean = rawPath.split(/[?#]/)[0].replace(/\/+$/, "");
+  const base = clean.split("/").pop() || "";
+  const idx = base.lastIndexOf(".");
+  if (idx <= 0 || idx === base.length - 1) return "";
+  return base.slice(idx).toLowerCase();
+}
+
+export function getCleanFileName(rawPath: string, preferredLabel?: string): string {
+  if (preferredLabel) {
+    const trimmed = preferredLabel.trim();
+    // If the label itself looks like a full/relative path or URL, strip directory segments
+    if (
+      trimmed &&
+      !trimmed.startsWith("/") &&
+      !trimmed.startsWith("~/") &&
+      !trimmed.startsWith("file://") &&
+      !trimmed.includes("/")
+    ) {
+      return trimmed;
+    }
+    if (trimmed) {
+      const normLabel = normalizeArtifactPath(trimmed);
+      const base = normLabel.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop();
+      if (base) return base;
+    }
+  }
+  const norm = normalizeArtifactPath(rawPath);
+  const clean = norm.split(/[?#]/)[0].replace(/\/+$/, "");
+  const base = clean.split("/").pop() || clean;
+  // Strip timestamp prefix on internal /api/uploads/<ts>_<rand>_<filename> if present
+  if (rawPath.includes("/api/uploads/")) {
+    const stripped = base.replace(/^\d{10,}_[a-z0-9]{4,}_/i, "");
+    if (stripped) return stripped;
+  }
+  return base;
+}
+
+export function FileFormatIcon({
+  pathOrName,
+  onDark = false,
+  className = "h-3.5 w-3.5 shrink-0",
+}: {
+  pathOrName: string;
+  onDark?: boolean;
+  className?: string;
+}) {
+  const ext = getFileExt(pathOrName);
+
+  if (/\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(ext)) {
+    return (
+      <FileImage
+        className={`${className} ${onDark ? "text-emerald-100" : "text-emerald-600"}`}
+      />
+    );
+  }
+  if (/\.(mp4|mov|webm|m4v|mkv|avi|ogv)$/i.test(ext)) {
+    return (
+      <Film
+        className={`${className} ${onDark ? "text-fuchsia-100" : "text-fuchsia-600"}`}
+      />
+    );
+  }
+  if (/\.(mp3|wav|m4a|aac|ogg|flac)$/i.test(ext)) {
+    return (
+      <Music
+        className={`${className} ${onDark ? "text-cyan-100" : "text-cyan-600"}`}
+      />
+    );
+  }
+  if (/\.(xlsx?|csv|tsv)$/i.test(ext)) {
+    return (
+      <FileSpreadsheet
+        className={`${className} ${onDark ? "text-teal-100" : "text-teal-600"}`}
+      />
+    );
+  }
+  if (/\.(html?)$/i.test(ext)) {
+    return (
+      <Globe
+        className={`${className} ${onDark ? "text-white/90" : "text-blue-600"}`}
+      />
+    );
+  }
+  if (
+    /\.(ts|tsx|js|jsx|mjs|cjs|py|rb|swift|go|rs|java|kt|c|cpp|h|hpp|cs|php|sh|zsh|bash|json|jsonl|yaml|yml|toml|ini|conf|sql|css|scss|less|xml|plist|vue|svelte|astro|diff|patch)$/i.test(
+      ext,
+    )
+  ) {
+    return (
+      <FileCode2
+        className={`${className} ${onDark ? "text-violet-100" : "text-violet-600"}`}
+      />
+    );
+  }
+  if (/\.(zip|tar|gz|tgz|7z|rar|dmg|pkg)$/i.test(ext)) {
+    return (
+      <FileArchive
+        className={`${className} ${onDark ? "text-amber-200" : "text-amber-600"}`}
+      />
+    );
+  }
+  if (!ext && pathOrName.includes("/")) {
+    return (
+      <Folder
+        className={`${className} ${onDark ? "text-amber-200" : "text-amber-500"}`}
+      />
+    );
+  }
+  return (
+    <FileText
+      className={`${className} ${onDark ? "text-white/90" : "text-blue-600"}`}
+    />
+  );
+}
+
+/**
+ * Clean hyperlink-like inline file trigger:
+ * Displays ONLY `[format icon] + filename` (never exposes raw directory paths in the bubble),
+ * and opens the file directly in the built-in right-side reader pane on click.
+ */
+export function InlineFileLink({
+  targetPath,
+  label,
+  onDark = false,
+  onOpenArtifact,
+}: {
+  targetPath: string;
+  label?: string;
+  onDark?: boolean;
+  onOpenArtifact: (path: string, label?: string) => void;
+}) {
+  const norm = normalizeArtifactPath(targetPath);
+  const displayName = getCleanFileName(norm, label);
+
+  return (
+    <button
+      type="button"
+      onClick={(e) => {
+        e.stopPropagation();
+        onOpenArtifact(norm, displayName);
+      }}
+      title={displayName}
+      className={`inline-flex max-w-full cursor-pointer items-center gap-1 align-baseline font-medium underline underline-offset-[3px] transition ${
+        onDark
+          ? "text-white decoration-white/65 hover:text-blue-50 hover:decoration-white"
+          : "inline-file-link text-blue-600 decoration-blue-300/80 hover:text-blue-800 hover:decoration-blue-500"
+      }`}
+    >
+      <FileFormatIcon
+        pathOrName={norm || displayName}
+        onDark={onDark}
+        className="h-3.5 w-3.5 shrink-0 self-center"
+      />
+      <span className="truncate">{displayName}</span>
+    </button>
+  );
+}
+
+/**
+ * Converts bare local paths (`~/...`, `/Users/...`, `/tmp/...`, `file:///...`) outside fenced
+ * code blocks into clean Markdown `[filename](file:///...)` links so raw system paths never clutter chat text.
+ */
+export function rewriteBareLocalPathsForDisplay(rawText: string): string {
+  if (!rawText) return rawText;
+  if (
+    !rawText.includes("/Users/") &&
+    !rawText.includes("~/") &&
+    !rawText.includes("/tmp/") &&
+    !rawText.includes("/private/tmp/") &&
+    !rawText.includes("file://") &&
+    !rawText.includes("/api/uploads/")
+  ) {
+    return rawText;
+  }
+
+  // Split by fenced code blocks (``` ... ```) so multi-line code blocks stay untouched
+  const fenceParts = rawText.split(/(```[\s\S]*?```)/g);
+  return fenceParts
+    .map((segment, idx) => {
+      if (idx % 2 === 1) return segment; // inside ``` fenced block
+
+      // Protect existing markdown links/images `[...](...)`, inline code `` `...` ``, and external URLs
+      return segment.replace(
+        /(!?\[[^\]]*\]\([^)\n]+\)|`[^`\n]+`|https?:\/\/[^\s<>()]+)|((?:file:\/\/\/|\/api\/uploads\/|~\/|\/Users\/|\/private\/tmp\/|\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g,
+        (full, protectedToken: string | undefined, barePath: string | undefined) => {
+          if (protectedToken) return protectedToken;
+          if (!barePath) return full;
+
+          // Trim trailing punctuation stuck to the path
+          const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>]+)?$/.exec(barePath);
+          const candidate = trimmedMatch ? trimmedMatch[1] : barePath;
+          const trailing = trimmedMatch?.[2] || "";
+
+          const norm = normalizeArtifactPath(candidate);
+          if (!isLikelyLocalFilePath(norm)) {
+            return full;
+          }
+          const cleanName = getCleanFileName(norm);
+          const encodedHref = norm.startsWith("/api/uploads/")
+            ? norm
+            : `file://${encodeURI(norm)}`;
+          return `[${cleanName}](${encodedHref})${trailing}`;
+        },
+      );
+    })
+    .join("");
+}

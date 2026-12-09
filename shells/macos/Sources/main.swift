@@ -1,0 +1,1185 @@
+import Cocoa
+import WebKit
+
+// MARK: - Layer 4: Native macOS Thin Desktop Shell for Tedcub
+// Owns native AppKit window, macOS TCC permission checks, NSOpenPanel folder picker,
+// System Settings deep-links, and automatic local Core server attach/spawn.
+
+// Native WKWebView subclass that strips browser-only menu items (Reload, Inspect Element, etc.)
+// while preserving native macOS Copy/Paste/Cut/Look Up for selected text and editable inputs.
+final class TedcubWebView: WKWebView {
+    private static let blockedMenuIdentifiers: Set<String> = [
+        "WKMenuItemIdentifierReload",
+        "WKMenuItemIdentifierInspectElement",
+        "WKMenuItemIdentifierOpenLinkInNewWindow",
+        "WKMenuItemIdentifierDownloadLinkedFile",
+        "WKMenuItemIdentifierOpenFrameInNewWindow",
+        "WKMenuItemIdentifierOpenImageInNewWindow",
+        "WKMenuItemIdentifierOpenMediaInNewWindow",
+        "WKMenuItemIdentifierGoBack",
+        "WKMenuItemIdentifierGoForward",
+    ]
+
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        super.willOpenMenu(menu, with: event)
+        for item in menu.items {
+            if let id = item.identifier?.rawValue,
+               TedcubWebView.blockedMenuIdentifiers.contains(id) {
+                menu.removeItem(item)
+            }
+        }
+        // Clean up leading/trailing/consecutive separators after pruning
+        while let first = menu.items.first, first.isSeparatorItem {
+            menu.removeItem(first)
+        }
+        while let last = menu.items.last, last.isSeparatorItem {
+            menu.removeItem(last)
+        }
+        var idx = menu.items.count - 1
+        while idx > 0 {
+            if menu.items[idx].isSeparatorItem && menu.items[idx - 1].isSeparatorItem {
+                menu.removeItem(at: idx)
+            }
+            idx -= 1
+        }
+    }
+}
+
+final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+    private var window: NSWindow!
+    private var webView: WKWebView!
+    private var spawnedServerProcess: Process?
+    private let permissionPanel = PermissionDragPanelController()
+    private var appearanceObservation: NSKeyValueObservation?
+    private var lastReportedSystemAppearance: String?
+    private let defaultPort: Int = {
+        if let raw = ProcessInfo.processInfo.environment["PORT"], let p = Int(raw), p > 0 {
+            return p
+        }
+        return 3789
+    }()
+
+    private var targetAppURL: URL {
+        if let custom = ProcessInfo.processInfo.environment["TEDCUB_APP_URL"],
+           let url = URL(string: custom) {
+            return url
+        }
+        return URL(string: "http://127.0.0.1:\(defaultPort)/")!
+    }
+
+    private var healthURL: URL {
+        URL(string: "http://127.0.0.1:\(defaultPort)/api/health")!
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        MacOsAppInstaller.registerWithLaunchServices()
+        setupMainMenu()
+        setupWindow()
+        setupAppearanceObservers()
+        loadStartupSplash()
+        ensureCoreAndLoad()
+        TedcubUpdater.shared.onStateChanged = { [weak self] state in
+            self?.emitUpdateStateToWebView(state)
+        }
+        TedcubUpdater.shared.scheduleStartupCheckIfDue()
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            window.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        repositionTrafficLights()
+        // Zero-polling focus refresh (avoids wasteful background timers while keeping TCC status live)
+        permissionPanel.refreshStatusIfVisible()
+        pushSystemAppearanceToWeb(force: false)
+        webView?.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:window-focus'));",
+            completionHandler: nil
+        )
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        repositionTrafficLights()
+    }
+
+    func windowDidUpdate(_ notification: Notification) {
+        repositionTrafficLights()
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        repositionTrafficLights()
+    }
+
+    func windowDidExitFullScreen(_ notification: Notification) {
+        repositionTrafficLights()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        repositionTrafficLights()
+    }
+
+    private func repositionTrafficLights() {
+        guard let window = self.window else { return }
+        // In full-screen macOS hides/manages traffic lights automatically
+        if window.styleMask.contains(.fullScreen) { return }
+        let types: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        let buttons = types.compactMap { window.standardWindowButton($0) }
+        guard let superview = buttons.first?.superview, !buttons.isEmpty else { return }
+        // Leftmost frosted Activity Rail is 76pt wide.
+        // Center the 3 standard traffic lights symmetrically inside the 76pt rail so there is
+        // uniform breathing space on the left and before the unified white card corner at x = 76pt.
+        let railWidth: CGFloat = 76
+        let spacing: CGFloat = 20
+        let btnW = buttons[0].frame.width
+        let totalW = CGFloat(buttons.count - 1) * spacing + btnW
+        let startX = round((railWidth - totalW) / 2.0)
+        let containerH = superview.bounds.height
+        for (idx, btn) in buttons.enumerated() {
+            let h = btn.frame.height
+            let targetX = startX + CGFloat(idx) * spacing
+            // Sit neatly ~10pt below top window edge (matching WeChat macOS vertical rhythm)
+            let targetY = max(2, min(containerH - h - 2, round(containerH - h - 10)))
+            if abs(btn.frame.origin.x - targetX) > 0.5 || abs(btn.frame.origin.y - targetY) > 0.5 {
+                btn.setFrameOrigin(NSPoint(x: targetX, y: targetY))
+            }
+        }
+    }
+
+    private func terminateProcessTree(rootPid: pid_t) {
+        // Collect all descendant PIDs via `/bin/ps` so child `node` processes spawned by `tsx`
+        // are terminated cleanly alongside the parent wrapper (never leaving orphan servers on :3789).
+        let ps = Process()
+        ps.executableURL = URL(fileURLWithPath: "/bin/ps")
+        ps.arguments = ["-eo", "pid=,ppid="]
+        let pipe = Pipe()
+        ps.standardOutput = pipe
+        ps.standardError = FileHandle.nullDevice
+
+        var childrenByParent: [pid_t: [pid_t]] = [:]
+        if (try? ps.run()) != nil {
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            ps.waitUntilExit()
+            if let text = String(data: data, encoding: .utf8) {
+                for line in text.split(separator: "\n") {
+                    let parts = line.split(whereSeparator: { $0.isWhitespace })
+                    if parts.count >= 2,
+                       let pid = pid_t(parts[0]),
+                       let ppid = pid_t(parts[1]) {
+                        childrenByParent[ppid, default: []].append(pid)
+                    }
+                }
+            }
+        }
+
+        // BFS to find all descendants, then send SIGTERM bottom-up (children first, root last)
+        var order: [pid_t] = []
+        var queue: [pid_t] = [rootPid]
+        while !queue.isEmpty {
+            let current = queue.removeFirst()
+            order.append(current)
+            for child in childrenByParent[current] ?? [] {
+                queue.append(child)
+            }
+        }
+        for pid in order.reversed() where pid > 1 {
+            kill(pid, SIGTERM)
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let proc = spawnedServerProcess, proc.isRunning {
+            terminateProcessTree(rootPid: proc.processIdentifier)
+            proc.terminate()
+        }
+    }
+
+    // MARK: - Unified System Appearance & Liquid Glass Synchronization
+
+    private func currentSystemAppearance() -> String {
+        if let globalDomain = UserDefaults.standard.persistentDomain(forName: UserDefaults.globalDomain),
+           let style = globalDomain["AppleInterfaceStyle"] as? String,
+           style.caseInsensitiveCompare("Dark") == .orderedSame {
+            return "dark"
+        }
+        // Fallback check when app has not explicitly overridden system appearance
+        if NSApp.appearance == nil {
+            let match = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            if match == .darkAqua {
+                return "dark"
+            }
+        }
+        return "light"
+    }
+
+    private func setupAppearanceObservers() {
+        DistributedNotificationCenter.default().addObserver(
+            self,
+            selector: #selector(handleSystemThemeChanged),
+            name: Notification.Name("AppleInterfaceThemeChangedNotification"),
+            object: nil
+        )
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.pushSystemAppearanceToWeb(force: false)
+            }
+        }
+    }
+
+    @objc private func handleSystemThemeChanged(_ notification: Notification) {
+        DispatchQueue.main.async { [weak self] in
+            self?.pushSystemAppearanceToWeb(force: true)
+        }
+    }
+
+    private func pushSystemAppearanceToWeb(force: Bool) {
+        let appearance = currentSystemAppearance()
+        if !force && lastReportedSystemAppearance == appearance {
+            return
+        }
+        lastReportedSystemAppearance = appearance
+        let js = """
+        (() => {
+          document.documentElement.dataset.tedcubSystemAppearance = '\(appearance)';
+          window.dispatchEvent(new CustomEvent('tedcub:system-appearance', { detail: { appearance: '\(appearance)' } }));
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
+    }
+
+    @discardableResult
+    private func applyNativeAppearance(mode: String) -> String {
+        switch mode {
+        case "light":
+            let aqua = NSAppearance(named: .aqua)
+            NSApp.appearance = aqua
+            window?.appearance = aqua
+            window?.contentView?.appearance = aqua
+            window?.contentView?.needsDisplay = true
+            return "light"
+        case "dark":
+            let darkAqua = NSAppearance(named: .darkAqua)
+            NSApp.appearance = darkAqua
+            window?.appearance = darkAqua
+            window?.contentView?.appearance = darkAqua
+            window?.contentView?.needsDisplay = true
+            return "dark"
+        default:
+            NSApp.appearance = nil
+            window?.appearance = nil
+            window?.contentView?.appearance = nil
+            window?.contentView?.needsDisplay = true
+            return currentSystemAppearance()
+        }
+    }
+
+    // MARK: - Native Menu Bar (Enables Cmd+C/V/X/A/Z, Cmd+R, Cmd+,)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        // App Menu
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu(title: "Tedcub")
+        appMenuItem.submenu = appMenu
+
+        let authItem = NSMenuItem(
+            title: "设置…",
+            action: #selector(openAuthSettings),
+            keyEquivalent: ","
+        )
+        authItem.target = self
+        appMenu.addItem(authItem)
+
+        let checkUpdatesItem = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(checkForUpdatesFromMenu),
+            keyEquivalent: ""
+        )
+        checkUpdatesItem.target = self
+        appMenu.addItem(checkUpdatesItem)
+
+        let dragGrantItem = NSMenuItem(
+            title: "打开拖拽授权助手…",
+            action: #selector(openDragGrantAssistantMenu),
+            keyEquivalent: ""
+        )
+        dragGrantItem.target = self
+        appMenu.addItem(dragGrantItem)
+
+        let reloadItem = NSMenuItem(
+            title: "重新加载页面",
+            action: #selector(reloadWebView),
+            keyEquivalent: "r"
+        )
+        reloadItem.target = self
+        appMenu.addItem(reloadItem)
+
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "隐藏 Tedcub", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h"))
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(NSMenuItem(title: "退出 Tedcub", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+
+        // Edit Menu (Required for copy/paste inside WKWebView)
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenuItem.submenu = editMenu
+        editMenu.addItem(NSMenuItem(title: "撤销", action: Selector(("undo:")), keyEquivalent: "z"))
+        editMenu.addItem(NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z"))
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(NSMenuItem(title: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x"))
+        editMenu.addItem(NSMenuItem(title: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c"))
+        editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
+        editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
+
+        // Window Menu
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenuItem.submenu = windowMenu
+        windowMenu.addItem(NSMenuItem(title: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m"))
+        windowMenu.addItem(NSMenuItem(title: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w"))
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openAuthSettings() {
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('tedcub:open-settings'));", completionHandler: nil)
+    }
+
+    @objc private func checkForUpdatesFromMenu() {
+        webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('tedcub:open-settings', { detail: { tab: 'about' } }));", completionHandler: nil)
+        TedcubUpdater.shared.checkNow(manual: true) { _ in }
+    }
+
+    private func emitUpdateStateToWebView(_ state: [String: Any]) {
+        guard let webView,
+              let data = try? JSONSerialization.data(withJSONObject: state, options: []),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:update-state', { detail: \(json) }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func openDragGrantAssistantMenu() {
+        _ = showPermissionAssistant(pane: .fullDiskAccess)
+    }
+
+    @objc private func reloadWebView() {
+        webView.reload()
+    }
+
+    // MARK: - Window & WKWebView + Native Shell Bridge Injection
+
+    private func setupWindow() {
+        let contentController = WKUserContentController()
+        contentController.add(self, name: "tedcubBridge")
+
+        let initialSystemAppearance = currentSystemAppearance()
+        lastReportedSystemAppearance = initialSystemAppearance
+
+        let bridgeScript = """
+        (() => {
+          const pending = new Map();
+          let seq = 1;
+          window.__tedcubBridgeResolve = (id, ok, payload) => {
+            const entry = pending.get(id);
+            if (!entry) return;
+            pending.delete(id);
+            if (ok) entry.resolve(payload);
+            else entry.reject(new Error(String(payload || 'Native shell call failed')));
+          };
+          const invoke = (method, args = {}) => new Promise((resolve, reject) => {
+            const id = seq++;
+            pending.set(id, { resolve, reject });
+            window.webkit.messageHandlers.tedcubBridge.postMessage({ id, method, args });
+          });
+          document.documentElement.dataset.tedcubShell = 'macos';
+          document.documentElement.dataset.tedcubVibrancy = 'macos';
+          document.documentElement.dataset.tedcubSystemAppearance = '\(initialSystemAppearance)';
+          window.TedcubNativeShell = {
+            getShellInfo: () => invoke('getShellInfo'),
+            pickDirectory: (prompt) => invoke('pickDirectory', { prompt: prompt || '' }),
+            checkOsPermissions: () => invoke('checkOsPermissions'),
+            requestFolderPermissions: () => invoke('requestFolderPermissions'),
+            openPermissionAssistant: (pane) => invoke('openPermissionAssistant', { pane: pane || 'full_disk_access' }),
+            guideFullDiskAccess: () => invoke('guideFullDiskAccess'),
+            installToApplications: (relaunch) => invoke('installToApplications', { relaunch: Boolean(relaunch) }),
+            openSystemPrivacy: (pane) => invoke('openSystemPrivacy', { pane }),
+            revealInFileManager: (targetPath) => invoke('revealInFileManager', { targetPath }),
+            revealAppBundle: () => invoke('revealAppBundle'),
+            startWindowDrag: () => invoke('startWindowDrag'),
+            toggleWindowZoom: () => invoke('toggleWindowZoom'),
+            getSystemAppearance: () => invoke('getSystemAppearance'),
+            setAppearance: (mode) => invoke('setAppearance', { mode: mode || 'system' }),
+            getUpdateState: () => invoke('getUpdateState'),
+            checkForUpdates: () => invoke('checkForUpdates'),
+            installUpdate: () => invoke('installUpdate'),
+          };
+        })();
+        """
+        contentController.addUserScript(
+            WKUserScript(source: bridgeScript, injectionTime: .atDocumentStart, forMainFrameOnly: true)
+        )
+
+        let config = WKWebViewConfiguration()
+        config.userContentController = contentController
+        if ProcessInfo.processInfo.environment["TEDCUB_DEVTOOLS"] == "1" {
+            config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
+
+        let frame = NSRect(x: 0, y: 0, width: 1220, height: 820)
+        window = NSWindow(
+            contentRect: frame,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Tedcub"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        if #available(macOS 11.0, *) {
+            window.titlebarSeparatorStyle = .none
+        }
+        window.isMovableByWindowBackground = false
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.minSize = NSSize(width: 860, height: 600)
+        window.center()
+        window.setFrameAutosaveName("TedcubMainWindow")
+        window.delegate = self
+
+        // Layer 0: Full-bleed native Apple Liquid Glass baseplate (macOS 26+ NSGlassEffectView)
+        // with graceful NSVisualEffectView (.hudWindow) fallback on macOS 13–15.
+        webView = TedcubWebView(frame: frame, configuration: config)
+        webView.setValue(false, forKey: "drawsBackground")
+        webView.autoresizingMask = [.width, .height]
+        webView.navigationDelegate = self
+        webView.uiDelegate = self
+
+        if #available(macOS 26.0, *) {
+            // Host transparent WKWebView via official `contentView` contract so Apple's native
+            // Liquid Glass material renders seamlessly behind the floating rounded white card.
+            let glassView = NSGlassEffectView(frame: frame)
+            glassView.autoresizingMask = [.width, .height]
+            glassView.style = .regular
+            glassView.contentView = webView
+            window.contentView = glassView
+        } else {
+            let visualEffect = NSVisualEffectView(frame: frame)
+            visualEffect.autoresizingMask = [.width, .height]
+            visualEffect.blendingMode = .behindWindow
+            visualEffect.material = .hudWindow
+            visualEffect.state = .active
+            visualEffect.addSubview(webView)
+            window.contentView = visualEffect
+        }
+        repositionTrafficLights()
+        window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async { [weak self] in
+            self?.repositionTrafficLights()
+        }
+    }
+
+    private func loadStartupSplash() {
+        let html = """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head>
+          <meta charset="utf-8" />
+          <style>
+            html, body {
+              margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+              font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+              background: transparent; color: #0f172a;
+            }
+            .box { text-align: center; }
+            .title { font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }
+            .sub { margin-top: 8px; font-size: 13px; color: #475569; }
+            @media (prefers-color-scheme: dark) {
+              html, body { color: #f1f5f9; }
+              .sub { color: #94a3b8; }
+            }
+          </style>
+        </head>
+        <body>
+          <div class="box">
+            <div class="title">Tedcub</div>
+            <div class="sub">正在连接本地核心服务…</div>
+          </div>
+        </body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    // MARK: - Local Core Server Auto-Attach / Auto-Spawn
+
+    private func ensureCoreAndLoad() {
+        checkHealth { [weak self] alive in
+            guard let self = self else { return }
+            if alive {
+                DispatchQueue.main.async {
+                    self.webView.load(URLRequest(url: self.targetAppURL))
+                }
+                return
+            }
+
+            if self.spawnLocalCoreServer() {
+                self.waitForHealth(attemptsLeft: 40) { ready in
+                    DispatchQueue.main.async {
+                        if ready {
+                            self.webView.load(URLRequest(url: self.targetAppURL))
+                        } else {
+                            self.showBootError("本地核心服务启动超时（端口 \(self.defaultPort)）。请检查 ~/Library/Logs/Tedcub/core.log 或先运行 npm run dev。")
+                        }
+                    }
+                }
+            } else {
+                DispatchQueue.main.async {
+                    self.showBootError("未找到可用的 Tedcub 核心目录或 Node.js 运行时。请先在项目目录执行 npm run build:web 后重新打开，或先运行 npm run dev。")
+                }
+            }
+        }
+    }
+
+    private func checkHealth(completion: @escaping (Bool) -> Void) {
+        var req = URLRequest(url: healthURL)
+        req.timeoutInterval = 1.2
+        URLSession.shared.dataTask(with: req) { _, response, error in
+            if error == nil, let http = response as? HTTPURLResponse, http.statusCode == 200 {
+                completion(true)
+            } else {
+                completion(false)
+            }
+        }.resume()
+    }
+
+    private func waitForHealth(attemptsLeft: Int, completion: @escaping (Bool) -> Void) {
+        checkHealth { [weak self] ok in
+            if ok {
+                completion(true)
+                return
+            }
+            if attemptsLeft <= 1 {
+                completion(false)
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.35) {
+                self?.waitForHealth(attemptsLeft: attemptsLeft - 1, completion: completion)
+            }
+        }
+    }
+
+    private func findPrototypeRoot() -> String? {
+        let fm = FileManager.default
+        if let envRoot = ProcessInfo.processInfo.environment["TEDCUB_PROTOTYPE_DIR"],
+           fm.fileExists(atPath: (envRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+            return envRoot
+        }
+        // Standalone bundled server inside Tedcub.app/Contents/Resources/prototype (works outside source tree / DMG)
+        if let resPath = Bundle.main.resourcePath {
+            let embeddedRoot = (resPath as NSString).appendingPathComponent("prototype")
+            if fm.fileExists(atPath: (embeddedRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+                return embeddedRoot
+            }
+        }
+        if let plistRoot = Bundle.main.object(forInfoDictionaryKey: "TedcubPrototypePath") as? String,
+           !plistRoot.isEmpty,
+           fm.fileExists(atPath: (plistRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+            return plistRoot
+        }
+        // Check ancestor directories of .app bundle (e.g., prototype/dist/macos/Tedcub.app)
+        var cursor = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
+        for _ in 0..<5 {
+            if fm.fileExists(atPath: (cursor as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+                return cursor
+            }
+            cursor = (cursor as NSString).deletingLastPathComponent
+        }
+        return nil
+    }
+
+    private func findNodeBinary() -> String? {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        var candidates = [
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+            "\(home)/.volta/bin/node",
+            "\(home)/.local/share/mise/shims/node",
+            "\(home)/.asdf/shims/node",
+            "\(home)/.fnm/current/bin/node",
+            "/usr/bin/node",
+        ]
+        // Also scan nvm installations (highest semver first so Node 22+ is picked first)
+        let nvmVersionsDir = "\(home)/.nvm/versions/node"
+        if let entries = try? fm.contentsOfDirectory(atPath: nvmVersionsDir) {
+            let sorted = entries.sorted { $0.compare($1, options: .numeric) == .orderedDescending }
+            for ver in sorted {
+                candidates.append("\(nvmVersionsDir)/\(ver)/bin/node")
+            }
+        }
+        for path in candidates where fm.isExecutableFile(atPath: path) {
+            return path
+        }
+        // Final fallback: ask user's login shell where node lives
+        let probe = Process()
+        probe.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        probe.arguments = ["-lc", "command -v node"]
+        let outPipe = Pipe()
+        probe.standardOutput = outPipe
+        probe.standardError = FileHandle.nullDevice
+        if (try? probe.run()) != nil {
+            probe.waitUntilExit()
+            if probe.terminationStatus == 0 {
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                if let resolved = String(data: data, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                   !resolved.isEmpty,
+                   fm.isExecutableFile(atPath: resolved) {
+                    return resolved
+                }
+            }
+        }
+        return nil
+    }
+
+    private func spawnLocalCoreServer() -> Bool {
+        guard let root = findPrototypeRoot(), let nodeBin = findNodeBinary() else {
+            return false
+        }
+        let tsxCli = (root as NSString).appendingPathComponent("node_modules/tsx/dist/cli.mjs")
+        let serverEntry = (root as NSString).appendingPathComponent("packages/server/src/index.ts")
+        guard FileManager.default.fileExists(atPath: tsxCli),
+              FileManager.default.fileExists(atPath: serverEntry) else {
+            return false
+        }
+
+        let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/Tedcub")
+        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        let logFile = (logDir as NSString).appendingPathComponent("core.log")
+        FileManager.default.createFile(atPath: logFile, contents: nil)
+        let logHandle = FileHandle(forWritingAtPath: logFile)
+        logHandle?.seekToEndOfFile()
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: nodeBin)
+        proc.arguments = [tsxCli, serverEntry]
+        proc.currentDirectoryURL = URL(fileURLWithPath: root)
+
+        var env = ProcessInfo.processInfo.environment
+        let home = NSHomeDirectory()
+        let nodeDir = (nodeBin as NSString).deletingLastPathComponent
+        let extraPaths = [
+            nodeDir,
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.local/bin",
+            "\(home)/.volta/bin",
+            "\(home)/.npm-global/bin",
+            "\(home)/.bun/bin",
+            "\(home)/.cargo/bin",
+        ].joined(separator: ":")
+        env["PATH"] = "\(extraPaths):\(env["PATH"] ?? "/usr/bin:/bin")"
+        env["PORT"] = "\(defaultPort)"
+        // When running from embedded app bundle resources, store user data cleanly in ~/Library/Application Support/Tedcub/data
+        if let resPath = Bundle.main.resourcePath,
+           root.hasPrefix(resPath),
+           (env["TEDCUB_DATA_DIR"] ?? "").isEmpty {
+            let appSupportData = (NSHomeDirectory() as NSString)
+                .appendingPathComponent("Library/Application Support/Tedcub/data")
+            try? FileManager.default.createDirectory(atPath: appSupportData, withIntermediateDirectories: true)
+            env["TEDCUB_DATA_DIR"] = appSupportData
+        }
+        proc.environment = env
+
+        if let handle = logHandle {
+            proc.standardOutput = handle
+            proc.standardError = handle
+        }
+
+        do {
+            try proc.run()
+            spawnedServerProcess = proc
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    private func showBootError(_ message: String) {
+        let escaped = message
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let html = """
+        <!doctype html>
+        <html lang="zh-CN">
+        <head><meta charset="utf-8" />
+        <style>
+          body { margin: 0; height: 100vh; display: flex; align-items: center; justify-content: center;
+                 font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+                 background: #f8fafc; color: #0f172a; padding: 24px; }
+          .card { max-width: 460px; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; }
+          h2 { margin: 0 0 8px; font-size: 16px; }
+          p { margin: 0; font-size: 13px; color: #475569; line-height: 1.6; }
+        </style></head>
+        <body><div class="card"><h2>无法连接 Tedcub 本地核心</h2><p>\(escaped)</p></div></body>
+        </html>
+        """
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    // MARK: - Open External Links in Default Browser
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        pushSystemAppearanceToWeb(force: true)
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction,
+        decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+    ) {
+        if let url = navigationAction.request.url,
+           let scheme = url.scheme?.lowercased(),
+           (scheme == "http" || scheme == "https"),
+           url.host != "127.0.0.1" && url.host != "localhost" {
+            NSWorkspace.shared.open(url)
+            decisionHandler(.cancel)
+            return
+        }
+        decisionHandler(.allow)
+    }
+
+    // MARK: - Native Shell Bridge (`window.TedcubNativeShell`)
+
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard let body = message.body as? [String: Any],
+              let id = body["id"] as? Int,
+              let method = body["method"] as? String else {
+            return
+        }
+        let args = body["args"] as? [String: Any] ?? [:]
+
+        switch method {
+        case "getShellInfo":
+            let bundlePath = Bundle.main.bundlePath
+            let existsInApps = FileManager.default.fileExists(atPath: MacOsAppInstaller.applicationsAppURL.path)
+            let info: [String: Any] = [
+                "platform": "macos",
+                "isNativeDesktop": true,
+                "framelessTitlebar": true,
+                "appVersion": Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1",
+                "appBuild": Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "001",
+                "bundleId": Bundle.main.bundleIdentifier ?? "com.hooosberg.tedcub",
+                "appPath": bundlePath,
+                "isInApplications": bundlePath.hasPrefix("/Applications/"),
+                "installedInApplications": existsInApps,
+            ]
+            resolveBridge(id: id, ok: true, payload: info)
+
+        case "startWindowDrag":
+            DispatchQueue.main.async { [weak self] in
+                if let event = NSApp.currentEvent {
+                    self?.window.performDrag(with: event)
+                }
+                self?.resolveBridge(id: id, ok: true, payload: true)
+            }
+
+        case "toggleWindowZoom":
+            DispatchQueue.main.async { [weak self] in
+                self?.window.performZoom(nil)
+                self?.resolveBridge(id: id, ok: true, payload: true)
+            }
+
+        case "getSystemAppearance":
+            DispatchQueue.main.async { [weak self] in
+                let appearance = self?.currentSystemAppearance() ?? "light"
+                self?.resolveBridge(id: id, ok: true, payload: appearance)
+            }
+
+        case "setAppearance":
+            let mode = args["mode"] as? String ?? "system"
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let resolved = self.applyNativeAppearance(mode: mode)
+                self.resolveBridge(id: id, ok: true, payload: resolved)
+            }
+
+        case "getUpdateState":
+            resolveBridge(id: id, ok: true, payload: TedcubUpdater.shared.snapshot())
+
+        case "checkForUpdates":
+            TedcubUpdater.shared.checkNow(manual: true) { [weak self] state in
+                self?.resolveBridge(id: id, ok: true, payload: state)
+            }
+
+        case "installUpdate":
+            TedcubUpdater.shared.installAvailableUpdate { [weak self] state in
+                self?.resolveBridge(id: id, ok: true, payload: state)
+            }
+
+        case "pickDirectory":
+            let promptText = args["prompt"] as? String ?? "选择要授权的文件夹"
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = false
+                panel.canChooseDirectories = true
+                panel.allowsMultipleSelection = false
+                panel.canCreateDirectories = true
+                panel.prompt = "授权此文件夹"
+                if !promptText.isEmpty {
+                    panel.message = promptText
+                }
+                panel.beginSheetModal(for: self.window) { response in
+                    if response == .OK, let path = panel.url?.path {
+                        self.resolveBridge(id: id, ok: true, payload: path)
+                    } else {
+                        self.resolveBridge(id: id, ok: true, payload: NSNull())
+                    }
+                }
+            }
+
+        case "checkOsPermissions":
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                let items = self.probeMacOsPermissions()
+                self.resolveBridge(id: id, ok: true, payload: items)
+            }
+
+        case "requestFolderPermissions":
+            // Explicitly probes Desktop/Documents/Downloads on a background queue so macOS presents
+            // native TCC "Allow" prompts and registers Tedcub under Privacy -> Files & Folders.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                let fm = FileManager.default
+                let home = NSHomeDirectory()
+                for rel in ["Documents", "Desktop", "Downloads"] {
+                    let full = (home as NSString).appendingPathComponent(rel)
+                    _ = try? fm.contentsOfDirectory(atPath: full)
+                }
+                let items = self.probeMacOsPermissions()
+                self.resolveBridge(id: id, ok: true, payload: items)
+            }
+
+        case "openPermissionAssistant", "guideFullDiskAccess":
+            // Proven LeanTake-style UX: open macOS System Settings directly AND float a native
+            // always-on-top card with a real NSDraggingSource Tedcub.app icon right beside it!
+            let paneRaw = args["pane"] as? String ?? "full_disk_access"
+            let pane = MacOsPrivacyPane(rawValue: paneRaw) ?? .fullDiskAccess
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let openedSettings = self.showPermissionAssistant(pane: pane)
+                self.resolveBridge(id: id, ok: true, payload: [
+                    "openedSettings": openedSettings,
+                    "revealedApp": true,
+                    "appPath": Bundle.main.bundlePath,
+                ])
+            }
+
+        case "installToApplications":
+            let relaunch = args["relaunch"] as? Bool ?? false
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self = self else { return }
+                let result = MacOsAppInstaller.installToApplications(relaunch: relaunch)
+                DispatchQueue.main.async {
+                    self.permissionPanel.refreshStatusIfVisible()
+                }
+                self.resolveBridge(id: id, ok: true, payload: result)
+            }
+
+        case "revealAppBundle":
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                self.resolveBridge(id: id, ok: true, payload: true)
+            }
+
+        case "openSystemPrivacy":
+            let pane = args["pane"] as? String ?? "full_disk_access"
+            let urlMap: [String: String] = [
+                "full_disk_access": "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                "files_and_folders": "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
+                "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                "automation": "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
+            ]
+            let target = urlMap[pane] ?? urlMap["full_disk_access"]!
+            let opened = URL(string: target).map { NSWorkspace.shared.open($0) } ?? false
+            resolveBridge(id: id, ok: true, payload: opened)
+
+        case "revealInFileManager":
+            let rawPath = (args["targetPath"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rawPath.isEmpty else {
+                resolveBridge(id: id, ok: true, payload: false)
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let opened = self.revealPathInFinder(rawPath)
+                self.resolveBridge(id: id, ok: true, payload: opened)
+            }
+
+        default:
+            resolveBridge(id: id, ok: false, payload: "Unknown bridge method: \(method)")
+        }
+    }
+
+    private func runOpenCommand(_ arguments: [String]) -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        proc.arguments = arguments
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    private func revealPathInFinder(_ rawInput: String) -> Bool {
+        var cleaned = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty { return false }
+
+        // Web-relative upload URLs, HTTP URLs, or relative paths must fall back to the local Core server
+        // which knows how to map /api/uploads/* and workspace-relative paths to disk.
+        if cleaned.hasPrefix("/api/uploads/") ||
+            cleaned.hasPrefix("http://") ||
+            cleaned.hasPrefix("https://") {
+            return false
+        }
+
+        if cleaned.hasPrefix("file://") {
+            if let parsed = URL(string: cleaned), parsed.isFileURL {
+                cleaned = parsed.path
+            } else {
+                let stripped = String(cleaned.dropFirst("file://".count))
+                cleaned = stripped.removingPercentEncoding ?? stripped
+            }
+        }
+
+        if !cleaned.hasPrefix("/") && !cleaned.hasPrefix("~") {
+            return false
+        }
+
+        let expanded = (cleaned as NSString).expandingTildeInPath
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+
+        if fm.fileExists(atPath: expanded, isDirectory: &isDir) {
+            let resolvedURL = URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath()
+            if isDir.boolValue {
+                if NSWorkspace.shared.open(resolvedURL) {
+                    return true
+                }
+                return runOpenCommand([resolvedURL.path])
+            } else {
+                // Prefer selectFile(_:inFileViewerRootedAtPath:) over activateFileViewerSelecting(_:)
+                // because it returns a real Bool and avoids CFPasteboard sandbox extension failures on macOS 26.
+                if NSWorkspace.shared.selectFile(resolvedURL.path, inFileViewerRootedAtPath: "") {
+                    return true
+                }
+                return runOpenCommand(["-R", resolvedURL.path])
+            }
+        }
+
+        // Target file was deleted or moved: walk up to the nearest existing ancestor directory (never blindly open "/").
+        var cursor = (expanded as NSString).deletingLastPathComponent
+        while !cursor.isEmpty && cursor != "/" {
+            var parentIsDir: ObjCBool = false
+            if fm.fileExists(atPath: cursor, isDirectory: &parentIsDir), parentIsDir.boolValue {
+                let dirURL = URL(fileURLWithPath: cursor).standardizedFileURL.resolvingSymlinksInPath()
+                if NSWorkspace.shared.open(dirURL) {
+                    return true
+                }
+                return runOpenCommand([dirURL.path])
+            }
+            let next = (cursor as NSString).deletingLastPathComponent
+            if next == cursor { break }
+            cursor = next
+        }
+
+        return false
+    }
+
+    private func hasFullDiskAccess() -> Bool {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+        let fdaPaths = [
+            (home as NSString).appendingPathComponent("Library/Application Support/com.apple.TCC/TCC.db"),
+            (home as NSString).appendingPathComponent("Library/Safari"),
+        ]
+        for p in fdaPaths {
+            if fm.isReadableFile(atPath: p) {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    private func showPermissionAssistant(pane: MacOsPrivacyPane) -> Bool {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(Bundle.main.bundlePath, forType: .string)
+
+        let openedSettings = URL(string: pane.settingsURLString).map { NSWorkspace.shared.open($0) } ?? false
+
+        permissionPanel.show(
+            pane: pane,
+            anchorWindow: window,
+            probeFdaStatus: { [weak self] in
+                self?.hasFullDiskAccess() ?? false
+            },
+            onExternalStatusRefresh: { [weak self] in
+                self?.webView?.evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('tedcub:window-focus'));",
+                    completionHandler: nil
+                )
+            }
+        )
+        return openedSettings
+    }
+
+    private func probeMacOsPermissions() -> [[String: Any]] {
+        let fm = FileManager.default
+        let home = NSHomeDirectory()
+
+        func probeDir(_ rel: String) -> Bool {
+            let full = (home as NSString).appendingPathComponent(rel)
+            return (try? fm.contentsOfDirectory(atPath: full)) != nil
+        }
+
+        let hasFda = hasFullDiskAccess()
+
+        let docsOk = probeDir("Documents")
+        let desktopOk = probeDir("Desktop")
+        let downloadsOk = probeDir("Downloads")
+
+        return [
+            [
+                "id": "full_disk_access",
+                "label": "完全磁盘访问权限 (Full Disk Access)",
+                "status": hasFda ? "granted" : "denied",
+                "detail": hasFda ? "已授予，可无障碍访问已授权目录与本地文件" : "尚未授予；如需访问受保护目录或跨目录检索，建议在系统设置中勾选 Tedcub",
+                "privacyPane": "full_disk_access",
+            ],
+            [
+                "id": "documents",
+                "label": "文稿目录 (~/Documents)",
+                "status": docsOk ? "granted" : "denied",
+                "detail": docsOk ? "可读取文稿目录" : "受 macOS 隐私保护，需在「文件和文件夹」中授权",
+                "privacyPane": "files_and_folders",
+            ],
+            [
+                "id": "desktop",
+                "label": "桌面目录 (~/Desktop)",
+                "status": desktopOk ? "granted" : "denied",
+                "detail": desktopOk ? "可读取桌面目录" : "受 macOS 隐私保护，需在「文件和文件夹」中授权",
+                "privacyPane": "files_and_folders",
+            ],
+            [
+                "id": "downloads",
+                "label": "下载目录 (~/Downloads)",
+                "status": downloadsOk ? "granted" : "denied",
+                "detail": downloadsOk ? "可读取下载目录" : "受 macOS 隐私保护，需在「文件和文件夹」中授权",
+                "privacyPane": "files_and_folders",
+            ],
+        ]
+    }
+
+    // MARK: - WKUIDelegate (Native <input type="file"> Open Panel & target="_blank" links)
+
+    func webView(
+        _ webView: WKWebView,
+        runOpenPanelWith parameters: WKOpenPanelParameters,
+        initiatedByFrame frame: WKFrameInfo,
+        completionHandler: @escaping ([URL]?) -> Void
+    ) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = parameters.allowsDirectories
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.resolvesAliases = true
+        panel.prompt = "选择"
+        panel.message = parameters.allowsMultipleSelection ? "选择要添加到对话的文件或图片" : "选择要添加的文件"
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            if response == .OK {
+                completionHandler(panel.urls)
+            } else {
+                completionHandler(nil)
+            }
+        }
+
+        if let win = self.window {
+            panel.beginSheetModal(for: win, completionHandler: handleResponse)
+        } else {
+            handleResponse(panel.runModal())
+        }
+    }
+
+    func webView(
+        _ webView: WKWebView,
+        createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction,
+        windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        if let url = navigationAction.request.url {
+            if url.scheme == "http" || url.scheme == "https" {
+                NSWorkspace.shared.open(url)
+            }
+        }
+        return nil
+    }
+
+    private func resolveBridge(id: Int, ok: Bool, payload: Any) {
+        let jsonStr: String
+        if payload is NSNull {
+            jsonStr = "null"
+        } else if let str = payload as? String {
+            if let data = try? JSONSerialization.data(withJSONObject: [str]),
+               let arr = String(data: data, encoding: .utf8), arr.count >= 2 {
+                jsonStr = String(arr.dropFirst().dropLast())
+            } else {
+                jsonStr = "\"\""
+            }
+        } else if let b = payload as? Bool {
+            jsonStr = b ? "true" : "false"
+        } else if JSONSerialization.isValidJSONObject(payload),
+                  let data = try? JSONSerialization.data(withJSONObject: payload),
+                  let str = String(data: data, encoding: .utf8) {
+            jsonStr = str
+        } else {
+            jsonStr = "null"
+        }
+
+        let js = "window.__tedcubBridgeResolve(\(id), \(ok ? "true" : "false"), \(jsonStr));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = TedcubAppDelegate()
+app.delegate = delegate
+app.run()

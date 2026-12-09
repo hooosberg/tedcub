@@ -1,0 +1,343 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { ToolCapability } from "@chat-sop/harness-auth";
+
+export interface PiToolDescriptor {
+  name: string;
+  label: string;
+  category: "sop" | "filesystem" | "channel";
+  capability: ToolCapability;
+  description: string;
+  layer: "pi-core";
+}
+
+export interface PiSkillDescriptor {
+  id: string;
+  name: string;
+  description: string;
+  source: "pi" | "agents" | "gemini" | "sop-hub";
+  path: string;
+}
+
+export interface PiMcpServerDescriptor {
+  name: string;
+  transport: "stdio" | "http" | "sse" | "unknown";
+  commandOrUrl: string;
+  source: "pi" | "gemini";
+  disabled?: boolean;
+  configPath: string;
+}
+
+export interface PiCapabilitiesSnapshot {
+  scannedAt: string;
+  piSdkVersion: string;
+  layerBoundary: {
+    piLayer: string;
+    uiLayer: string;
+  };
+  tools: PiToolDescriptor[];
+  skills: PiSkillDescriptor[];
+  mcpServers: PiMcpServerDescriptor[];
+  counts: {
+    tools: number;
+    skills: number;
+    mcpServers: number;
+  };
+}
+
+export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
+  {
+    name: "read_file",
+    label: "读取本地文件",
+    category: "filesystem",
+    capability: "read",
+    description: "读取已授权目录内的本地文件内容（受 Harness 权限白名单与 SOP 门禁保护）",
+    layer: "pi-core",
+  },
+  {
+    name: "write_file",
+    label: "新建/写入本地文件",
+    category: "filesystem",
+    capability: "edit",
+    description: "在已授权目录内新建或覆写文件，并自动登记为会话可预览产物",
+    layer: "pi-core",
+  },
+  {
+    name: "edit_file",
+    label: "局部编辑本地文件",
+    category: "filesystem",
+    capability: "edit",
+    description: "精确替换已授权目录内本地文件的目标片段，并自动登记产物",
+    layer: "pi-core",
+  },
+  {
+    name: "list_dir",
+    label: "列出本地目录",
+    category: "filesystem",
+    capability: "read",
+    description: "列出已授权目录中的文件与子文件夹结构",
+    layer: "pi-core",
+  },
+  {
+    name: "search_chat_history",
+    label: "检索历史聊天分段",
+    category: "sop",
+    capability: "read",
+    description: "跨所有已归档分段无损检索当前会话历史原话",
+    layer: "pi-core",
+  },
+  {
+    name: "query_chat_dataset",
+    label: "查询本地聊天数据集",
+    category: "sop",
+    capability: "read",
+    description: "按关键词或时间范围查询本地 SQLite 聊天归档 (chat.db)",
+    layer: "pi-core",
+  },
+  {
+    name: "sop_hub_search",
+    label: "检索全局 SOP 中枢",
+    category: "sop",
+    capability: "read",
+    description: "检索全局 SOP 中枢的规范节点与 trails.log 避坑记忆",
+    layer: "pi-core",
+  },
+  {
+    name: "sop_hub_read_node",
+    label: "读取 SOP 节点原文",
+    category: "sop",
+    capability: "read",
+    description: "按需稀疏读取指定 .sop.md 或 run.yaml 节点原文",
+    layer: "pi-core",
+  },
+  {
+    name: "sop_validate_graph",
+    label: "校验 SOP 工作区图谱",
+    category: "sop",
+    capability: "read",
+    description: "调用 SOP.md v0.3.9 validate-graph 校验契约、菱形继承、run.yaml 与 trails.log",
+    layer: "pi-core",
+  },
+  {
+    name: "sop_backprop",
+    label: "沉淀 SOP 实盘经验",
+    category: "sop",
+    capability: "edit",
+    description: "调用 SOP.md v0.3.9 backprop 原子写入带 verified 标记的 Field Notes",
+    layer: "pi-core",
+  },
+  {
+    name: "update_plan",
+    label: "实时更新任务步骤条",
+    category: "sop",
+    capability: "read",
+    description: "在多步骤复杂任务中向聊天界面实时同步 3–8 步执行清单与当前进度",
+    layer: "pi-core",
+  },
+  {
+    name: "ask_user_question",
+    label: "交互确认与多步选择题",
+    category: "sop",
+    capability: "read",
+    description:
+      "向输入框上方交互抽屉推送 2–6 项单选/多选、是否确认、自定义填写以及多步「下一步 → 确认发送」向导",
+    layer: "pi-core",
+  },
+  {
+    name: "update_sop_state",
+    label: "更新 SOP 外置状态",
+    category: "sop",
+    capability: "read",
+    description: "更新当前虚拟项目的 SOP 步骤、状态与关键决策",
+    layer: "pi-core",
+  },
+  {
+    name: "register_logical_asset",
+    label: "登记逻辑资产",
+    category: "sop",
+    capability: "read",
+    description: "将文件、目录或 URL 登记到当前项目的逻辑资产索引",
+    layer: "pi-core",
+  },
+  {
+    name: "append_trail",
+    label: "记录全局痕量",
+    category: "sop",
+    capability: "edit",
+    description: "向全局 trails.log 追加 + / - / x / ~ / ! 避坑或正反馈信号",
+    layer: "pi-core",
+  },
+  {
+    name: "run_channel_action",
+    label: "执行外部通道动作",
+    category: "channel",
+    capability: "web",
+    description: "受 SOP [x] 硬抑制门禁与授权策略约束的外部动作通道",
+    layer: "pi-core",
+  },
+];
+
+function parseSkillFrontmatter(raw: string): { name?: string; description?: string } {
+  const match = raw.match(/^---\s*\n([\s\S]*?)\n---/);
+  if (!match) return {};
+  const block = match[1];
+  const nameMatch = block.match(/^name:\s*(.+)$/m);
+  const descMatch = block.match(/^description:\s*(.+)$/m);
+  const stripQuotes = (s?: string) =>
+    s ? s.trim().replace(/^["']|["']$/g, "").trim() : undefined;
+  return {
+    name: stripQuotes(nameMatch?.[1]),
+    description: stripQuotes(descMatch?.[1]),
+  };
+}
+
+function scanSkillsInDir(
+  dir: string,
+  source: PiSkillDescriptor["source"],
+  seenIds: Set<string>,
+  out: PiSkillDescriptor[],
+): void {
+  if (!fs.existsSync(dir)) return;
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    const entryPath = path.join(dir, entry.name);
+    let skillFile = "";
+    try {
+      const stat = fs.statSync(entryPath);
+      if (stat.isDirectory()) {
+        const candidate = path.join(entryPath, "SKILL.md");
+        if (fs.existsSync(candidate)) skillFile = candidate;
+      }
+    } catch {
+      continue;
+    }
+    if (!skillFile) continue;
+
+    try {
+      const head = fs.readFileSync(skillFile, "utf8").slice(0, 2000);
+      const fm = parseSkillFrontmatter(head);
+      const name = fm.name || entry.name;
+      const id = `${source}:${name}`;
+      if (seenIds.has(name.toLowerCase())) continue;
+      seenIds.add(name.toLowerCase());
+      out.push({
+        id,
+        name,
+        description: (fm.description || "已安装本地技能").slice(0, 180),
+        source,
+        path: skillFile,
+      });
+    } catch {
+      // ignore unreadable skill file
+    }
+  }
+}
+
+function scanMcpConfigFile(
+  filePath: string,
+  source: PiMcpServerDescriptor["source"],
+  seenNames: Set<string>,
+  out: PiMcpServerDescriptor[],
+): void {
+  if (!fs.existsSync(filePath)) return;
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as Record<string, unknown>;
+    const serversObj = (raw.mcpServers || raw.servers || {}) as Record<string, any>;
+    if (!serversObj || typeof serversObj !== "object") return;
+
+    for (const [name, cfg] of Object.entries(serversObj)) {
+      if (!cfg || typeof cfg !== "object") continue;
+      const key = name.toLowerCase();
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+
+      let transport: PiMcpServerDescriptor["transport"] = "unknown";
+      let commandOrUrl = "";
+      if (typeof cfg.serverUrl === "string" || typeof cfg.url === "string") {
+        const u = String(cfg.serverUrl || cfg.url);
+        transport = u.includes("sse") ? "sse" : "http";
+        // Strip query params to prevent leaking any token in URL
+        commandOrUrl = u.split("?")[0];
+      } else if (typeof cfg.command === "string") {
+        transport = "stdio";
+        const args = Array.isArray(cfg.args)
+          ? cfg.args
+              .slice(0, 3)
+              .map((a: unknown) => path.basename(String(a)))
+              .join(" ")
+          : "";
+        commandOrUrl = [path.basename(cfg.command), args].filter(Boolean).join(" ").trim();
+      }
+
+      out.push({
+        name,
+        transport,
+        commandOrUrl: commandOrUrl || "(configured)",
+        source,
+        disabled: Boolean(cfg.disabled),
+        configPath: filePath.replace(os.homedir(), "~"),
+      });
+    }
+  } catch {
+    // ignore invalid json
+  }
+}
+
+export function getPiCapabilitiesSnapshot(opts?: {
+  sopHubDir?: string;
+}): PiCapabilitiesSnapshot {
+  const home = os.homedir();
+  const skills: PiSkillDescriptor[] = [];
+  const seenSkills = new Set<string>();
+
+  // Priority order: Pi native skills first, then shared agent/gemini skills
+  scanSkillsInDir(path.join(home, ".pi", "agent", "skills"), "pi", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".gemini", "config", "skills"), "gemini", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".gemini", "skills"), "gemini", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".agents", "skills"), "agents", seenSkills, skills);
+
+  // Also check SOP hub local skills if present
+  if (opts?.sopHubDir) {
+    scanSkillsInDir(path.join(opts.sopHubDir, "skills"), "sop-hub", seenSkills, skills);
+  }
+
+  skills.sort((a, b) => a.source.localeCompare(b.source) || a.name.localeCompare(b.name));
+
+  const mcpServers: PiMcpServerDescriptor[] = [];
+  const seenMcp = new Set<string>();
+  scanMcpConfigFile(path.join(home, ".pi", "agent", "mcp.json"), "pi", seenMcp, mcpServers);
+  scanMcpConfigFile(path.join(home, ".pi", "agent", "settings.json"), "pi", seenMcp, mcpServers);
+  scanMcpConfigFile(
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+    "gemini",
+    seenMcp,
+    mcpServers,
+  );
+
+  return {
+    scannedAt: new Date().toISOString(),
+    piSdkVersion: "0.73.1",
+    layerBoundary: {
+      piLayer:
+        "Layer 2C (harness-pi)：统一承接工具执行、权限门禁、本地文件读写、Skills/MCP 发现与产物登记。",
+      uiLayer:
+        "Layer 1 (web-chat)：纯表现层插件宿主，只负责右侧预览侧边栏、插件开关与只读状态展示，不重复实现底层执行逻辑。",
+    },
+    tools: BUILTIN_PI_TOOLS,
+    skills,
+    mcpServers,
+    counts: {
+      tools: BUILTIN_PI_TOOLS.length,
+      skills: skills.length,
+      mcpServers: mcpServers.length,
+    },
+  };
+}

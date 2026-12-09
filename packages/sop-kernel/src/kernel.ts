@@ -1,0 +1,3849 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRandomPixelAvatar, UNKNOWN_PERSONA_AVATAR } from "./avatars.js";
+import { DiagnosticsLogger, type TurnTrace } from "./diagnostics.js";
+import {
+  computeHotContextDigest,
+  formatHotContextPrompt,
+  HotContextStore,
+  inferProjectRoot,
+  type HotContextData,
+  type HotDecisionEntry,
+  type HotProjectEntry,
+  type HotScriptEntry,
+} from "./hot-context.js";
+import { SopHubAdapter, type SopHubSnapshot } from "./hub.js";
+import {
+  buildTopicSummary,
+  inferSubstantivePersonaMeta,
+  isSubstantiveTopic,
+  resolveTurnLocale,
+  summarizeSegmentTopic,
+  type PersonaInitPayload,
+} from "./persona-init.js";
+import { buildWorkingContext, estimateTokens, shouldTriggerRollover } from "./rollover.js";
+import {
+  formatMessagePreview,
+  LocalSopStorage,
+  type DatasetQueryOptions,
+  type RoomMessagesWindowOptions,
+} from "./storage.js";
+import { UpstreamSopCoreBridge } from "./upstream-core.js";
+import type {
+  AppLocale,
+  ChatArchiveStats,
+  ChatAttachment,
+  ChatDatasetRecord,
+  ChatMessage,
+  ContextStrategyConfig,
+  ConversationSummaryBaton,
+  ExecutionStep,
+  GlobalMessageSearchResult,
+  InteractivePromptPayload,
+  KernelConfig,
+  LogicalAsset,
+  PagedDatasetResult,
+  PagedRoomMessagesResult,
+  PagedTrashResult,
+  Persona,
+  RewindMode,
+  RewindResult,
+  RolloverEvent,
+  RoomSquadState,
+  SegmentBookmark,
+  SopActivationSummary,
+  SopBackpropResult,
+  SopGraphValidationResult,
+  SopRunState,
+  SopUpstreamUpdateCheck,
+  SquadDispatchRunRecord,
+  TaskPlanStep,
+  ToolGuardDecision,
+  TrailEntry,
+  TrailSign,
+  TrashCharacterItem,
+  UndoRewindResult,
+  UpstreamCoreStatus,
+  VirtualRoom,
+  WorkingContext,
+} from "./types.js";
+
+const PLACEHOLDER_GOALS = new Set([
+  "等待明确本轮协作主题",
+  "Awaiting collaboration topic",
+]);
+const PLACEHOLDER_STEPS = new Set([
+  "等待破冰",
+  "Awaiting topic",
+]);
+
+function makeId(prefix: string): string {
+  return `${prefix}_${crypto.randomBytes(4).toString("hex")}`;
+}
+
+/**
+ * Extracts a structured decision from either interactive choice drawer submissions
+ * (`已确认以下选择：` / `Confirmed my choices:`) or explicit decision cues (`决定：`, `拍板：`, etc.).
+ */
+export function extractDecisionFromUserMessage(userText: string): string | null {
+  const text = (userText || "").trim();
+  if (!text) return null;
+
+  // 1. Structured interactive choice drawer submissions (both multi-line and single-line inline)
+  const headerMatch = text.match(/^(?:已确认以下选择|Confirmed my choices)\s*[：:]\s*(.*)$/im);
+  if (headerMatch && /^(?:已确认以下选择|Confirmed my choices)\s*[：:]/i.test(text)) {
+    const firstLineRemainder = (headerMatch[1] || "").trim();
+    const lines = [
+      ...(firstLineRemainder ? [firstLineRemainder] : []),
+      ...text
+        .split(/\r?\n/)
+        .slice(1)
+        .map((l) => l.trim())
+        .filter(Boolean),
+    ];
+    const items: string[] = [];
+    for (const line of lines) {
+      // Match `1. **Question**：Answer`, `1) Question: Answer`, `- **Question**: Answer`, or `• Question: Answer`
+      const m = line.match(/^(?:(?:\d+[.)]|[-*•])\s*)?(?:\*\*(.+?)\*\*|([^：:•\-*]+?))\s*[：:]\s*(.+)$/);
+      if (m) {
+        const q = (m[1] || m[2] || "").replace(/[？?（(].*$/, "").trim().slice(0, 18);
+        const ans = (m[3] || "").trim();
+        if (ans) {
+          items.push(q ? `${q}→${ans}` : ans);
+        }
+      } else {
+        const cleaned = line.replace(/^(?:\d+[.)]|[-*•])+\s*/, "").trim();
+        if (cleaned) items.push(cleaned);
+      }
+    }
+    if (items.length > 0) {
+      return items.join("；").slice(0, 180);
+    }
+  }
+
+  // 2. Explicit decision / preference declarations
+  const cnMatch = text.match(/(?:决定|记住|约定|偏好|拍板|定案|确认采用)[：:]\s*(.+)/);
+  if (cnMatch?.[1]) {
+    return cnMatch[1].trim().slice(0, 160);
+  }
+  const enMatch = text.match(/(?:^|\n)\s*(?:decision|decided|confirmed|preference)[：:]\s*(.+)/i);
+  if (enMatch?.[1]) {
+    return enMatch[1].trim().slice(0, 160);
+  }
+  return null;
+}
+
+const LOCAL_ONLY_FILE_TOOL_RE =
+  /^(?:read|view|write|edit|create|replace|multi_replace|patch|save|register_asset|register_logical_asset|write_to_file|read_file|write_file|edit_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search)$/i;
+
+function matchesInhibitedTrailTarget(
+  toolName: string,
+  serializedArgsLower: string,
+  rawTarget: string,
+): boolean {
+  const tgt = rawTarget.trim().toLowerCase();
+  if (!tgt) return false;
+
+  const isPathTarget = tgt.includes("/") || tgt.startsWith("~") || tgt.startsWith(".");
+  // Pure local file tools should not be blocked by external social/channel slugs (e.g. `[x] hn` vs `docs/hn-notes.md`)
+  if (!isPathTarget && LOCAL_ONLY_FILE_TOOL_RE.test(toolName)) {
+    return false;
+  }
+
+  if (/^[a-z0-9][a-z0-9._-]*$/.test(tgt)) {
+    const escaped = tgt.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    // Short slugs (<=3 chars, e.g. `hn`) require strict identifier/domain boundary (not inside `technology` or `probe_hn_zed.py`)
+    const rx =
+      tgt.length <= 3
+        ? new RegExp(`(?<![a-z0-9_-])${escaped}(?![a-z0-9_-])`, "i")
+        : new RegExp(`(?<![a-z0-9_])${escaped}(?![a-z0-9_])`, "i");
+    return rx.test(serializedArgsLower);
+  }
+
+  return serializedArgsLower.includes(tgt);
+}
+
+const ACCENT_PALETTE = [
+  "#2563EB",
+  "#7C3AED",
+  "#059669",
+  "#D97706",
+  "#DC2626",
+  "#0891B2",
+  "#4F46E5",
+  "#DB2777",
+];
+
+/**
+ * Zero built-in job-title presets by design:
+ * Every persona emerges organically from real conversations (or user creation).
+ */
+function expandUserDirPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed === "~") return os.homedir();
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return path.resolve(os.homedir(), trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
+export const DEFAULT_PERSONAS: Persona[] = [];
+
+export class SopKernel {
+  private readonly storage: LocalSopStorage;
+  private readonly hub: SopHubAdapter;
+  private readonly upstream: UpstreamSopCoreBridge;
+  private readonly diagnostics: DiagnosticsLogger;
+  private readonly hotContext: HotContextStore;
+  private readonly contextConfigPath: string;
+  private subWorkspacesCache: { at: number; dirs: Array<{ name: string; dir: string }> } | null = null;
+  private readonly lastPreTurnRunStateByRoom = new Map<string, SopRunState>();
+
+  constructor(private readonly config: KernelConfig) {
+    this.config.autoRolloverBaton = config.autoRolloverBaton ?? true;
+    this.config.rolloverCarryoverTurns = config.rolloverCarryoverTurns ?? 2;
+    if (typeof this.config.sopHubDir === "string" && this.config.sopHubDir.trim()) {
+      this.config.sopHubDir = expandUserDirPath(this.config.sopHubDir);
+    }
+    if (typeof this.config.workspaceRootDir === "string" && this.config.workspaceRootDir.trim()) {
+      this.config.workspaceRootDir = expandUserDirPath(this.config.workspaceRootDir);
+    }
+    this.storage = new LocalSopStorage(config.dataDir);
+    this.contextConfigPath = path.join(config.dataDir, "context-config.json");
+    this.loadPersistedContextConfig();
+    this.hub = new SopHubAdapter(this.config.sopHubDir ?? null);
+    this.hotContext = new HotContextStore(this.resolveHotContextPath());
+    this.upstream = new UpstreamSopCoreBridge({
+      sopCoreDir: config.sopCoreDir ?? null,
+      vendorCoreDir: config.vendorCoreDir ?? null,
+    });
+    this.diagnostics = new DiagnosticsLogger(config.dataDir);
+    this.ensurePersonaRegistrySynced();
+    this.seedHotContextFromExistingRooms();
+  }
+
+  private resolveHotContextPath(): string {
+    if (this.hub.isConnected() && this.config.sopHubDir) {
+      return path.join(this.config.sopHubDir, "hot-context.yaml");
+    }
+    return path.join(this.config.dataDir, "hot-context.yaml");
+  }
+
+  private seedHotContextFromExistingRooms(): void {
+    try {
+      const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+      this.hotContext.seedFromRoomsIfEmpty(this.storage.listRooms(), mountAbsPaths);
+    } catch {
+      // Non-fatal bootstrap
+    }
+  }
+
+  private loadPersistedContextConfig(): void {
+    try {
+      if (!fs.existsSync(this.contextConfigPath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.contextConfigPath, "utf8")) as Partial<ContextStrategyConfig>;
+      if (
+        typeof raw.rolloverSoftTokenLimit === "number" &&
+        Number.isFinite(raw.rolloverSoftTokenLimit) &&
+        raw.rolloverSoftTokenLimit >= 4000
+      ) {
+        this.config.rolloverSoftTokenLimit = Math.min(128000, Math.round(raw.rolloverSoftTokenLimit));
+      }
+      if (
+        typeof raw.rolloverWindowTurns === "number" &&
+        Number.isFinite(raw.rolloverWindowTurns) &&
+        raw.rolloverWindowTurns >= 1
+      ) {
+        this.config.rolloverWindowTurns = Math.min(30, Math.round(raw.rolloverWindowTurns));
+      }
+      if (typeof raw.autoRolloverBaton === "boolean") {
+        this.config.autoRolloverBaton = raw.autoRolloverBaton;
+      }
+      if (
+        typeof raw.rolloverCarryoverTurns === "number" &&
+        Number.isFinite(raw.rolloverCarryoverTurns) &&
+        raw.rolloverCarryoverTurns >= 0
+      ) {
+        this.config.rolloverCarryoverTurns = Math.min(6, Math.round(raw.rolloverCarryoverTurns));
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, "sopHubDir")) {
+        if (typeof raw.sopHubDir === "string" && raw.sopHubDir.trim()) {
+          this.config.sopHubDir = expandUserDirPath(raw.sopHubDir);
+        } else if (raw.sopHubDir === null) {
+          this.config.sopHubDir = null;
+        }
+      }
+      if (Object.prototype.hasOwnProperty.call(raw, "workspaceRootDir")) {
+        if (typeof raw.workspaceRootDir === "string" && raw.workspaceRootDir.trim()) {
+          this.config.workspaceRootDir = expandUserDirPath(raw.workspaceRootDir);
+        } else if (raw.workspaceRootDir === null) {
+          this.config.workspaceRootDir = null;
+        }
+      }
+    } catch {
+      // Ignore malformed config file and fall back to runtime defaults
+    }
+  }
+
+  private persistContextConfig(): void {
+    try {
+      fs.mkdirSync(path.dirname(this.contextConfigPath), { recursive: true });
+      fs.writeFileSync(
+        this.contextConfigPath,
+        JSON.stringify(this.getContextConfig(), null, 2),
+        "utf8",
+      );
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  getContextConfig(): ContextStrategyConfig {
+    return {
+      rolloverSoftTokenLimit: this.config.rolloverSoftTokenLimit,
+      rolloverWindowTurns: this.config.rolloverWindowTurns,
+      autoRolloverBaton: this.config.autoRolloverBaton ?? true,
+      rolloverCarryoverTurns: this.config.rolloverCarryoverTurns ?? 2,
+      sopHubDir: this.config.sopHubDir ?? null,
+      workspaceRootDir: this.config.workspaceRootDir ?? null,
+    };
+  }
+
+  updateContextConfig(patch: Partial<ContextStrategyConfig>): ContextStrategyConfig {
+    if (
+      typeof patch.rolloverSoftTokenLimit === "number" &&
+      Number.isFinite(patch.rolloverSoftTokenLimit)
+    ) {
+      this.config.rolloverSoftTokenLimit = Math.max(
+        4000,
+        Math.min(128000, Math.round(patch.rolloverSoftTokenLimit)),
+      );
+    }
+    if (
+      typeof patch.rolloverWindowTurns === "number" &&
+      Number.isFinite(patch.rolloverWindowTurns)
+    ) {
+      this.config.rolloverWindowTurns = Math.max(1, Math.min(30, Math.round(patch.rolloverWindowTurns)));
+    }
+    if (typeof patch.autoRolloverBaton === "boolean") {
+      this.config.autoRolloverBaton = patch.autoRolloverBaton;
+    }
+    if (
+      typeof patch.rolloverCarryoverTurns === "number" &&
+      Number.isFinite(patch.rolloverCarryoverTurns)
+    ) {
+      this.config.rolloverCarryoverTurns = Math.max(
+        0,
+        Math.min(6, Math.round(patch.rolloverCarryoverTurns)),
+      );
+    }
+    if (patch.sopHubDir !== undefined) {
+      const nextHub = typeof patch.sopHubDir === "string" && patch.sopHubDir.trim()
+        ? expandUserDirPath(patch.sopHubDir)
+        : null;
+      this.config.sopHubDir = nextHub;
+      this.hub.setHubDir(nextHub);
+      this.subWorkspacesCache = null;
+      this.hotContext.setFilePath(this.resolveHotContextPath());
+      this.seedHotContextFromExistingRooms();
+    }
+    if (patch.workspaceRootDir !== undefined) {
+      this.config.workspaceRootDir =
+        typeof patch.workspaceRootDir === "string" && patch.workspaceRootDir.trim()
+          ? expandUserDirPath(patch.workspaceRootDir)
+          : null;
+    }
+    this.persistContextConfig();
+    return this.getContextConfig();
+  }
+
+  /**
+   * Resolves the calibrated default working directory (cwd) for agent turns:
+   * 1) Active project root bound/inferred from `roomId` assets (or parent group assets)
+   * 2) High-confidence hot project root matched from `hot-context.yaml` against `query` / room topic
+   * 3) Explicitly configured `workspaceRootDir`
+   * 4) Parent workspace of `sopHubDir` when the hub is a sibling SOP hub (e.g. `sop-hub` with `../` mounts)
+   * 5) `sopHubDir` itself if it exists
+   * 6) `os.homedir()` (NEVER falls back to `os.tmpdir()`)
+   */
+  resolveDefaultWorkDir(roomId?: string, query?: string): string {
+    const isExistingDir = (dir?: string | null): dir is string => {
+      if (!dir) return false;
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+
+    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+
+    if (roomId) {
+      const room = this.storage.loadRoom(roomId);
+      if (room) {
+        // 1a. Check room's latest registered physical assets
+        const candidateAssets = [...(room.assets || [])].reverse();
+        if (room.parentGroupId) {
+          const pg = this.storage.loadRoom(room.parentGroupId);
+          if (pg?.assets) candidateAssets.push(...[...pg.assets].reverse());
+        }
+        for (const asset of candidateAssets) {
+          if ((asset.kind === "file" || asset.kind === "folder") && path.isAbsolute(asset.location)) {
+            const root = inferProjectRoot(asset.location, mountAbsPaths);
+            if (isExistingDir(root)) {
+              return path.resolve(root);
+            }
+          }
+        }
+
+        // 1b. Check hot-context project match against query or room topic
+        const hintText = `${query || ""} ${room.latestTopicSummary || ""} ${room.runState?.goal || ""}`
+          .trim()
+          .toLowerCase();
+        if (hintText.length >= 2) {
+          const hot = this.hotContext.load();
+          for (const p of hot.projects) {
+            const labelLow = p.label.toLowerCase();
+            const idLow = p.id.toLowerCase();
+            if (
+              ((labelLow.length >= 2 && hintText.includes(labelLow)) ||
+                (idLow.length >= 2 && hintText.includes(idLow))) &&
+              isExistingDir(p.root)
+            ) {
+              return path.resolve(p.root);
+            }
+          }
+        }
+      }
+    } else if (query && query.trim().length >= 2) {
+      const qLow = query.trim().toLowerCase();
+      const hot = this.hotContext.load();
+      for (const p of hot.projects) {
+        const labelLow = p.label.toLowerCase();
+        if (labelLow.length >= 2 && qLow.includes(labelLow) && isExistingDir(p.root)) {
+          return path.resolve(p.root);
+        }
+      }
+    }
+
+    if (isExistingDir(this.config.workspaceRootDir)) {
+      return path.resolve(this.config.workspaceRootDir);
+    }
+
+    if (isExistingDir(this.config.sopHubDir)) {
+      const hubAbs = path.resolve(this.config.sopHubDir);
+      const snap = this.hub.getSnapshot();
+      const base = path.basename(hubAbs).toLowerCase();
+      const hasParentMounts = snap.mounts.some((m) => m.relPath.startsWith(".."));
+      const looksLikeSiblingHub =
+        hasParentMounts || base.includes("sop") || base.includes("中枢");
+      if (looksLikeSiblingHub) {
+        const parent = path.dirname(hubAbs);
+        if (parent && parent !== hubAbs && isExistingDir(parent)) {
+          return parent;
+        }
+      }
+      return hubAbs;
+    }
+
+    return os.homedir();
+  }
+
+  getResolvedMounts(): Record<string, string> {
+    return this.hub.getResolvedMounts();
+  }
+
+  getHotContext(): HotContextData {
+    return this.hotContext.load();
+  }
+
+  getHotContextPath(): string {
+    return this.hotContext.getFilePath();
+  }
+
+  getHotContextPrompt(locale: AppLocale = "zh-CN"): { prompt: string; digest: string } {
+    const data = this.hotContext.load();
+    return {
+      prompt: formatHotContextPrompt(data, locale),
+      digest: computeHotContextDigest(data),
+    };
+  }
+
+  recordHotPath(params: {
+    filePath: string;
+    partnerName?: string;
+    topic?: string;
+    pinned?: boolean;
+    purpose?: string;
+  }): { project?: HotProjectEntry; script?: HotScriptEntry } {
+    this.subWorkspacesCache = null;
+    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    return this.hotContext.recordPathActivity({
+      ...params,
+      mountAbsPaths,
+    });
+  }
+
+  recordHotDecision(params: {
+    decision: string;
+    roomName: string;
+    partnerName?: string;
+    timestamp?: string;
+  }): HotDecisionEntry | null {
+    return this.hotContext.recordDecision(params);
+  }
+
+  pinHotProject(rootPath: string, label?: string, topic?: string): HotProjectEntry {
+    this.subWorkspacesCache = null;
+    return this.hotContext.pinProject(rootPath, label, topic);
+  }
+
+  private ensurePersonaRegistrySynced(): void {
+    const existing = this.storage.loadPersonas();
+    const map = new Map<string, Persona>(existing.map((p) => [p.id, p]));
+    let dirty = false;
+
+    for (const room of this.storage.listRooms()) {
+      for (const p of room.personas) {
+        if (!map.has(p.id)) {
+          map.set(p.id, { ...p });
+          dirty = true;
+        }
+      }
+    }
+
+    if (dirty) {
+      this.storage.savePersonas(Array.from(map.values()));
+    }
+  }
+
+  getUpstreamCoreStatus(): UpstreamCoreStatus {
+    return this.upstream.getStatus();
+  }
+
+  async syncUpstreamCore(source: "local" | "upstream" = "local") {
+    return await this.upstream.syncVendor(source);
+  }
+
+  async checkUpstreamCoreUpdate(): Promise<SopUpstreamUpdateCheck> {
+    return await this.upstream.checkUpstreamUpdate();
+  }
+
+  validateSopHubGraph(): SopGraphValidationResult {
+    const targetDir =
+      this.hub.isConnected() && this.config.sopHubDir
+        ? this.config.sopHubDir
+        : this.storage.getDataDir();
+    return this.upstream.validateGraphSync(targetDir);
+  }
+
+  backpropFieldNote(unitRef: string, title: string, note: string): SopBackpropResult {
+    const targetDir =
+      this.hub.isConnected() && this.config.sopHubDir
+        ? this.config.sopHubDir
+        : this.storage.getDataDir();
+    return this.upstream.backpropSync(targetDir, unitRef, title, note);
+  }
+
+  upsertSopRun(params: {
+    action?: "init" | "update";
+    runId: string;
+    masterId?: string;
+    stage?: string;
+    status?: string;
+    unit?: string;
+    unitStatus?: string;
+    note?: string;
+    artifact?: string;
+    blocker?: string;
+    clearBlockers?: boolean;
+    archive?: boolean;
+  }): { ok: boolean; file?: string; data?: Record<string, unknown>; error?: string } {
+    const rawRunId = (params.runId || "").trim();
+    if (!rawRunId || rawRunId.includes("/") || rawRunId.includes("\\") || rawRunId.includes("..")) {
+      return { ok: false, error: "runId 无效（禁止为空、路径分隔符或 ..）" };
+    }
+    const runId = rawRunId.replace(/[^a-zA-Z0-9._-]+/g, "-");
+    if (!runId) return { ok: false, error: "runId 不能为空" };
+    const targetDir =
+      this.hub.isConnected() && this.config.sopHubDir
+        ? this.config.sopHubDir
+        : this.storage.getDataDir();
+
+    const VALID_STATUS_SET = new Set([
+      "running",
+      "blocked",
+      "awaiting_signoff",
+      "staged_for_signoff",
+      "completed",
+      "abandoned",
+    ]);
+    const rawStatus = (params.status || "").trim();
+    const normalizedStatus =
+      rawStatus === "in_progress"
+        ? "running"
+        : rawStatus === "cancelled"
+          ? "abandoned"
+          : rawStatus || undefined;
+    if (normalizedStatus && !VALID_STATUS_SET.has(normalizedStatus)) {
+      return {
+        ok: false,
+        error: `Invalid run status \`${rawStatus}\` (expected running | blocked | awaiting_signoff | staged_for_signoff | completed | abandoned)`,
+      };
+    }
+
+    const coreStatus = this.upstream.getStatus();
+    if (coreStatus.available) {
+      if (params.action === "init") {
+        let effectiveWsDir = targetDir;
+        let res = this.upstream.initRunSync(targetDir, {
+          runId,
+          masterId: params.masterId,
+          stage: params.stage,
+          status: normalizedStatus,
+        });
+        if (
+          !res.ok &&
+          params.masterId &&
+          /No Master SOPs declared|Master SOP .+ not found|Multiple Master SOPs exist/i.test(res.error || "")
+        ) {
+          for (const sub of this.discoverSubWorkspaces()) {
+            const subRes = this.upstream.initRunSync(sub.dir, {
+              runId,
+              masterId: params.masterId,
+              stage: params.stage,
+              status: normalizedStatus,
+            });
+            if (subRes.ok) {
+              res = subRes;
+              effectiveWsDir = sub.dir;
+              break;
+            }
+          }
+        }
+        if (res.ok) {
+          const createdRunId =
+            (res.data && typeof res.data.run_id === "string" && res.data.run_id) ||
+            (res.file ? path.basename(path.dirname(res.file)) : runId);
+          if (params.note || params.artifact || params.blocker || params.unit) {
+            const followUp = this.upstream.updateRunSync(effectiveWsDir, {
+              runId: createdRunId,
+              unit: params.unit,
+              unitStatus: params.unitStatus,
+              note: params.note,
+              artifact: params.artifact,
+              blocker: params.blocker,
+              clearBlockers: params.clearBlockers,
+            });
+            if (followUp.ok) return followUp;
+          }
+          return res;
+        }
+        // Only fall through to minimal local run.yaml creation when the workspace is a thin hub without `.sop.md` masters;
+        // surface genuine errors (e.g. duplicate file, invalid stage/status) immediately!
+        if (
+          res.error &&
+          !/调用上游 sop_md .*失败|invalid choice|No Master SOPs declared|Workspace not found/i.test(res.error)
+        ) {
+          return res;
+        }
+      } else {
+        let res = this.upstream.updateRunSync(targetDir, {
+          runId,
+          masterId: params.masterId,
+          stage: params.stage,
+          status: normalizedStatus,
+          unit: params.unit,
+          unitStatus: params.unitStatus,
+          note: params.note,
+          artifact: params.artifact,
+          blocker: params.blocker,
+          clearBlockers: params.clearBlockers,
+          archive: params.archive,
+        });
+        if (!res.ok && /Run state file not found/i.test(res.error || "")) {
+          for (const sub of this.discoverSubWorkspaces()) {
+            const subRes = this.upstream.updateRunSync(sub.dir, {
+              runId,
+              masterId: params.masterId,
+              stage: params.stage,
+              status: normalizedStatus,
+              unit: params.unit,
+              unitStatus: params.unitStatus,
+              note: params.note,
+              artifact: params.artifact,
+              blocker: params.blocker,
+              clearBlockers: params.clearBlockers,
+              archive: params.archive,
+            });
+            if (subRes.ok) {
+              res = subRes;
+              break;
+            }
+          }
+        }
+        if (res.ok) return res;
+        // Surface genuine validation errors (e.g. run not found, invalid status) without destroying run.yaml!
+        if (res.error && !/调用上游 sop_md .*失败|invalid choice/i.test(res.error)) {
+          return res;
+        }
+      }
+    }
+
+    // Non-destructive local fallback ONLY when Python `sop_md` runtime is unavailable
+    try {
+      const runDir = path.join(targetDir, "runs", runId);
+      const runFile = path.join(runDir, "run.yaml");
+      if (params.action !== "init" && !fs.existsSync(runFile)) {
+        return { ok: false, error: `Run state file not found: ${runFile}` };
+      }
+      fs.mkdirSync(runDir, { recursive: true });
+      const now = new Date().toISOString();
+      const existing = fs.existsSync(runFile) ? fs.readFileSync(runFile, "utf8") : "";
+      let content: string;
+      const readField = (key: string, fallback: string) => {
+        const m = existing.match(new RegExp(`^${key}:\\s*(.+)$`, "m"));
+        return m ? m[1].trim().replace(/^["']|["']$/g, "") : fallback;
+      };
+      const sopId = params.masterId || readField("sop_id", readField("master", "general-flow"));
+      const prevStatusRaw = readField("status", "running");
+      const prevStatus =
+        prevStatusRaw === "in_progress"
+          ? "running"
+          : prevStatusRaw === "cancelled"
+            ? "abandoned"
+            : prevStatusRaw;
+      const status = normalizedStatus || prevStatus;
+      const stage = params.stage || readField("stage", "01_init");
+
+      if (existing.trim()) {
+        // Patch top-level scalars in-place while preserving existing units:, artifacts:, and blockers:
+        let lines = existing.split(/\r?\n/);
+        const patchTop = (key: string, val: string) => {
+          const idx = lines.findIndex((l) => !l.startsWith(" ") && l.startsWith(`${key}:`));
+          const rendered = `${key}: "${val.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+          if (idx >= 0) lines[idx] = rendered;
+          else lines.push(rendered);
+        };
+        patchTop("stage", stage);
+        patchTop("status", status);
+        patchTop("updated_at", now);
+        if (params.note) patchTop("latest_note", params.note);
+        content = `${lines.join("\n").trimEnd()}\n`;
+      } else {
+        const lines = [
+          `sop_id: "${sopId}"`,
+          `run_id: "${runId}"`,
+          `stage: "${stage}"`,
+          `status: "${status}"`,
+          `created_at: "${now}"`,
+          `updated_at: "${now}"`,
+          params.artifact
+            ? `artifacts:\n  latest_artifact: "${params.artifact.replace(/"/g, '\\"')}"`
+            : "artifacts: {}",
+          "units: {}",
+          "blockers: []",
+        ];
+        if (params.note) {
+          lines.push(`latest_note: "${params.note.replace(/"/g, '\\"')}"`);
+        }
+        content = `${lines.join("\n")}\n`;
+      }
+      const nonce = crypto.randomBytes(4).toString("hex");
+      const tmp = `${runFile}.${process.pid}.${nonce}.tmp`;
+      fs.writeFileSync(tmp, content, "utf8");
+      fs.renameSync(tmp, runFile);
+      return {
+        ok: true,
+        file: runFile,
+        data: { sop_id: sopId, run_id: runId, status, stage, updated_at: now },
+      };
+    } catch (err) {
+      return { ok: false, error: (err as Error).message };
+    }
+  }
+
+  recordTrace(trace: TurnTrace): void {
+    this.diagnostics.record(trace);
+  }
+
+  listTraces(limit = 30): TurnTrace[] {
+    return this.diagnostics.listRecent(limit);
+  }
+
+  clearTraces(): void {
+    this.diagnostics.clear();
+  }
+
+  getHubSnapshot(): SopHubSnapshot {
+    const snap = this.hub.getSnapshot();
+    if (!snap.connected || !this.config.sopHubDir) return snap;
+
+    // Enrich trails with real upstream time-decayed cmd_smell when available
+    const upstreamTrails = this.upstream.smellAsTrailEntries(this.config.sopHubDir, "hub");
+    if (upstreamTrails && upstreamTrails.length > 0) {
+      snap.trails = upstreamTrails;
+    }
+    return snap;
+  }
+
+  readHubNode(nodeIdOrRelPath: string, maxChars = 6000) {
+    return this.hub.readNode(nodeIdOrRelPath, maxChars);
+  }
+
+  searchHub(query: string, limit = 8) {
+    return this.hub.searchHub(query, limit);
+  }
+
+  // ==================== Global Persona Management ====================
+
+  listPersonas(): Persona[] {
+    return this.storage.loadPersonas();
+  }
+
+  getPersona(personaId: string): Persona | null {
+    return this.storage.loadPersonas().find((p) => p.id === personaId) || null;
+  }
+
+  createPersona(input: {
+    name: string;
+    role?: string;
+    bio?: string;
+    systemPrompt?: string;
+    avatar?: string;
+    accentColor?: string;
+    profileInitialized?: boolean;
+    inContacts?: boolean;
+  }): Persona {
+    const all = this.storage.loadPersonas();
+    const now = new Date().toISOString();
+    const resolvedPrompt =
+      input.systemPrompt?.trim() ||
+      `你是${input.name.trim() || "协作搭档"}，直接、清晰地协助用户推进任务。`;
+    const persona: Persona = {
+      id: makeId("persona"),
+      name: input.name.trim() || `搭档 #${String(all.length + 1).padStart(2, "0")}`,
+      avatar: input.avatar?.trim() || createRandomPixelAvatar(input.name?.trim() || "persona"),
+      role: input.role?.trim() || "协作搭档",
+      bio: input.bio?.trim() || "",
+      systemPrompt: resolvedPrompt,
+      accentColor: input.accentColor || ACCENT_PALETTE[all.length % ACCENT_PALETTE.length],
+      profileInitialized: input.profileInitialized ?? true,
+      inContacts: input.inContacts ?? false,
+      createdAt: now,
+      updatedAt: now,
+    };
+    all.push(persona);
+    this.storage.savePersonas(all);
+    return persona;
+  }
+
+  updatePersona(
+    personaId: string,
+    patch: Partial<
+      Pick<
+        Persona,
+        | "name"
+        | "avatar"
+        | "role"
+        | "bio"
+        | "systemPrompt"
+        | "accentColor"
+        | "profileInitialized"
+        | "inContacts"
+      >
+    >,
+  ): { persona: Persona; updatedRooms: VirtualRoom[] } {
+    const all = this.storage.loadPersonas();
+    const idx = all.findIndex((p) => p.id === personaId);
+    if (idx < 0) throw new Error(`Persona not found: ${personaId}`);
+
+    const now = new Date().toISOString();
+    const prev = all[idx];
+    // Any manual profile edit or explicit Add-to-Contacts locks profileInitialized = true
+    const shouldLock =
+      patch.profileInitialized !== undefined
+        ? patch.profileInitialized
+        : patch.name !== undefined ||
+            patch.role !== undefined ||
+            patch.bio !== undefined ||
+            patch.avatar !== undefined ||
+            patch.systemPrompt !== undefined ||
+            patch.inContacts === true
+          ? true
+          : prev.profileInitialized ?? true;
+
+    // Promoting an ephemeral squad delegate into Contacts graduates them to a full-fledged partner
+    let nextSystemPrompt =
+      patch.systemPrompt !== undefined ? patch.systemPrompt.trim() : prev.systemPrompt;
+    if (patch.inContacts === true && patch.systemPrompt === undefined) {
+      nextSystemPrompt = nextSystemPrompt
+        .replace(/\n?<!--\s*tedcub:squad-delegate\s*-->/g, "")
+        .trim();
+    }
+
+    const updated: Persona = {
+      ...prev,
+      ...(patch.name !== undefined ? { name: patch.name.trim() || prev.name } : {}),
+      ...(patch.avatar !== undefined ? { avatar: patch.avatar.trim() || prev.avatar } : {}),
+      ...(patch.role !== undefined ? { role: patch.role.trim() } : {}),
+      ...(patch.bio !== undefined ? { bio: patch.bio.trim() } : {}),
+      systemPrompt: nextSystemPrompt,
+      ...(patch.accentColor !== undefined ? { accentColor: patch.accentColor } : {}),
+      ...(patch.inContacts !== undefined ? { inContacts: patch.inContacts } : {}),
+      profileInitialized: shouldLock,
+      updatedAt: now,
+    };
+    all[idx] = updated;
+    this.storage.savePersonas(all);
+
+    // Propagate updated persona across all rooms where it appears
+    const updatedRooms: VirtualRoom[] = [];
+    for (const room of this.storage.listRooms()) {
+      let changed = false;
+      room.personas = room.personas.map((p) => {
+        if (p.id === personaId) {
+          changed = true;
+          return { ...updated };
+        }
+        return p;
+      });
+      if (room.kind === "direct" && room.primaryPersonaId === personaId) {
+        room.name = updated.name;
+        room.icon = updated.avatar;
+        room.description = updated.bio || updated.role;
+        changed = true;
+      }
+      if (changed) {
+        room.updatedAt = now;
+        this.storage.saveRoom(room);
+        updatedRooms.push(room);
+      }
+    }
+
+    return { persona: updated, updatedRooms };
+  }
+
+  /**
+   * WeChat-style Contact Registration toggle ("添加到通讯录" / "移出通讯录").
+   * Keeps chat history & active group memberships intact while updating Contacts registration.
+   */
+  setPersonaInContacts(
+    personaId: string,
+    inContacts: boolean,
+  ): { persona: Persona; rooms: VirtualRoom[]; personas: Persona[] } {
+    const { persona } = this.updatePersona(personaId, { inContacts });
+    return {
+      persona,
+      rooms: this.storage.listRooms(),
+      personas: this.storage.loadPersonas(),
+    };
+  }
+
+  /**
+   * One-shot permanent emergence: transitions an uninitialized persona (`profileInitialized === false`)
+   * into its emerged identity & permanently locks it (`profileInitialized = true`).
+   */
+  applyPersonaInitialization(
+    personaId: string,
+    payload: PersonaInitPayload,
+  ): { applied: boolean; persona: Persona; updatedRooms: VirtualRoom[] } {
+    const existing = this.getPersona(personaId);
+    if (!existing) throw new Error(`Persona not found: ${personaId}`);
+    if (existing.profileInitialized !== false) {
+      return { applied: false, persona: existing, updatedRooms: [] };
+    }
+    const res = this.updatePersona(personaId, {
+      name: payload.name,
+      avatar: payload.avatar,
+      role: payload.role,
+      bio: payload.bio,
+      systemPrompt: payload.systemPrompt || existing.systemPrompt,
+      profileInitialized: true,
+    });
+    return { applied: true, ...res };
+  }
+
+  inferFallbackPersonaInit(userText: string, locale?: AppLocale): PersonaInitPayload {
+    const directCount = this.storage.listRooms().filter((r) => r.kind === "direct").length;
+    const existingNames = this.storage
+      .loadPersonas()
+      .filter((p) => p.profileInitialized !== false)
+      .map((p) => p.name);
+    return inferSubstantivePersonaMeta(userText, Math.max(1, directCount), existingNames, locale);
+  }
+
+  // ==================== Rooms (Direct Persona Chats & Groups) ====================
+
+  listRooms(): VirtualRoom[] {
+    return this.storage.listRooms();
+  }
+
+  getRoom(roomId: string): VirtualRoom | null {
+    return this.storage.loadRoom(roomId);
+  }
+
+  /**
+   * Draft-mode first-message initialization:
+   * Mints a fresh unknown-state Persona (`profileInitialized: false`, avatar `❔`) + 1-on-1 Direct Chat.
+   * Identity emerges automatically on the first substantive topic turn and is permanently locked.
+   */
+  createDirectRoomFromPrompt(
+    firstUserText: string,
+    uiLocale?: AppLocale,
+  ): { room: VirtualRoom; persona: Persona } {
+    const turnLocale = resolveTurnLocale(firstUserText, uiLocale);
+    const isZh = turnLocale === "zh-CN";
+    const existingRooms = this.storage.listRooms();
+    const directCount = existingRooms.filter((r) => r.kind === "direct").length;
+    const accentColor = ACCENT_PALETTE[directCount % ACCENT_PALETTE.length];
+    const persona = this.createPersona({
+      name: isZh ? "新搭档" : "New Partner",
+      avatar: UNKNOWN_PERSONA_AVATAR,
+      role: isZh ? "待首轮实质话题自动定型" : "Evolving from first topic",
+      bio: "",
+      systemPrompt: isZh
+        ? "你是用户的随身协作搭档，沟通自然简洁、逻辑清晰，善于结合上下文与 SOP 记忆持续推进事情。"
+        : "You are the user's dedicated collaborator. Communicate naturally, concisely, and clearly in English (matching the user's language), leveraging context and SOP memory to keep things moving.",
+      accentColor,
+      profileInitialized: false,
+      inContacts: false,
+    });
+
+    const now = new Date().toISOString();
+    const segId = "seg_001";
+    const substantive = isSubstantiveTopic(firstUserText);
+    const topicPreview = substantive
+      ? buildTopicSummary(firstUserText, isZh ? 30 : 40)
+      : isZh
+        ? "待开启实质话题"
+        : "Awaiting first topic";
+
+    const room: VirtualRoom = {
+      id: makeId("room"),
+      kind: "direct",
+      primaryPersonaId: persona.id,
+      userInitiatedDirect: true,
+      pinned: false,
+      archived: false,
+      latestTopicSummary: topicPreview,
+      name: persona.name,
+      description: persona.role,
+      icon: persona.avatar,
+      personas: [{ ...persona }],
+      activePersonaId: persona.id,
+      activeSegmentId: segId,
+      segments: [
+        {
+          segmentId: segId,
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+          topicSummary: substantive ? buildTopicSummary(firstUserText, 26) : undefined,
+        },
+      ],
+      runState: {
+        activeSopName: "general-semantic-flow.sop",
+        goal: substantive
+          ? firstUserText.trim().slice(0, 80)
+          : isZh
+            ? "等待明确本轮协作主题"
+            : "Awaiting collaboration topic",
+        status: "running",
+        currentStep: substantive
+          ? isZh
+            ? "首轮对话推进"
+            : "Initial conversation"
+          : isZh
+            ? "等待破冰"
+            : "Awaiting topic",
+        steps: [],
+        lastDecision: "",
+        updatedAt: now,
+      },
+      assets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.storage.saveRoom(room);
+    return { room, persona };
+  }
+
+  /**
+   * Finds or creates the canonical 1-on-1 direct room for a persona.
+   * When `parentGroupId` is supplied:
+   * - Default (`repackIfUnsetOnly = false`): packs that direct room into the group cleanly.
+   * - When `repackIfUnsetOnly = true` (used on read-only hydration): creates missing direct room,
+   *   and only assigns `parentGroupId` if unset or pointing to a non-existent group — never steals
+   *   from another active group or unarchives on a read.
+   */
+  ensureDirectRoomForPersona(
+    personaId: string,
+    parentGroupId?: string,
+    options?: { repackIfUnsetOnly?: boolean; skipRepack?: boolean },
+  ): VirtualRoom {
+    const persona = this.getPersona(personaId);
+    if (!persona) throw new Error(`Persona not found: ${personaId}`);
+
+    const allRooms = this.storage.listRooms();
+    const existing = allRooms.find(
+      (r) =>
+        r.kind === "direct" &&
+        (r.primaryPersonaId === personaId || r.personas[0]?.id === personaId),
+    );
+
+    const now = new Date().toISOString();
+    if (existing) {
+      if (parentGroupId && !options?.skipRepack) {
+        const currentParentValid = Boolean(
+          existing.parentGroupId &&
+            allRooms.some((r) => r.kind === "group" && r.id === existing.parentGroupId),
+        );
+        const shouldRepack = options?.repackIfUnsetOnly
+          ? !currentParentValid && !existing.archived && !existing.userInitiatedDirect
+          : existing.parentGroupId !== parentGroupId || Boolean(existing.archived);
+
+        if (shouldRepack) {
+          existing.parentGroupId = parentGroupId;
+          if (!options?.repackIfUnsetOnly) {
+            existing.archived = false;
+            existing.archivedAt = undefined;
+          }
+          existing.updatedAt = now;
+          this.storage.saveRoom(existing);
+        }
+      }
+      return existing;
+    }
+
+    const segId = "seg_001";
+    const directRoom: VirtualRoom = {
+      id: makeId("room"),
+      kind: "direct",
+      primaryPersonaId: persona.id,
+      parentGroupId,
+      pinned: false,
+      archived: false,
+      latestTopicSummary: persona.role,
+      name: persona.name,
+      description: persona.bio || persona.role,
+      icon: persona.avatar,
+      personas: [{ ...persona }],
+      activePersonaId: persona.id,
+      activeSegmentId: segId,
+      segments: [
+        {
+          segmentId: segId,
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+        },
+      ],
+      runState: {
+        activeSopName: "general-semantic-flow.sop",
+        goal: `与「${persona.name}」持续协作`,
+        status: "running",
+        currentStep: "就绪",
+        steps: [],
+        lastDecision: "",
+        updatedAt: now,
+      },
+      assets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.storage.saveRoom(directRoom);
+    return directRoom;
+  }
+
+  /**
+   * Returns direct room ids for each member of a Semantic Packing Group (ensuring each exists
+   * without stealing members from another active group or unarchiving rooms on read).
+   */
+  getGroupMemberDirectRooms(groupId: string): Record<string, VirtualRoom> {
+    const group = this.requireRoom(groupId);
+    const map: Record<string, VirtualRoom> = {};
+    for (const p of group.personas) {
+      map[p.id] = this.ensureDirectRoomForPersona(p.id, group.archived ? undefined : group.id, {
+        repackIfUnsetOnly: true,
+        skipRepack: Boolean(group.archived),
+      });
+    }
+    return map;
+  }
+
+  /**
+   * Semantic Packing Group: packs 1+ personas' direct chats under a folder-style group
+   * (zero broadcast in daily 1-on-1 usage; optional parallel Group Review on demand).
+   */
+  createGroupFromPersonas(input: {
+    name?: string;
+    icon?: string;
+    personaIds: string[];
+    goal?: string;
+    leadPersonaId?: string;
+  }): VirtualRoom {
+    const uniqueIds = Array.from(new Set(input.personaIds.filter(Boolean)));
+    const allPersonas = this.storage.loadPersonas();
+    const members = uniqueIds
+      .map((id) => allPersonas.find((p) => p.id === id))
+      .filter((p): p is Persona => Boolean(p))
+      .map((p) => ({ ...p }));
+
+    if (members.length === 0) {
+      throw new Error("至少需要选择一位角色来创建群聊");
+    }
+
+    const explicitLead =
+      input.leadPersonaId && members.some((m) => m.id === input.leadPersonaId)
+        ? input.leadPersonaId
+        : undefined;
+
+    const defaultName =
+      members.length <= 3
+        ? members.map((m) => m.name).join(" · ")
+        : `${members
+            .slice(0, 2)
+            .map((m) => m.name)
+            .join(" · ")} 等${members.length}人`;
+
+    const now = new Date().toISOString();
+    const segId = "seg_001";
+    const room: VirtualRoom = {
+      id: makeId("room"),
+      kind: "group",
+      ...(explicitLead ? { primaryPersonaId: explicitLead } : {}),
+      pinned: false,
+      archived: false,
+      latestTopicSummary: members.map((m) => m.name).join("、"),
+      sharedBrief: input.goal?.trim() || "",
+      name: input.name?.trim() || defaultName,
+      description: `${members.length} 位成员协作群`,
+      icon: input.icon?.trim() || "👥",
+      personas: members,
+      activePersonaId: explicitLead || members[0].id,
+      activeSegmentId: segId,
+      segments: [
+        {
+          segmentId: segId,
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+        },
+      ],
+      runState: {
+        activeSopName: "group-collaboration.sop",
+        goal: input.goal?.trim() || `由 ${members.map((m) => m.name).join("、")} 共同协作推进`,
+        status: "running",
+        currentStep: "语义打包群已就绪",
+        steps: [],
+        lastDecision: "",
+        updatedAt: now,
+      },
+      assets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    this.storage.saveRoom(room);
+
+    // Pack each member's direct room into this group (preserving full chat history losslessly)
+    for (const m of members) {
+      this.ensureDirectRoomForPersona(m.id, room.id);
+    }
+
+    return room;
+  }
+
+  /**
+   * Drag-and-drop or explicit add:
+   * - Dropping persona onto an existing `group` packs their direct room into that group.
+   * - Dropping persona onto a `direct` chat creates a new Semantic Packing Group combining both personas!
+   */
+  addOrMergePersonaIntoRoom(
+    targetRoomId: string,
+    personaId: string,
+  ): { room: VirtualRoom; createdNewGroup: boolean; alreadyMember: boolean; addedPersona: Persona } {
+    const targetRoom = this.requireRoom(targetRoomId);
+    const persona = this.getPersona(personaId);
+    if (!persona) throw new Error(`Persona not found: ${personaId}`);
+
+    if (targetRoom.kind === "direct") {
+      if (targetRoom.personas.some((p) => p.id === persona.id)) {
+        return { room: targetRoom, createdNewGroup: false, alreadyMember: true, addedPersona: persona };
+      }
+      const existingIds = targetRoom.personas.map((p) => p.id);
+      const group = this.createGroupFromPersonas({
+        personaIds: [...existingIds, persona.id],
+      });
+      return { room: group, createdNewGroup: true, alreadyMember: false, addedPersona: persona };
+    }
+
+    // Target is already a group
+    if (targetRoom.personas.some((p) => p.id === persona.id)) {
+      const existingDirect = this.storage
+        .listRooms()
+        .find(
+          (r) =>
+            r.kind === "direct" &&
+            (r.primaryPersonaId === persona.id || r.personas[0]?.id === persona.id),
+        );
+      const alreadyPackedHere = existingDirect?.parentGroupId === targetRoom.id;
+      this.ensureDirectRoomForPersona(persona.id, targetRoom.id);
+      return {
+        room: targetRoom,
+        createdNewGroup: false,
+        alreadyMember: alreadyPackedHere,
+        addedPersona: persona,
+      };
+    }
+
+    const now = new Date().toISOString();
+    targetRoom.personas.push({ ...persona });
+    targetRoom.description = `${targetRoom.personas.length} 位成员协作群`;
+    targetRoom.updatedAt = now;
+    this.storage.saveRoom(targetRoom);
+
+    // Pack this member's direct room into the group seamlessly
+    this.ensureDirectRoomForPersona(persona.id, targetRoom.id);
+
+    return { room: targetRoom, createdNewGroup: false, alreadyMember: false, addedPersona: persona };
+  }
+
+  removePersonaFromGroup(roomId: string, personaId: string): VirtualRoom {
+    const room = this.requireRoom(roomId);
+    if (room.kind !== "group") {
+      throw new Error("仅群聊支持移出成员");
+    }
+    const target = room.personas.find((p) => p.id === personaId);
+    if (!target) {
+      throw new Error(`该成员不在群聊中：${personaId}`);
+    }
+    if (room.personas.length <= 1) {
+      throw new Error("群聊至少需要保留 1 位成员");
+    }
+
+    const now = new Date().toISOString();
+    room.personas = room.personas.filter((p) => p.id !== personaId);
+    if (room.activePersonaId === personaId) {
+      room.activePersonaId = room.personas[0].id;
+    }
+    room.description = `${room.personas.length} 位成员协作群`;
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+
+    // Losslessly release member's direct chat back to outer sidebar (or another group they still belong to)
+    const allRooms = this.storage.listRooms();
+    const otherGroup = allRooms.find(
+      (r) => r.kind === "group" && r.id !== roomId && !r.archived && r.personas.some((p) => p.id === personaId),
+    );
+    const directRoom = allRooms.find(
+      (r) =>
+        r.kind === "direct" &&
+        (r.primaryPersonaId === personaId || r.personas[0]?.id === personaId),
+    );
+    if (directRoom && directRoom.parentGroupId === roomId) {
+      directRoom.parentGroupId = otherGroup ? otherGroup.id : undefined;
+      const persona = this.getPersona(personaId) || directRoom.personas.find((p) => p.id === personaId);
+      const isUnregisteredTemp =
+        persona?.inContacts === false ||
+        Boolean(persona?.id.startsWith("persona_host_")) ||
+        Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+      if (!otherGroup && isUnregisteredTemp && !directRoom.userInitiatedDirect) {
+        directRoom.archived = true;
+        directRoom.archivedAt = now;
+      }
+      directRoom.updatedAt = now;
+      this.storage.saveRoom(directRoom);
+    }
+
+    return room;
+  }
+
+  /**
+   * Dissolves a group chat: releases all packed member direct chats back to the outer list
+   * without losing a single message, then removes the group container.
+   */
+  dissolveGroup(groupId: string): {
+    dissolvedGroupId: string;
+    releasedRoomIds: string[];
+    rooms: VirtualRoom[];
+  } {
+    const group = this.requireRoom(groupId);
+    if (group.kind !== "group") {
+      throw new Error("仅群聊支持解散操作");
+    }
+    const now = new Date().toISOString();
+    const allRooms = this.storage.listRooms();
+    const releasedRoomIds: string[] = [];
+
+    for (const r of allRooms) {
+      if (r.kind === "direct" && r.parentGroupId === groupId) {
+        const pid = r.primaryPersonaId || r.personas[0]?.id;
+        const otherGroup = allRooms.find(
+          (g) =>
+            g.kind === "group" &&
+            g.id !== groupId &&
+            !g.archived &&
+            g.personas.some((p) => p.id === pid),
+        );
+        r.parentGroupId = otherGroup ? otherGroup.id : undefined;
+        // Keep unregistered background squad delegates from flooding the outer Sidebar on dissolve
+        if (!otherGroup && !r.userInitiatedDirect) {
+          const persona = pid ? this.getPersona(pid) || r.personas.find((p) => p.id === pid) : undefined;
+          const isUnregisteredTemp =
+            persona?.inContacts === false ||
+            Boolean(persona?.id.startsWith("persona_host_")) ||
+            Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+          if (isUnregisteredTemp) {
+            r.archived = true;
+            r.archivedAt = now;
+          }
+        }
+        r.updatedAt = now;
+        this.storage.saveRoom(r);
+        if (!r.archived) {
+          releasedRoomIds.push(r.id);
+        }
+      }
+    }
+
+    this.storage.deleteRoom(groupId);
+    return {
+      dissolvedGroupId: groupId,
+      releasedRoomIds,
+      rooms: this.storage.listRooms(),
+    };
+  }
+
+  /**
+   * Permanently deletes a room (direct or group).
+   * - If deleting a group: releases any packed direct rooms so no chat becomes an invisible orphan.
+   * - If deleting a direct room: cleans up non-default persona if no longer referenced anywhere.
+   */
+  deleteRoom(roomId: string): {
+    deleted: boolean;
+    rooms: VirtualRoom[];
+    personas: Persona[];
+  } {
+    const room = this.storage.loadRoom(roomId);
+    if (!room) {
+      return { deleted: false, rooms: this.storage.listRooms(), personas: this.storage.loadPersonas() };
+    }
+
+    const now = new Date().toISOString();
+    if (room.kind === "group") {
+      // Unlink packed direct rooms safely (re-anchor to another active group if shared, else return to outer list)
+      const allRooms = this.storage.listRooms();
+      for (const r of allRooms) {
+        if (r.kind === "direct" && r.parentGroupId === roomId) {
+          const pid = r.primaryPersonaId || r.personas[0]?.id;
+          const otherGroup = pid
+            ? allRooms.find(
+                (g) =>
+                  g.kind === "group" &&
+                  g.id !== roomId &&
+                  !g.archived &&
+                  g.personas.some((p) => p.id === pid),
+              )
+            : undefined;
+          r.parentGroupId = otherGroup ? otherGroup.id : undefined;
+          if (!otherGroup && !r.userInitiatedDirect) {
+            const persona = pid ? this.getPersona(pid) || r.personas.find((p) => p.id === pid) : undefined;
+            const isUnregisteredTemp =
+              persona?.inContacts === false ||
+              Boolean(persona?.id.startsWith("persona_host_")) ||
+              Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+            if (isUnregisteredTemp) {
+              r.archived = true;
+              r.archivedAt = now;
+            }
+          }
+          r.updatedAt = now;
+          this.storage.saveRoom(r);
+        }
+      }
+    }
+
+    const deleted = this.storage.deleteRoom(roomId);
+
+    // Clean up orphaned persona if deleting a direct room
+    if (deleted && room.kind === "direct" && room.primaryPersonaId) {
+      const pid = room.primaryPersonaId;
+      const remainingRooms = this.storage.listRooms();
+      const stillUsed = remainingRooms.some(
+        (r) => r.primaryPersonaId === pid || r.personas.some((p) => p.id === pid),
+      );
+      if (!stillUsed) {
+        const nextPersonas = this.storage.loadPersonas().filter((p) => p.id !== pid);
+        this.storage.savePersonas(nextPersonas);
+      }
+    }
+
+    return {
+      deleted,
+      rooms: this.storage.listRooms(),
+      personas: this.storage.loadPersonas(),
+    };
+  }
+
+  /**
+   * WeChat Layer-1 "Delete Chat" (删除聊天):
+   * - Direct chat: removes the room from the Chats list and resets the visible screen & LLM context
+   *   to 0 (via a `clearedTs` watermark + fresh empty segment), while KEEPING the persona in Contacts
+   *   AND retaining 100% of underlying messages in `chat.db` for global search & Trash restore.
+   * - Group chat: soft-deletes the group safely into Trash while releasing packed direct chats.
+   */
+  clearRoomChat(roomId: string): {
+    cleared: boolean;
+    room: VirtualRoom | null;
+    rooms: VirtualRoom[];
+    personas: Persona[];
+  } {
+    const room = this.storage.loadRoom(roomId);
+    if (!room) {
+      return {
+        cleared: false,
+        room: null,
+        rooms: this.storage.listRooms(),
+        personas: this.storage.loadPersonas(),
+      };
+    }
+
+    if (room.kind === "group") {
+      const res = this.deleteRoom(roomId);
+      return {
+        cleared: res.deleted,
+        room: null,
+        rooms: res.rooms,
+        personas: res.personas,
+      };
+    }
+
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const currentSeg = this.requireActiveSegment(room);
+    if (!currentSeg.closedAt) {
+      currentSeg.closedAt = now;
+      currentSeg.rolloverReason = "chat_cleared";
+    }
+    const nextIdx = (room.segments[room.segments.length - 1]?.index || room.segments.length) + 1;
+    const nextSegId = `seg_${String(nextIdx).padStart(3, "0")}`;
+    room.segments.push({
+      segmentId: nextSegId,
+      index: nextIdx,
+      messageCount: 0,
+      estimatedTokens: 0,
+      startedAt: now,
+    });
+    room.activeSegmentId = nextSegId;
+    room.clearedAt = now;
+    room.clearedTs = nowMs;
+    room.archived = true;
+    room.archivedAt = now;
+    room.userInitiatedDirect = false;
+    room.pinned = false;
+    room.pinnedAt = undefined;
+    room.lastMessagePreview = undefined;
+    room.latestTopicSummary = room.personas[0]?.role || "";
+    room.runState = {
+      ...room.runState,
+      lastDecision: "",
+      currentStep: "Ready",
+      updatedAt: now,
+    };
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+
+    return {
+      cleared: true,
+      room,
+      rooms: this.storage.listRooms(),
+      personas: this.storage.loadPersonas(),
+    };
+  }
+
+  /**
+   * WeChat Layer-2 Contacts "Unfollow" (取消关注):
+   * Releases the persona from both Contacts and Chats into the underlying Trash while keeping
+   * the character profile AND every historical message recoverable inside `chat.db`.
+   */
+  unfollowPersona(personaId: string): {
+    unfollowed: boolean;
+    rooms: VirtualRoom[];
+    personas: Persona[];
+  } {
+    const persona = this.getPersona(personaId);
+    if (!persona) {
+      return {
+        unfollowed: false,
+        rooms: this.storage.listRooms(),
+        personas: this.storage.loadPersonas(),
+      };
+    }
+
+    // Ensure a 1-on-1 room record exists so the character + history always appear in Settings -> Trash
+    const directRoom = this.ensureDirectRoomForPersona(personaId, undefined, { skipRepack: true });
+    const now = new Date().toISOString();
+
+    // Remove from any active group chat without destroying group conversations
+    const allRooms = this.storage.listRooms();
+    for (const r of allRooms) {
+      if (r.kind === "group" && r.personas.some((p) => p.id === personaId)) {
+        const nextMembers = r.personas.filter((p) => p.id !== personaId);
+        if (nextMembers.length === 0) {
+          this.storage.deleteRoom(r.id);
+        } else {
+          r.personas = nextMembers;
+          if (r.activePersonaId === personaId) {
+            r.activePersonaId = nextMembers[0].id;
+          }
+          r.description = `${nextMembers.length} 位成员协作群`;
+          r.updatedAt = now;
+          this.storage.saveRoom(r);
+        }
+      }
+    }
+
+    this.storage.deleteRoom(directRoom.id);
+    this.storage.softDeletePersona(personaId);
+
+    return {
+      unfollowed: true,
+      rooms: this.storage.listRooms(),
+      personas: this.storage.loadPersonas(),
+    };
+  }
+
+  listDeletedRooms(): TrashCharacterItem[] {
+    return this.storage.listDeletedRooms();
+  }
+
+  listRecoverableTrashPaged(options?: { beforeTs?: number; limit?: number }): PagedTrashResult {
+    return this.storage.listRecoverableTrashPaged(options);
+  }
+
+  restoreRoom(roomId: string): {
+    room: VirtualRoom | null;
+    rooms: VirtualRoom[];
+    personas: Persona[];
+  } {
+    const room = this.storage.restoreRoom(roomId);
+    return {
+      room,
+      rooms: this.storage.listRooms(),
+      personas: this.storage.loadPersonas(),
+    };
+  }
+
+  purgeRoom(roomId: string): {
+    purged: boolean;
+    deletedRooms: TrashCharacterItem[];
+  } {
+    const purged = this.storage.purgeRoom(roomId);
+    return {
+      purged,
+      deletedRooms: this.storage.listDeletedRooms(),
+    };
+  }
+
+  getArchiveStats(): ChatArchiveStats {
+    return this.storage.getArchiveStats();
+  }
+
+  queryChatDataset(options: DatasetQueryOptions = {}): ChatDatasetRecord[] {
+    return this.storage.queryMessagesDataset(options);
+  }
+
+  queryChatDatasetPaged(options: DatasetQueryOptions = {}): PagedDatasetResult {
+    return this.storage.queryMessagesDatasetPaged(options);
+  }
+
+  exportChatArchive() {
+    return this.storage.exportArchiveSnapshot();
+  }
+
+  saveUpload(input: {
+    name: string;
+    mimeType: string;
+    buffer: Buffer;
+    kind: "image" | "file";
+    textExcerpt?: string;
+  }): ChatAttachment {
+    return this.storage.saveUpload(input);
+  }
+
+  resolveUploadPath(storageName: string): string | null {
+    return this.storage.resolveUploadPath(storageName);
+  }
+
+  /**
+   * Generate a clean plain-text conversation summary ("接力棒") that users can copy
+   * or carry directly into a brand new chat to branch cleanly without dragging stale noise.
+   */
+  generateSummaryBaton(roomId: string): ConversationSummaryBaton {
+    const room = this.requireRoom(roomId);
+    const recent = this.storage
+      .loadRoomMessages(roomId, 30, room.clearedTs ?? null)
+      .filter((m) => m.role !== "system");
+
+    const startAt = recent[0]?.createdAt ?? null;
+    const endAt = recent[recent.length - 1]?.createdAt ?? null;
+
+    const userTurns = recent.filter((m) => m.role === "user");
+    const assistantTurns = recent.filter((m) => m.role === "assistant");
+
+    const formatClock = (iso: string | null) => {
+      if (!iso) return "-";
+      const ts = Date.parse(iso);
+      if (!Number.isFinite(ts)) return iso.replace("T", " ").slice(0, 16);
+      const d = new Date(ts);
+      const yyyy = d.getFullYear();
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mi = String(d.getMinutes()).padStart(2, "0");
+      return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+    };
+
+    const lines: string[] = [
+      `【对话摘要 · 接力棒】`,
+      `来源会话：${room.name}${room.kind === "group" ? `（${room.personas.length}人群）` : ""}`,
+      `时间跨度：${formatClock(startAt)} ~ ${formatClock(endAt)}（共 ${recent.length} 条消息）`,
+    ];
+
+    const goal = room.runState.goal?.trim();
+    if (goal && !PLACEHOLDER_GOALS.has(goal)) {
+      lines.push(`当前主题：${goal}`);
+    }
+    if (room.runState.lastDecision?.trim()) {
+      lines.push(`已确认决策：${room.runState.lastDecision.trim()}`);
+    }
+    if (room.sharedBrief?.trim()) {
+      lines.push(`共享约束：${room.sharedBrief.trim()}`);
+    }
+
+    if (userTurns.length > 0) {
+      lines.push("", "关键诉求与进展：");
+      for (const u of userTurns.slice(-5)) {
+        const clean = u.content.replace(/\s+/g, " ").trim().slice(0, 110);
+        lines.push(`- [${formatClock(u.createdAt)}] ${clean}${u.content.length > 110 ? "…" : ""}`);
+      }
+    }
+
+    if (assistantTurns.length > 0) {
+      const latestReply = assistantTurns[assistantTurns.length - 1];
+      const snippet = latestReply.content
+        .replace(/```[\s\S]*?```/g, "[代码块]")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 220);
+      lines.push("", "最新回复要点：");
+      lines.push(
+        `${latestReply.personaName || room.name}：${snippet}${latestReply.content.length > 220 ? "…" : ""}`,
+      );
+    }
+
+    lines.push("", "请基于以上接力棒上下文继续推进下一步：");
+
+    return {
+      roomId: room.id,
+      roomName: room.name,
+      generatedAt: new Date().toISOString(),
+      messageCount: recent.length,
+      timeRange: { startAt, endAt },
+      plainText: lines.join("\n"),
+    };
+  }
+
+  /**
+   * Resolves the designated Lead / Orchestrator persona for a group room, if one exists.
+   * Prevents auto-conjuring a redundant "群主持人" when a group already has an explicit Lead
+   * (`primaryPersonaId`, `squadState.leadPersonaId`, or a real non-delegate Lead alongside
+   * squad-delegate members). Returns `null` for leaderless ad-hoc peer groups.
+   */
+  resolveGroupLeadPersona(room: VirtualRoom): Persona | null {
+    if (room.kind !== "group" || room.personas.length === 0) return null;
+    const isDelegate = (p: Persona) =>
+      Boolean((p.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+    const isAutoHost = (p: Persona) => p.id.startsWith("persona_host_");
+
+    if (room.primaryPersonaId) {
+      const explicit = room.personas.find(
+        (p) => p.id === room.primaryPersonaId && !isDelegate(p),
+      );
+      if (explicit) return explicit;
+    }
+
+    if (room.squadState?.leadPersonaId) {
+      const squadLead = room.personas.find(
+        (p) => p.id === room.squadState!.leadPersonaId && !isDelegate(p),
+      );
+      if (squadLead) return squadLead;
+    }
+
+    // Legacy squad groups created before `primaryPersonaId` was persisted:
+    // if the group contains delegated specialists, the real non-host non-delegate member is the Lead.
+    const hasDelegates = room.personas.some(isDelegate);
+    if (hasDelegates) {
+      const realLead = room.personas.find((p) => !isDelegate(p) && !isAutoHost(p));
+      if (realLead) return realLead;
+    }
+
+    return null;
+  }
+
+  /**
+   * Ensure a group has a default Host persona when the user talks in a group
+   * without @-mentioning any specific member.
+   */
+  ensureGroupHostPersona(roomId: string): Persona {
+    const room = this.requireRoom(roomId);
+    const existingLead = this.resolveGroupLeadPersona(room);
+    if (existingLead) return existingLead;
+    const existingHost = room.personas.find(
+      (p) => p.id.startsWith("persona_host_") || p.role.includes("主持"),
+    );
+    if (existingHost) return existingHost;
+
+    const now = new Date().toISOString();
+    const host: Persona = {
+      id: makeId("persona_host"),
+      name: "群主持人",
+      avatar: "🎙️",
+      role: "群聊主持与统筹",
+      bio: "默认群主持，未指定对象时自动接话、串联讨论并在需要时建议拉成员分工",
+      systemPrompt:
+        "你是本群的默认主持人。当用户在群里直接说话而未 @ 指定成员时，由你自然接话、推进讨论、梳理共识；必要时可以简短建议 @ 哪位群成员补充专业意见，保持清晰克制。",
+      accentColor: "#0F172A",
+      profileInitialized: true,
+      inContacts: false,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    const allPersonas = this.storage.loadPersonas();
+    allPersonas.push(host);
+    this.storage.savePersonas(allPersonas);
+
+    room.personas.unshift(host);
+    room.activePersonaId = host.id;
+    room.description = `${room.personas.length} 位成员协作群`;
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+    return host;
+  }
+
+  updateRoom(
+    roomId: string,
+    patch: {
+      name?: string;
+      icon?: string;
+      description?: string;
+      goal?: string;
+      pinned?: boolean;
+      archived?: boolean;
+      sharedBrief?: string;
+      latestTopicSummary?: string;
+      primaryPersonaId?: string;
+      squadState?: RoomSquadState | null;
+    },
+  ): VirtualRoom {
+    const room = this.requireRoom(roomId);
+    const now = new Date().toISOString();
+
+    if (patch.name !== undefined && patch.name.trim()) {
+      room.name = patch.name.trim();
+    }
+    if (patch.icon !== undefined && patch.icon.trim()) {
+      room.icon = patch.icon.trim();
+    }
+    if (patch.description !== undefined) {
+      room.description = patch.description.trim();
+    }
+    if (patch.goal !== undefined) {
+      room.runState.goal = patch.goal.trim();
+      room.runState.updatedAt = now;
+    }
+    if (patch.sharedBrief !== undefined) {
+      room.sharedBrief = patch.sharedBrief.trim();
+    }
+    if (patch.latestTopicSummary !== undefined) {
+      room.latestTopicSummary = patch.latestTopicSummary.trim();
+    }
+    if (
+      patch.primaryPersonaId !== undefined &&
+      room.personas.some((p) => p.id === patch.primaryPersonaId)
+    ) {
+      room.primaryPersonaId = patch.primaryPersonaId;
+    }
+    if (patch.squadState !== undefined) {
+      room.squadState = patch.squadState === null ? undefined : patch.squadState;
+      if (
+        patch.squadState?.leadPersonaId &&
+        room.kind === "group" &&
+        !room.primaryPersonaId &&
+        room.personas.some((p) => p.id === patch.squadState!.leadPersonaId)
+      ) {
+        room.primaryPersonaId = patch.squadState.leadPersonaId;
+      }
+    }
+    if (typeof patch.pinned === "boolean") {
+      room.pinned = patch.pinned;
+      room.pinnedAt = patch.pinned ? now : undefined;
+    }
+    if (typeof patch.archived === "boolean") {
+      room.archived = patch.archived;
+      room.archivedAt = patch.archived ? now : undefined;
+      if (patch.archived) {
+        room.pinned = false;
+        room.pinnedAt = undefined;
+      }
+    }
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+
+    // Keep 1-on-1 direct room synced with its primary persona when name/icon/description changed
+    if (
+      room.kind === "direct" &&
+      room.primaryPersonaId &&
+      (patch.name !== undefined || patch.icon !== undefined || patch.description !== undefined)
+    ) {
+      const existing = this.getPersona(room.primaryPersonaId);
+      if (existing) {
+        this.updatePersona(room.primaryPersonaId, {
+          name: patch.name !== undefined ? room.name : undefined,
+          avatar: patch.icon !== undefined ? room.icon : undefined,
+          bio: patch.description !== undefined ? room.description : undefined,
+        });
+      }
+    }
+
+    return this.requireRoom(roomId);
+  }
+
+  /** Backward-compatible room creation (used by existing tests & scripts). */
+  createRoom(input: {
+    name: string;
+    description?: string;
+    icon?: string;
+    goal?: string;
+    activeSopName?: string;
+    kind?: "direct" | "group";
+    personas?: Persona[];
+  }): VirtualRoom {
+    const now = new Date().toISOString();
+    const segId = "seg_001";
+    let personas: Persona[] =
+      input.personas && input.personas.length > 0
+        ? input.personas.map((p) => ({ ...p }))
+        : this.storage.loadPersonas().map((p) => ({ ...p }));
+    if (personas.length === 0) {
+      const fresh = this.createPersona({
+        name: "新搭档",
+        avatar: UNKNOWN_PERSONA_AVATAR,
+        role: "待首轮实质话题自动定型",
+        bio: "",
+        systemPrompt:
+          "你是用户的随身协作搭档，沟通自然简洁、逻辑清晰，善于结合上下文与 SOP 记忆持续推进事情。",
+        profileInitialized: false,
+      });
+      personas = [{ ...fresh }];
+    }
+    const room: VirtualRoom = {
+      id: makeId("room"),
+      kind: input.kind || "group",
+      pinned: false,
+      name: input.name.trim() || "新建群聊",
+      description: input.description?.trim() || "无物理文件夹绑定的语义协作群",
+      icon: input.icon?.trim() || "💬",
+      personas,
+      activePersonaId: personas[0].id,
+      activeSegmentId: segId,
+      segments: [
+        {
+          segmentId: segId,
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+        },
+      ],
+      runState: {
+        activeSopName: input.activeSopName || "general-semantic-flow.sop",
+        goal: input.goal || `推进「${input.name}」的讨论与落地`,
+        status: "running",
+        currentStep: "意图对齐与协作推进",
+        steps: [
+          { id: "step_1", title: "意图对齐与语义路由", status: "in_progress" },
+          { id: "step_2", title: "原型实验与工具执行", status: "pending" },
+          { id: "step_3", title: "验收沉淀到 trails", status: "pending" },
+        ],
+        lastDecision: "初始化协作群，采用 SOP 外置状态 + 无感切段模式",
+        updatedAt: now,
+      },
+      assets: [],
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.storage.saveRoom(room);
+    return room;
+  }
+
+  addPersona(
+    roomId: string,
+    input: { name: string; role: string; systemPrompt: string; avatar?: string; accentColor?: string; bio?: string },
+  ): Persona {
+    const room = this.requireRoom(roomId);
+    const persona = this.createPersona(input);
+    room.personas.push({ ...persona });
+    if (room.personas.length > 1) {
+      room.kind = "group";
+    }
+    room.activePersonaId = persona.id;
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+
+    // Ensure the new member also has a packed 1-on-1 direct room when joining a group
+    if (room.kind === "group") {
+      this.ensureDirectRoomForPersona(persona.id, room.id);
+    }
+
+    return persona;
+  }
+
+  setActivePersona(roomId: string, personaId: string): VirtualRoom {
+    const room = this.requireRoom(roomId);
+    const found = room.personas.find((p) => p.id === personaId);
+    if (!found) throw new Error(`Persona not found: ${personaId}`);
+    room.activePersonaId = found.id;
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+    return room;
+  }
+
+  updateRunState(roomId: string, patch: Partial<SopRunState>): VirtualRoom {
+    const room = this.requireRoom(roomId);
+    room.runState = {
+      ...room.runState,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    room.updatedAt = room.runState.updatedAt;
+    this.storage.saveRoom(room);
+    return room;
+  }
+
+  registerAsset(
+    roomId: string,
+    input: { label: string; location: string; kind: LogicalAsset["kind"] },
+  ): LogicalAsset {
+    const room = this.requireRoom(roomId);
+    const partner =
+      room.personas.find((p) => p.id === room.activePersonaId)?.name ||
+      room.personas[0]?.name ||
+      room.name;
+    const topic = room.latestTopicSummary || room.runState?.goal || undefined;
+    if ((input.kind === "file" || input.kind === "folder") && path.isAbsolute(input.location)) {
+      this.recordHotPath({
+        filePath: input.location,
+        partnerName: partner,
+        topic,
+      });
+    }
+    const existing = room.assets.find((a) => a.location === input.location);
+    if (existing) return existing;
+    const asset: LogicalAsset = {
+      id: makeId("asset"),
+      label: input.label,
+      location: input.location,
+      kind: input.kind,
+      addedAt: new Date().toISOString(),
+    };
+    room.assets.push(asset);
+    room.updatedAt = asset.addedAt;
+    this.storage.saveRoom(room);
+    return asset;
+  }
+
+  getSegmentMessages(roomId: string, segmentId?: string): PagedRoomMessagesResult {
+    const room = this.requireRoom(roomId);
+    const targetSegId = segmentId || room.activeSegmentId;
+    const idx = room.segments.findIndex((s) => s.segmentId === targetSegId);
+    if (idx < 0) {
+      return {
+        segmentId: targetSegId,
+        previousSegmentId: null,
+        nextSegmentId: null,
+        messages: [],
+        hasMoreOlder: false,
+        nextBeforeTs: null,
+        nextBeforeId: null,
+        windowStartIso: null,
+        windowEndIso: null,
+      };
+    }
+
+    // When loading the latest active view without forcing an explicit historical segment,
+    // use seamless 50-item keyset pagination (no 24h day cutoff) so multi-day rooms stay continuous.
+    if (!segmentId) {
+      return this.getRoomMessagesWindow(roomId, { limit: 50 });
+    }
+
+    const messages = this.storage.loadSegmentMessages(roomId, targetSegId, room.clearedTs);
+    return {
+      segmentId: targetSegId,
+      previousSegmentId: idx > 0 ? room.segments[idx - 1].segmentId : null,
+      nextSegmentId: idx < room.segments.length - 1 ? room.segments[idx + 1].segmentId : null,
+      messages,
+      hasMoreOlder: idx > 0,
+      nextBeforeTs: messages[0] ? Date.parse(messages[0].createdAt) || null : null,
+      nextBeforeId: messages[0]?.id || null,
+      windowStartIso: messages[0]?.createdAt || null,
+      windowEndIso: messages[messages.length - 1]?.createdAt || null,
+    };
+  }
+
+  getRoomMessagesWindow(
+    roomId: string,
+    options: Omit<RoomMessagesWindowOptions, "minCreatedTsExclusive"> = {},
+  ): PagedRoomMessagesResult {
+    const room = this.requireRoom(roomId);
+    const win = this.storage.queryRoomMessagesWindow(roomId, {
+      ...options,
+      minCreatedTsExclusive: room.clearedTs ?? null,
+    });
+    const activeIdx = room.segments.findIndex((s) => s.segmentId === room.activeSegmentId);
+    return {
+      segmentId: room.activeSegmentId,
+      previousSegmentId:
+        win.hasMoreOlder && activeIdx > 0 ? room.segments[activeIdx - 1].segmentId : null,
+      nextSegmentId: null,
+      messages: win.messages,
+      hasMoreOlder: win.hasMoreOlder,
+      nextBeforeTs: win.nextBeforeTs,
+      nextBeforeId: win.nextBeforeId,
+      windowStartIso: win.windowStartIso,
+      windowEndIso: win.windowEndIso,
+    };
+  }
+
+  listSegmentBookmarks(roomId: string): SegmentBookmark[] {
+    const room = this.requireRoom(roomId);
+    let dirty = false;
+    const bookmarks: SegmentBookmark[] = room.segments.map((seg) => {
+      let topicSummary = seg.topicSummary;
+      let previewText = seg.previewText;
+      if (!topicSummary) {
+        const msgs = this.storage.loadSegmentMessages(roomId, seg.segmentId);
+        const derived = summarizeSegmentTopic(msgs, room);
+        topicSummary = derived.topicSummary;
+        previewText = derived.previewText;
+        // Persist lazy backfill for already-closed legacy segments
+        if (seg.closedAt) {
+          seg.topicSummary = topicSummary;
+          seg.previewText = previewText;
+          dirty = true;
+        }
+      }
+      return {
+        segmentId: seg.segmentId,
+        index: seg.index,
+        topicSummary,
+        previewText,
+        messageCount: seg.messageCount,
+        estimatedTokens: seg.estimatedTokens,
+        startedAt: seg.startedAt,
+        closedAt: seg.closedAt,
+        isActive: seg.segmentId === room.activeSegmentId,
+      };
+    });
+    if (dirty) {
+      this.storage.saveRoom(room);
+    }
+    return bookmarks.reverse();
+  }
+
+  searchChatHistory(roomId: string, query: string, limit = 50, now?: Date): ChatMessage[] {
+    const room = this.requireRoom(roomId);
+    return this.storage.searchRoomMessages(roomId, query, limit, room.clearedTs ?? null, now);
+  }
+
+  /**
+   * Cross-room global chat history search aligned with Sidebar visibility rules:
+   * excludes archived rooms, active-group hidden child sub-rooms, and uninitiated
+   * background group-delegate direct rooms, while honoring each room's `clearedTs`.
+   */
+  searchGlobalChatHistory(
+    query: string,
+    options?: {
+      roomId?: string;
+      limitRooms?: number;
+      maxHitsPerRoom?: number;
+      now?: Date;
+    },
+  ): GlobalMessageSearchResult {
+    const rooms = this.storage.listRooms();
+    const activeGroups = rooms.filter((r) => r.kind === "group" && !r.archived);
+    const activeGroupIds = new Set(activeGroups.map((r) => r.id));
+    const activeGroupMemberIds = new Set<string>();
+    for (const g of activeGroups) {
+      for (const p of g.personas) {
+        activeGroupMemberIds.add(p.id);
+      }
+    }
+    const excludedRoomIds = new Set<string>();
+    const clearedTsByRoom = new Map<string, number>();
+
+    for (const r of rooms) {
+      if (typeof r.clearedTs === "number" && Number.isFinite(r.clearedTs)) {
+        clearedTsByRoom.set(r.id, r.clearedTs);
+      }
+      if (options?.roomId && r.id === options.roomId) {
+        continue;
+      }
+      if (r.archived) {
+        excludedRoomIds.add(r.id);
+        continue;
+      }
+      if (r.kind === "direct" && r.parentGroupId && activeGroupIds.has(r.parentGroupId)) {
+        excludedRoomIds.add(r.id);
+        continue;
+      }
+      if (r.kind === "direct") {
+        const primary =
+          r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
+        const isBackgroundGroupRole =
+          Boolean(primary) &&
+          (primary!.id.startsWith("persona_host_") ||
+            (primary!.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+        if (isBackgroundGroupRole && primary!.inContacts !== true) {
+          if (activeGroupMemberIds.has(primary!.id) || !r.userInitiatedDirect) {
+            excludedRoomIds.add(r.id);
+          }
+        }
+      }
+    }
+
+    return this.storage.searchGlobalMessages({
+      query,
+      roomId: options?.roomId,
+      limitRooms: options?.limitRooms,
+      maxHitsPerRoom: options?.maxHitsPerRoom,
+      excludedRoomIds,
+      clearedTsByRoom,
+      now: options?.now,
+    });
+  }
+
+  // ==================== Real Upstream SOP.md Core Hooks ====================
+
+  /**
+   * Real upstream `cmd_smell` across hub (if connected) + local sandbox workspace.
+   */
+  smellTrails(filter?: string): TrailEntry[] {
+    const hubConnected = this.hub.isConnected() && Boolean(this.config.sopHubDir);
+    let hubTrails: TrailEntry[] = [];
+    if (hubConnected && this.config.sopHubDir) {
+      const viaCore = this.upstream.smellAsTrailEntries(this.config.sopHubDir, "hub", filter);
+      hubTrails = viaCore ?? this.hub.getSnapshot().trails;
+    }
+
+    const localViaCore = this.upstream.smellAsTrailEntries(
+      this.storage.getDataDir(),
+      "local",
+      filter,
+    );
+    const localRaw = localViaCore ?? this.storage.readTrails();
+    const localTrails = localRaw.filter((t) =>
+      hubConnected ? t.target !== "legacy-spam-channel" && t.target !== "sop-native-middleware" : true,
+    );
+
+    const seen = new Set<string>();
+    const merged: TrailEntry[] = [];
+    for (const t of [...hubTrails, ...localTrails]) {
+      const key = `${t.target.toLowerCase()}::${t.source || ""}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(t);
+    }
+
+    if (!filter?.trim()) return merged;
+    const q = filter.trim().toLowerCase();
+    return merged.filter(
+      (t) =>
+        t.target.toLowerCase().includes(q) ||
+        t.note.toLowerCase().includes(q) ||
+        (t.status || "").toLowerCase().includes(q),
+    );
+  }
+
+  /**
+   * Real upstream `cmd_trail` (defaults to local sandbox so tests/demos don't pollute personal hub unless targetHub=true).
+   */
+  appendTrail(
+    sign: TrailSign,
+    target: string,
+    note: string,
+    options?: { until?: string; req?: string[]; targetHub?: boolean },
+  ): TrailEntry {
+    const cleanTarget = target.trim();
+    const cleanNote = note.trim();
+    const targetWs =
+      options?.targetHub && this.hub.isConnected() && this.config.sopHubDir
+        ? this.config.sopHubDir
+        : this.storage.getDataDir();
+
+    const coreRes = this.upstream.appendTrailSync(targetWs, {
+      sign,
+      target: cleanTarget,
+      note: cleanNote,
+      until: options?.until,
+      req: options?.req,
+      local: !options?.targetHub,
+    });
+
+    const entry: TrailEntry = {
+      sign,
+      target: cleanTarget,
+      note: cleanNote,
+      timestamp: new Date().toISOString().slice(0, 10),
+      until: options?.until,
+      req: options?.req,
+      source: options?.targetHub ? "hub" : "local",
+    };
+
+    if (!coreRes.ok) {
+      // Fallback to direct local append if python core unavailable
+      this.storage.appendTrail(entry);
+    }
+    return entry;
+  }
+
+  /**
+   * Discovers child project `sop-workspace.yaml` sub-workspaces declared in hub `mounts`
+   * or tracked in `hot-context.yaml` (cached 30s so turns stay fast).
+   */
+  discoverSubWorkspaces(): Array<{ name: string; dir: string }> {
+    const now = Date.now();
+    if (this.subWorkspacesCache && now - this.subWorkspacesCache.at < 30_000) {
+      return this.subWorkspacesCache.dirs;
+    }
+    const hubDirAbs = this.config.sopHubDir ? path.resolve(this.config.sopHubDir) : "";
+    const seen = new Set<string>(hubDirAbs ? [hubDirAbs] : []);
+    const found: Array<{ name: string; dir: string }> = [];
+
+    const checkDir = (name: string, candidateDir: string, scanChildren = false) => {
+      try {
+        const abs = path.resolve(candidateDir);
+        if (!seen.has(abs) && fs.existsSync(path.join(abs, "sop-workspace.yaml"))) {
+          seen.add(abs);
+          found.push({ name, dir: abs });
+          return;
+        }
+        if (scanChildren && fs.existsSync(abs) && fs.statSync(abs).isDirectory()) {
+          const entries = fs.readdirSync(abs, { withFileTypes: true }).slice(0, 40);
+          for (const ent of entries) {
+            if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+            const childAbs = path.join(abs, ent.name);
+            if (!seen.has(childAbs) && fs.existsSync(path.join(childAbs, "sop-workspace.yaml"))) {
+              seen.add(childAbs);
+              found.push({ name: `${name}/${ent.name}`, dir: childAbs });
+            }
+          }
+        }
+      } catch {
+        // ignore inaccessible mount
+      }
+    };
+
+    const mounts = this.hub.getSnapshot().mounts;
+    // Pass 1: register explicit direct mount sub-workspaces first so `@sop_promo` keeps its exact mount alias
+    for (const m of mounts) {
+      checkDir(m.name, m.absPath, false);
+    }
+    // Pass 2: scan immediate children of container mounts (e.g. `dev/sop 规范`)
+    for (const m of mounts) {
+      checkDir(m.name, m.absPath, true);
+    }
+    for (const p of this.hotContext.load().projects.slice(0, 8)) {
+      checkDir(p.label, p.root, false);
+    }
+
+    this.subWorkspacesCache = { at: now, dirs: found.slice(0, 10) };
+    return this.subWorkspacesCache.dirs;
+  }
+
+  /**
+   * Real per-turn sparse activation via upstream `sop_md.core.engine.cmd_activate`!
+   * Supports mounted child sub-workspace drilldown (e.g. `@sop_promo`) AND session stickiness
+   * so follow-up turns stay anchored to an active Master SOP without noisy false switches.
+   */
+  async activateSopForQuery(
+    query: string,
+    locale?: AppLocale,
+    options?: { roomId?: string },
+  ): Promise<{ summary: SopActivationSummary; promptBlock: string }> {
+    const t0 = Date.now();
+    const isZh = resolveTurnLocale(query, locale) === "zh-CN";
+    const coreStatus = this.upstream.getStatus();
+    const hubConnected = this.hub.isConnected() && Boolean(this.config.sopHubDir);
+
+    if (!coreStatus.available || !hubConnected || !this.config.sopHubDir) {
+      const localTrails = this.smellTrails();
+      const inhibited = localTrails.filter((t) => t.sign === "x" || t.bucket === "inhibited");
+      const cooling = localTrails.filter((t) => t.sign === "~" || t.bucket === "cooling");
+      const checkReq = localTrails.filter((t) => t.sign === "!" || t.bucket === "check_req");
+      const summary: SopActivationSummary = {
+        engine: coreStatus.available ? "upstream-core" : "fallback",
+        coreVersion: coreStatus.version,
+        coreMode: coreStatus.mode,
+        mode: hubConnected ? "miss" : "offline",
+        unitsCount: 0,
+        fieldNotesCount: 0,
+        inhibitedCount: inhibited.length,
+        coolingCount: cooling.length,
+        checkReqCount: checkReq.length,
+        inhibitedTargets: inhibited.map((t) => t.target),
+        coolingTargets: cooling.map((t) => t.target),
+        checkReqTargets: checkReq.map((t) => t.target),
+        durationMs: Date.now() - t0,
+      };
+      return { summary, promptBlock: "" };
+    }
+
+    const wsDir = this.config.sopHubDir;
+    const subWorkspaces = [...this.discoverSubWorkspaces()];
+    if (options?.roomId) {
+      const roomFocusDir = this.resolveDefaultWorkDir(options.roomId);
+      const hubAbs = path.resolve(wsDir);
+      const focusAbs = path.resolve(roomFocusDir);
+      if (
+        focusAbs !== hubAbs &&
+        !subWorkspaces.some((s) => path.resolve(s.dir) === focusAbs) &&
+        (fs.existsSync(path.join(focusAbs, "sop-workspace.yaml")) ||
+          fs.existsSync(path.join(focusAbs, "SOP.md")))
+      ) {
+        subWorkspaces.push({ name: path.basename(focusAbs), dir: focusAbs });
+      }
+    }
+
+    const [parentRes, ...subResults] = await Promise.all([
+      this.upstream.activate(wsDir, query),
+      ...subWorkspaces.map((sub) =>
+        this.upstream.activate(sub.dir, query).then((res) => ({ sub, res })),
+      ),
+    ]);
+
+    let actRes = parentRes;
+    let matchedFromSub: { name: string; dir: string } | null = null;
+    const parentScore =
+      parentRes && parentRes.ok && parentRes.mode === "matched" && parentRes.master
+        ? parentRes.master.match_score || 0
+        : 0;
+    let bestScore = parentScore;
+
+    for (const item of subResults) {
+      const r = item.res;
+      if (r && r.ok && r.mode === "matched" && r.master) {
+        const sc = r.master.match_score || 0;
+        const safeRealpath = (p: string) => {
+          try {
+            return fs.realpathSync(p);
+          } catch {
+            return path.resolve(p);
+          }
+        };
+        const masterSrc = r.master.source ? safeRealpath(r.master.source) : "";
+        const subDirAbs = safeRealpath(item.sub.dir);
+        const definedLocallyInSub =
+          Boolean(masterSrc) &&
+          (masterSrc === subDirAbs || masterSrc.startsWith(subDirAbs + path.sep));
+        // Only prefer a child sub-workspace when it scores strictly higher,
+        // OR ties using a Master SOP physically defined inside that child sub-workspace
+        // (never steal a parent-inherited Master SOP on a tie!).
+        if (sc >= 3 && (sc > bestScore || (sc === bestScore && definedLocallyInSub && !matchedFromSub))) {
+          actRes = r;
+          bestScore = sc;
+          matchedFromSub = definedLocallyInSub ? item.sub : null;
+        }
+      }
+    }
+
+    const trimmedQuery = query.trim();
+    const existingRoom = options?.roomId ? this.storage.loadRoom(options.roomId) : null;
+    const prevSop = existingRoom?.runState?.activeSopName?.trim() || "";
+    const isGenericSop =
+      !prevSop ||
+      /^(?:通用对话|通用协作|日常协作|general|default|freeform|tedcub)/i.test(prevSop);
+    const isInteractiveChoiceReply = /^(?:已确认以下选择|Confirmed my choices)\s*[：:]/i.test(
+      trimmedQuery,
+    );
+    const isSquadSystemPrompt =
+      /^\[(?:主线派单|Task Dispatch)\s*·/i.test(trimmedQuery) ||
+      /tedcub-squad|帮我捏.{0,8}角色.{0,8}(?:分派|派单)/i.test(trimmedQuery);
+    const hasExplicitSwitchCue =
+      /(?:切换|换个话题|换一个项目|转去|改做|switch\s+to|new\s+topic)/i.test(trimmedQuery);
+
+    const matchedDifferentActiveSop = Boolean(
+      !isGenericSop && actRes?.master?.id && actRes.master.id !== prevSop,
+    );
+    const minScoreForThisTurn =
+      isInteractiveChoiceReply || isSquadSystemPrompt
+        ? matchedDifferentActiveSop && !hasExplicitSwitchCue
+          ? 12
+          : 8
+        : matchedDifferentActiveSop && !hasExplicitSwitchCue
+          ? 6
+          : 3;
+
+    if (
+      actRes &&
+      actRes.ok &&
+      actRes.mode === "matched" &&
+      actRes.master &&
+      (actRes.master.match_score || 0) >= minScoreForThisTurn
+    ) {
+      const units = (actRes.units || []).map((u) => ({ ref: u.ref, path: u.path }));
+      const fieldNotes = actRes.field_notes || [];
+      const fieldNotesCount = fieldNotes.reduce((sum, fn) => sum + fn.notes.length, 0);
+      const inhibitedTargets =
+        actRes.routing_guardrails?.inhibited_targets ??
+        (actRes.routing?.inhibited || []).map((r) => r.target);
+      const coolingTargets =
+        actRes.routing_guardrails?.cooling_targets ??
+        (actRes.routing?.cooling || []).map((r) => r.target);
+      const checkReqTargets =
+        actRes.routing_guardrails?.check_req_targets ??
+        (actRes.routing?.check_req || []).map((r) => r.target);
+      const unfinishedRuns = actRes.unfinished_runs || [];
+      const compactionHints = actRes.compaction_hints || [];
+      const warnings = actRes.warnings || [];
+
+      const summary: SopActivationSummary = {
+        engine: "upstream-core",
+        coreVersion: coreStatus.version,
+        coreMode: coreStatus.mode,
+        mode: "matched",
+        workspaceSource: matchedFromSub
+          ? `sub:${matchedFromSub.name}`
+          : actRes.workspace_source,
+        matchedMasterId: actRes.master.id,
+        matchedMasterTitle: actRes.master.title,
+        matchScore: actRes.master.match_score,
+        gate: actRes.master.gate,
+        unitsCount: units.length,
+        fieldNotesCount,
+        inhibitedCount: actRes.routing_totals?.inhibited ?? inhibitedTargets.length,
+        coolingCount: actRes.routing_totals?.cooling ?? coolingTargets.length,
+        checkReqCount: actRes.routing_totals?.check_req ?? checkReqTargets.length,
+        contextBytes: actRes.context_bytes,
+        units,
+        fieldNotes,
+        inhibitedTargets,
+        coolingTargets,
+        checkReqTargets,
+        compactionHints: compactionHints.length > 0 ? compactionHints : undefined,
+        warnings: warnings.length > 0 ? warnings : undefined,
+        unfinishedRunsCount: unfinishedRuns.length,
+        durationMs: Date.now() - t0,
+      };
+
+      const subHint = matchedFromSub
+        ? isZh
+          ? ` · 子工作区 @${matchedFromSub.name} (${matchedFromSub.dir})`
+          : ` · Sub-workspace @${matchedFromSub.name} (${matchedFromSub.dir})`
+        : "";
+      const masterDir = actRes.master.source ? path.dirname(actRes.master.source) : "";
+      const lines: string[] = [
+        isZh
+          ? `=== 本轮 SOP.md 内核稀疏激活命中（v${coreStatus.version} · score=${actRes.master.match_score} · gate=${actRes.master.gate}${subHint}） ===`
+          : `=== SOP.md Sparse Activation Match (v${coreStatus.version} · score=${actRes.master.match_score} · gate=${actRes.master.gate}${subHint}) ===`,
+        `Master SOP: \`${actRes.master.id}\` — ${actRes.master.title}`,
+        ...(masterDir
+          ? [isZh ? `SOP 所在物理目录: ${masterDir}` : `SOP working directory: ${masterDir}`]
+          : []),
+      ];
+      if (units.length > 0) {
+        lines.push(
+          isZh
+            ? `激活子单元 (${units.length}): ${units.map((u) => u.ref).join(", ")}`
+            : `Activated units (${units.length}): ${units.map((u) => u.ref).join(", ")}`,
+        );
+      }
+      if (unfinishedRuns.length > 0) {
+        lines.push(
+          (isZh ? `未完结运行批次 (${unfinishedRuns.length}): ` : `Unfinished runs (${unfinishedRuns.length}): `) +
+            unfinishedRuns.map((r) => `${r.run_id || "run"} [${r.status}/${r.stage}]`).join("; "),
+        );
+      }
+      if (fieldNotes.length > 0) {
+        lines.push(
+          isZh
+            ? "实盘验证 Field Notes（高优先级执行依据）："
+            : "Verified Field Notes (high-priority execution constraints):",
+        );
+        for (const fn of fieldNotes) {
+          for (const note of fn.notes.slice(0, 6)) {
+            lines.push(`  [${fn.unit}] ${note}`);
+          }
+        }
+      }
+      if (inhibitedTargets.length > 0) {
+        lines.push(
+          isZh
+            ? `硬抑制红线 [x]（严禁自动触碰）：${inhibitedTargets.join(", ")}`
+            : `Hard-inhibited targets [x] (NEVER touch automatically): ${inhibitedTargets.join(", ")}`,
+        );
+      }
+      if (coolingTargets.length > 0) {
+        lines.push(
+          isZh
+            ? `冷却/门控通道 [~]：${coolingTargets.slice(0, 8).join("; ")}`
+            : `Cooling targets [~]: ${coolingTargets.slice(0, 8).join("; ")}`,
+        );
+      }
+      if (checkReqTargets.length > 0) {
+        lines.push(
+          isZh
+            ? `前置门控目标 [!]（执行前须核验条件）：${checkReqTargets.slice(0, 8).join("; ")}`
+            : `Precondition-gated targets [!] (verify req before use): ${checkReqTargets.slice(0, 8).join("; ")}`,
+        );
+      }
+
+      // Include short excerpt of matched Master SOP instructions (bounded to keep prompt crisp)
+      if (actRes.master.source && fs.existsSync(actRes.master.source)) {
+        try {
+          const rawMaster = fs.readFileSync(actRes.master.source, "utf8");
+          const body = rawMaster.replace(/^---[\s\S]*?---\s*/, "").trim();
+          if (body) {
+            lines.push("", isZh ? "Master SOP 摘要：" : "Master SOP excerpt:", body.slice(0, 1800));
+          }
+        } catch {
+          // ignore read error
+        }
+      }
+
+      return { summary, promptBlock: lines.join("\n") };
+    }
+
+    // Session stickiness: if this room already has an active Master SOP and the follow-up turn
+    // is a continuation, interactive choice confirmation, or squad planning prompt, keep it sticky
+    const isRecentTurn =
+      Boolean(existingRoom?.updatedAt) &&
+      Date.now() - Date.parse(existingRoom!.updatedAt) < 45 * 60 * 1000;
+    const looksLikeContinuation =
+      isInteractiveChoiceReply ||
+      isSquadSystemPrompt ||
+      (trimmedQuery.length <= 180 &&
+        (/(?:继续|开始|下一步|工作台|刚才|这个|改一下|生成|执行|跑一下|推进|制作|桌面|按这个|确认|好的|行|收到|没问题|ok|yes|next|continue|start|proceed|build|run)/i.test(
+          trimmedQuery,
+        ) ||
+          isRecentTurn));
+
+    // No specific Master SOP matched this conversational turn -> load lightweight catalog & guardrails
+    const cat = this.upstream.catalogSync(wsDir);
+    const inhibitedTargets = cat?.routing_guardrails?.inhibited_targets || [];
+    const coolingTargets = cat?.routing_guardrails?.cooling_targets || [];
+    const checkReqTargets = cat?.routing_guardrails?.check_req_targets || [];
+    const compactionHints = cat?.compaction_hints || [];
+    const warnings = cat?.warnings || [];
+    const stickyRetained = !isGenericSop && looksLikeContinuation;
+    const summary: SopActivationSummary = {
+      engine: "upstream-core",
+      coreVersion: coreStatus.version,
+      coreMode: coreStatus.mode,
+      mode: cat?.ok ? "catalog" : "miss",
+      workspaceSource: stickyRetained ? "sticky" : cat?.workspace_source,
+      ...(stickyRetained ? { matchedMasterId: prevSop } : {}),
+      unitsCount: 0,
+      fieldNotesCount: 0,
+      inhibitedCount: cat?.routing_totals?.inhibited ?? inhibitedTargets.length,
+      coolingCount: cat?.routing_totals?.cooling ?? coolingTargets.length,
+      checkReqCount: cat?.routing_totals?.check_req ?? checkReqTargets.length,
+      availableMastersCount: cat?.available_masters?.length ?? cat?.counts?.masters,
+      inhibitedTargets,
+      coolingTargets,
+      checkReqTargets,
+      compactionHints: compactionHints.length > 0 ? compactionHints : undefined,
+      warnings: warnings.length > 0 ? warnings : undefined,
+      unfinishedRunsCount: cat?.unfinished_runs?.length ?? 0,
+      durationMs: Date.now() - t0,
+    };
+
+    const promptLines: string[] = [];
+    if (inhibitedTargets.length > 0 || coolingTargets.length > 0 || checkReqTargets.length > 0) {
+      promptLines.push(
+        isZh
+          ? `=== SOP.md 内核实时护栏（v${coreStatus.version}） ===`
+          : `=== SOP.md Live Routing Guardrails (v${coreStatus.version}) ===`,
+      );
+      if (inhibitedTargets.length > 0) {
+        promptLines.push(
+          isZh
+            ? `硬抑制目标 [x]：${inhibitedTargets.join(", ")}`
+            : `Hard-inhibited [x]: ${inhibitedTargets.join(", ")}`,
+        );
+      }
+      if (coolingTargets.length > 0) {
+        promptLines.push(
+          isZh
+            ? `冷却中目标 [~]：${coolingTargets.slice(0, 6).join("; ")}`
+            : `Cooling [~]: ${coolingTargets.slice(0, 6).join("; ")}`,
+        );
+      }
+      if (checkReqTargets.length > 0) {
+        promptLines.push(
+          isZh
+            ? `前置门控目标 [!]：${checkReqTargets.slice(0, 6).join("; ")}`
+            : `Check-req [!]: ${checkReqTargets.slice(0, 6).join("; ")}`,
+        );
+      }
+    }
+    return { summary, promptBlock: promptLines.join("\n") };
+  }
+
+  /**
+   * Lifecycle Hook 1: Pre-Turn
+   * Resolves speaker persona (supports `@PersonaName` mentions in groups), persists user message,
+   * updates dynamic topic summary, injects parent group lightweight SOP anchor,
+   * and builds WorkingContext with real upstream SOP activation injected.
+   */
+  preTurn(
+    roomId: string,
+    userText: string,
+    options?: {
+      personaId?: string;
+      groupContextId?: string;
+      attachments?: ChatAttachment[];
+      autoHostIfUnspecified?: boolean;
+      sopActivation?: SopActivationSummary;
+      sopPromptBlock?: string;
+      locale?: AppLocale;
+      model?: string;
+      provider?: string;
+      skipPersistUserMessage?: boolean;
+      fastPath?: boolean;
+      fastPathTarget?: string;
+    },
+  ): { userMessage: ChatMessage; context: WorkingContext; speakerChanged: boolean } {
+    let room = this.requireRoom(roomId);
+    if (
+      room.kind === "direct" &&
+      !options?.groupContextId &&
+      !options?.skipPersistUserMessage &&
+      !room.userInitiatedDirect
+    ) {
+      room.userInitiatedDirect = true;
+      this.storage.saveRoom(room);
+    }
+    if (!options?.skipPersistUserMessage) {
+      this.lastPreTurnRunStateByRoom.set(roomId, JSON.parse(JSON.stringify(room.runState)));
+    }
+    const turnLocale = resolveTurnLocale(userText, options?.locale);
+    const isZh = turnLocale === "zh-CN";
+    const nowMs = Math.max(Date.now(), (room.clearedTs ?? 0) + 1);
+    const now = new Date(nowMs).toISOString();
+    const attachments =
+      options?.attachments && options.attachments.length > 0 ? options.attachments : undefined;
+    const attachmentContextText = attachments
+      ? attachments
+          .map((a) => {
+            if (a.kind === "image") {
+              return isZh
+                ? `[附加图片: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))}KB)]`
+                : `[Attached image: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))}KB)]`;
+            }
+            const excerpt = a.textExcerpt?.trim()
+              ? isZh
+                ? `\n内容摘录:\n${a.textExcerpt.trim().slice(0, 2400)}`
+                : `\nContent excerpt:\n${a.textExcerpt.trim().slice(0, 2400)}`
+              : "";
+            return isZh
+              ? `[附加文件: ${a.name} (${Math.max(1, Math.round(a.size / 1024))}KB)]${excerpt}`
+              : `[Attached file: ${a.name} (${Math.max(1, Math.round(a.size / 1024))}KB)]${excerpt}`;
+          })
+          .join("\n")
+      : "";
+    const tokens = estimateTokens(userText + (attachmentContextText ? `\n${attachmentContextText}` : ""));
+
+    // Resolve speaker via explicit personaId or `@PersonaName` mention in message (longest name first to avoid prefix shadowing)
+    let targetPersonaId = options?.personaId || room.activePersonaId;
+    let matchedExplicitMention = false;
+    if (!options?.personaId && room.personas.length > 1) {
+      const sortedByNameLen = [...room.personas].sort((a, b) => b.name.length - a.name.length);
+      for (const p of sortedByNameLen) {
+        if (p.name && userText.includes(`@${p.name}`)) {
+          targetPersonaId = p.id;
+          matchedExplicitMention = true;
+          break;
+        }
+      }
+    }
+
+    // In group chat, if user speaks without @-mentioning a specific member and autoHostIfUnspecified is enabled:
+    // 1. Prefer the group's existing designated Lead / Orchestrator (e.g. Squad Lead) without conjuring a redundant Host.
+    // 2. Fall back to auto-conjuring the default Host only for leaderless ad-hoc peer groups.
+    if (
+      room.kind === "group" &&
+      !options?.personaId &&
+      !matchedExplicitMention &&
+      options?.autoHostIfUnspecified
+    ) {
+      const existingLead = this.resolveGroupLeadPersona(room);
+      if (existingLead) {
+        targetPersonaId = existingLead.id;
+      } else {
+        const host = this.ensureGroupHostPersona(roomId);
+        room = this.requireRoom(roomId);
+        targetPersonaId = host.id;
+      }
+    }
+
+    const speakerChanged = targetPersonaId !== room.activePersonaId;
+    const persona =
+      room.personas.find((p) => p.id === targetPersonaId) ||
+      room.personas.find((p) => p.id === room.activePersonaId) ||
+      room.personas[0];
+    room.activePersonaId = persona.id;
+
+    // Like WeChat: sending a new message to a hidden chat brings it back cleanly
+    if (room.archived) {
+      room.archived = false;
+      room.archivedAt = undefined;
+    }
+
+    const userMessage: ChatMessage = {
+      id: makeId("msg"),
+      segmentId: room.activeSegmentId,
+      role: "user",
+      content: userText,
+      attachments,
+      createdAt: now,
+      estimatedTokens: tokens,
+      meta: {
+        kind: "normal",
+        ...(options?.model ? { model: options.model } : {}),
+        ...(options?.provider ? { provider: options.provider } : {}),
+      },
+    };
+
+    const activeSeg = this.requireActiveSegment(room);
+    if (!options?.skipPersistUserMessage) {
+      this.storage.appendMessage(roomId, userMessage);
+      activeSeg.messageCount += 1;
+      activeSeg.estimatedTokens += tokens;
+      room.lastMessagePreview =
+        formatMessagePreview(userMessage, room.kind === "group" || room.personas.length > 1) ||
+        room.lastMessagePreview;
+    }
+    room.updatedAt = now;
+
+    // Dynamic topic summary & active segment bookmark seed
+    const substantive = !options?.skipPersistUserMessage && isSubstantiveTopic(userText);
+    if (substantive) {
+      const topic = buildTopicSummary(userText, 30);
+      if (topic) {
+        room.latestTopicSummary = topic;
+        if (!activeSeg.topicSummary) {
+          activeSeg.topicSummary = buildTopicSummary(userText, 26);
+        }
+      }
+      // Upgrade initial placeholder goal/step once user moves past greetings into a real topic
+      if (
+        !room.runState.goal ||
+        PLACEHOLDER_GOALS.has(room.runState.goal)
+      ) {
+        room.runState.goal = userText.trim().slice(0, 80);
+        room.runState.updatedAt = now;
+      }
+      if (PLACEHOLDER_STEPS.has(room.runState.currentStep)) {
+        room.runState.currentStep = isZh ? "首轮对话推进" : "Initial conversation";
+        room.runState.updatedAt = now;
+      }
+    }
+
+    // Auto-extract decisions from structured interactive choices OR explicit decision cues
+    const extractedDecision = extractDecisionFromUserMessage(userText);
+    if (extractedDecision) {
+      room.runState.lastDecision = extractedDecision;
+      room.runState.updatedAt = now;
+      this.recordHotDecision({
+        decision: extractedDecision,
+        roomName: room.name,
+        partnerName: persona.name,
+        timestamp: now,
+      });
+    }
+
+    // Update active SOP metadata ONLY on high-confidence Master SOP match (prevents noisy overwrites)
+    if (
+      options?.sopActivation?.mode === "matched" &&
+      options.sopActivation.matchedMasterId &&
+      (options.sopActivation.matchScore ?? 0) >= 3
+    ) {
+      const prevSop = room.runState.activeSopName?.trim() || "";
+      const isSwitching =
+        Boolean(prevSop) &&
+        prevSop !== options.sopActivation.matchedMasterId &&
+        !/^(?:通用对话|通用协作|日常协作|general|default|freeform|tedcub)/i.test(prevSop);
+      const hasExplicitSwitchCue =
+        /(?:切换|换个话题|换一个项目|转去|改做|switch\s+to|new\s+topic)/i.test(userText);
+      // Require stronger confidence (>= 5) to switch AWAY from an already-active Master SOP unless user explicitly requested a switch
+      if (!isSwitching || hasExplicitSwitchCue || (options.sopActivation.matchScore ?? 0) >= 5) {
+        room.runState.activeSopName = options.sopActivation.matchedMasterId;
+        room.runState.currentStep =
+          options.sopActivation.matchedMasterTitle || options.sopActivation.matchedMasterId;
+        room.runState.updatedAt = now;
+      }
+    }
+
+    // Pin hot-context snapshot ONCE per segment so systemPrompt stays immutable (KV Cache warm).
+    // On single-file Fast-Path, defer pinning so Turn 1 stays ultra-light while a later complex turn can still snapshot.
+    if (!options?.fastPath && activeSeg.hotContextSnapshot === undefined) {
+      const snap = this.getHotContextPrompt(turnLocale);
+      activeSeg.hotContextSnapshot = snap.prompt;
+      activeSeg.hotContextDigest = snap.digest;
+    }
+
+    this.storage.saveRoom(room);
+
+    // Resolve lightweight parent group SOP anchor if this direct chat is packed in a Semantic Packing Group
+    const parentGroupId =
+      room.kind === "direct" ? options?.groupContextId || room.parentGroupId : undefined;
+    const parentGroup = parentGroupId ? this.storage.loadRoom(parentGroupId) : null;
+    if (parentGroup && parentGroup.kind === "group") {
+      parentGroup.updatedAt = now;
+      if (substantive && room.latestTopicSummary) {
+        parentGroup.latestTopicSummary = `${persona.name}：${room.latestTopicSummary}`;
+      }
+      if (extractedDecision) {
+        parentGroup.runState.lastDecision = `${persona.name}：${extractedDecision.slice(0, 140)}`;
+        parentGroup.runState.updatedAt = now;
+      }
+      this.storage.saveRoom(parentGroup);
+    }
+
+    const activeSegmentMessages = this.storage.loadSegmentMessages(
+      roomId,
+      room.activeSegmentId,
+      room.clearedTs ?? null,
+    );
+    const activeIdx = room.segments.findIndex((s) => s.segmentId === room.activeSegmentId);
+    const previousSegmentTail =
+      activeIdx > 0 && !(typeof room.clearedTs === "number" && Number.isFinite(room.clearedTs) && activeSegmentMessages.length <= 2)
+        ? this.storage.loadSegmentMessages(
+            roomId,
+            room.segments[activeIdx - 1].segmentId,
+            room.clearedTs ?? null,
+          )
+        : [];
+
+    const hubSnapshot = this.hub.getSnapshot();
+    const trails = this.smellTrails();
+    const personaNeedsInit =
+      room.kind === "direct" && persona.profileInitialized === false && substantive;
+
+    const existingPersonaNames = this.storage
+      .loadPersonas()
+      .filter((p) => p.id !== persona.id && p.profileInitialized !== false)
+      .map((p) => p.name);
+
+    const context = buildWorkingContext({
+      room,
+      persona,
+      activeSegment: activeSeg,
+      activeSegmentMessages,
+      previousSegmentTail,
+      trails,
+      windowTurns: this.config.rolloverWindowTurns,
+      carryoverTurns: this.config.rolloverCarryoverTurns ?? 2,
+      hubSnapshot,
+      sopActivation: options?.sopActivation,
+      sopPromptBlock: options?.sopPromptBlock,
+      hotContextPrompt: activeSeg.hotContextSnapshot || undefined,
+      personaNeedsInit,
+      existingPersonaNames,
+      parentGroup,
+      locale: turnLocale,
+      fastPath: options?.fastPath,
+      fastPathTarget: options?.fastPathTarget,
+    });
+
+    return { userMessage, context, speakerChanged };
+  }
+
+  /**
+   * Lifecycle Hook 2: Tool-Guard
+   * Blocks `[x]` hard-inhibited targets evaluated by upstream `cmd_smell`
+   * and auto-registers touched files/scripts across BOTH pi-agent-core & agy ACP tools.
+   */
+  guardToolCall(roomId: string, toolName: string, args: Record<string, unknown>): ToolGuardDecision {
+    const serialized = JSON.stringify(args).toLowerCase();
+    const trails = this.smellTrails();
+    const blocked = trails.find(
+      (t) =>
+        (t.sign === "x" || t.bucket === "inhibited") &&
+        t.target.trim().length > 0 &&
+        matchesInhibitedTrailTarget(toolName, serialized, t.target),
+    );
+    if (blocked) {
+      return {
+        allowed: false,
+        reason: `命中 trails 硬抑制红线 [x] ${blocked.target}：${blocked.note}`,
+        matchedTrail: blocked,
+      };
+    }
+
+    const candidatePaths: string[] = [];
+    for (const key of [
+      "path",
+      "file",
+      "filePath",
+      "AbsolutePath",
+      "Path",
+      "TargetFile",
+      "DirectoryPath",
+      "SearchPath",
+    ]) {
+      const val = args[key];
+      if (typeof val === "string" && val.trim()) {
+        candidatePaths.push(val.trim());
+      }
+    }
+    if (Array.isArray(args.paths)) {
+      for (const item of args.paths) {
+        if (typeof item === "string" && item.trim()) {
+          candidatePaths.push(item.trim());
+        }
+      }
+    }
+
+    const FILE_TOOL_RE =
+      /^(?:read|view|write|edit|create|replace|multi_replace|patch|save|register_asset|write_to_file|read_file|write_file|edit_file|list_dir|find_by_name|grep_search|run_command|bash|shell)/i;
+
+    let registeredAsset: LogicalAsset | undefined;
+    if (candidatePaths.length > 0 && FILE_TOOL_RE.test(toolName)) {
+      const uniquePaths = Array.from(new Set(candidatePaths));
+      const room = this.storage.loadRoom(roomId);
+      const partner =
+        room?.personas.find((p) => p.id === room.activePersonaId)?.name ||
+        room?.personas[0]?.name ||
+        room?.name;
+      const topic = room?.latestTopicSummary || room?.runState?.goal || undefined;
+
+      for (const p of uniquePaths) {
+        if (!path.isAbsolute(p)) continue;
+        // Record to hot-context (including scratch scripts with inScratch flag!)
+        this.recordHotPath({
+          filePath: p,
+          partnerName: partner,
+          topic,
+        });
+        // Skip noisy internal/temp paths for room.assets, but keep real project files & scripts
+        if (
+          p.includes("/.gemini/antigravity/brain/") ||
+          p.includes("/.tedcub/") ||
+          p.includes("/node_modules/")
+        ) {
+          continue;
+        }
+        const label = path.basename(p) || p;
+        const kind: LogicalAsset["kind"] =
+          fs.existsSync(p) && fs.statSync(p).isDirectory() ? "folder" : "file";
+        const reg = this.registerAsset(roomId, {
+          label,
+          location: p,
+          kind,
+        });
+        if (!registeredAsset) registeredAsset = reg;
+      }
+    }
+
+    return { allowed: true, registeredAsset };
+  }
+
+  /**
+   * Lifecycle Hook 3: Post-Turn (with real inputTokens watermark + Action Harvester)
+   */
+  postTurn(
+    roomId: string,
+    assistantText: string,
+    options?: {
+      persona?: Persona;
+      isTaskBoundary?: boolean;
+      toolCalls?: Array<{ name: string; status: "allowed" | "blocked"; summary: string }>;
+      steps?: ExecutionStep[];
+      plan?: TaskPlanStep[];
+      interactivePrompt?: InteractivePromptPayload;
+      sopActivation?: SopActivationSummary;
+      durationMs?: number;
+      aborted?: boolean;
+      timedOut?: boolean;
+      error?: string;
+      skipAutoRollover?: boolean;
+      model?: string;
+      provider?: string;
+      /** Real model-reported input token count (e.g. from agy ACP / API usage) for accurate rollover watermark! */
+      inputTokens?: number;
+      /** Real model-reported output token count */
+      outputTokens?: number;
+      /** Real model-reported prefix KV cache read token count */
+      cacheReadTokens?: number;
+      /** Raw absolute paths / scripts touched during this turn for Post-Turn Action Harvester */
+      harvestedPaths?: string[];
+      /** Structured raw tool calls captured before UI truncation */
+      rawToolCalls?: Array<{
+        toolName: string;
+        rawInput?: Record<string, unknown>;
+        paths?: string[];
+        command?: string;
+      }>;
+    },
+  ): { assistantMessage: ChatMessage; rollover: RolloverEvent; room: VirtualRoom } {
+    this.lastPreTurnRunStateByRoom.delete(roomId);
+    const room = this.requireRoom(roomId);
+    const persona =
+      options?.persona ||
+      room.personas.find((p) => p.id === room.activePersonaId) ||
+      room.personas[0];
+    const now = new Date().toISOString();
+    const tokens = estimateTokens(assistantText);
+
+    const assistantMessage: ChatMessage = {
+      id: makeId("msg"),
+      segmentId: room.activeSegmentId,
+      role: "assistant",
+      personaId: persona.id,
+      personaName: persona.name,
+      personaAvatar: persona.avatar,
+      content: assistantText,
+      createdAt: now,
+      estimatedTokens: tokens,
+      meta: {
+        kind: "normal",
+        toolCalls: options?.toolCalls,
+        steps: options?.steps,
+        plan: options?.plan,
+        ...(options?.interactivePrompt ? { interactivePrompt: options.interactivePrompt } : {}),
+        sopActivation: options?.sopActivation,
+        durationMs: options?.durationMs,
+        aborted: options?.aborted ? true : undefined,
+        timedOut: options?.timedOut ? true : undefined,
+        error: options?.error || undefined,
+        ...(options?.model ? { model: options.model } : {}),
+        ...(options?.provider ? { provider: options.provider } : {}),
+      },
+    };
+
+    this.storage.appendMessage(roomId, assistantMessage);
+    const activeSeg = this.requireActiveSegment(room);
+    activeSeg.messageCount += 1;
+    activeSeg.estimatedTokens += tokens;
+
+    // Calibrate segment watermark using Math.max(estimatedBubbleTokens, realInputTokens):
+    // - Only discount normal Turn-1 static CLI schema overhead (~15k-22k) when softLimit <= 24k & Turn-1 inputTokens <= 26k.
+    // - Never discount large tool loops (>= 26k) or user-configured larger soft limits (> 24k), so 72k / 160k always roll over!
+    if (
+      typeof options?.inputTokens === "number" &&
+      Number.isFinite(options.inputTokens) &&
+      options.inputTokens > 0
+    ) {
+      if (activeSeg.baselineInputTokens === undefined) {
+        activeSeg.baselineInputTokens =
+          this.config.rolloverSoftTokenLimit <= 24_000 && options.inputTokens <= 26_000
+            ? options.inputTokens
+            : 0;
+      }
+      const realWatermark =
+        options.inputTokens >= 64_000
+          ? Math.round(options.inputTokens + (options.outputTokens || 0))
+          : Math.max(
+              0,
+              Math.round(options.inputTokens - (activeSeg.baselineInputTokens || 0)) +
+                Math.round(options.outputTokens || 0),
+            );
+      activeSeg.estimatedTokens = Math.max(activeSeg.estimatedTokens, realWatermark);
+    }
+
+    // Post-Turn Action Harvester: persist harvested file/script paths (from harvestedPaths + rawToolCalls)
+    // into BOTH hot-context.yaml AND room.assets while keeping segment hotContextDigest pinned to snapshot!
+    const allHarvestedPaths = new Set<string>(options?.harvestedPaths || []);
+    if (Array.isArray(options?.rawToolCalls)) {
+      for (const tc of options.rawToolCalls) {
+        for (const p of tc.paths || []) {
+          if (typeof p === "string" && p.trim()) allHarvestedPaths.add(p.trim());
+        }
+        const rawIn = tc.rawInput || {};
+        for (const k of ["AbsolutePath", "Path", "path", "TargetFile", "file", "filePath", "DirectoryPath", "SearchPath"]) {
+          const v = rawIn[k];
+          if (typeof v === "string" && path.isAbsolute(v.trim())) {
+            allHarvestedPaths.add(path.resolve(v.trim()));
+          }
+        }
+      }
+    }
+    if (allHarvestedPaths.size > 0) {
+      const topic = room.latestTopicSummary || room.runState?.goal || undefined;
+      for (const p of allHarvestedPaths) {
+        if (typeof p === "string" && path.isAbsolute(p)) {
+          this.recordHotPath({
+            filePath: p,
+            partnerName: persona.name,
+            topic,
+          });
+          if (
+            !p.includes("/.gemini/antigravity/brain/") &&
+            !p.includes("/scratch/") &&
+            !p.includes("/.tedcub/") &&
+            !p.includes("/node_modules/") &&
+            !room.assets.some((a) => a.location === p)
+          ) {
+            const kind: LogicalAsset["kind"] =
+              fs.existsSync(p) && fs.statSync(p).isDirectory() ? "folder" : "file";
+            room.assets.push({
+              id: makeId("asset"),
+              label: path.basename(p) || p,
+              location: p,
+              kind,
+              addedAt: now,
+            });
+          }
+        }
+      }
+    }
+    if (activeSeg.hotContextDigest === undefined) {
+      activeSeg.hotContextDigest = computeHotContextDigest(this.hotContext.load());
+    }
+
+    room.lastMessagePreview =
+      formatMessagePreview(assistantMessage, room.kind === "group" || room.personas.length > 1) ||
+      room.lastMessagePreview;
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+
+    if (options?.aborted || options?.skipAutoRollover) {
+      return {
+        assistantMessage,
+        rollover: { triggered: false },
+        room,
+      };
+    }
+
+    const check = shouldTriggerRollover(
+      activeSeg,
+      this.config,
+      options?.isTaskBoundary ?? true,
+    );
+
+    if (check.trigger) {
+      const rollover = this.forceRollover(roomId, check.reason || "自动静默切段");
+      return { assistantMessage, rollover, room: this.requireRoom(roomId) };
+    }
+
+    return {
+      assistantMessage,
+      rollover: { triggered: false },
+      room,
+    };
+  }
+
+  forceRollover(roomId: string, reason = "手动触发无感切段实验"): RolloverEvent {
+    const room = this.requireRoom(roomId);
+    const now = new Date().toISOString();
+    const prevSeg = this.requireActiveSegment(room);
+
+    // Auto-generate and persist concise topic bookmark for the sealed segment
+    const prevMsgs = this.storage.loadSegmentMessages(roomId, prevSeg.segmentId);
+    const { topicSummary, previewText } = summarizeSegmentTopic(prevMsgs, room);
+    prevSeg.closedAt = now;
+    prevSeg.rolloverReason = reason;
+    prevSeg.topicSummary = topicSummary;
+    prevSeg.previewText = previewText;
+
+    const nextIndex = room.segments.length + 1;
+    const nextSegId = `seg_${String(nextIndex).padStart(3, "0")}`;
+    const prevNonSystemCount = prevMsgs.filter((m) => m.role !== "system").length;
+    const carryoverTurns = this.config.rolloverCarryoverTurns ?? 2;
+    const carryoverTailCount = Math.min(prevNonSystemCount, Math.max(0, carryoverTurns) * 2);
+
+    room.segments.push({
+      segmentId: nextSegId,
+      index: nextIndex,
+      messageCount: 0,
+      estimatedTokens: 0,
+      startedAt: now,
+      carriedWindowCount: carryoverTailCount,
+      carryoverTailCount,
+    });
+    room.activeSegmentId = nextSegId;
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+
+    const batonHint =
+      this.config.autoRolloverBaton !== false
+        ? "自动生成切段接力摘要 + "
+        : "";
+    this.storage.appendMessage(roomId, {
+      id: makeId("msg"),
+      segmentId: nextSegId,
+      role: "system",
+      content: `已静默切段 ${prevSeg.segmentId} → ${nextSegId}（已自动打标书签「${topicSummary}」，原段 ${prevSeg.estimatedTokens} tokens 完整保留未删；新段由 SOP 状态 + ${batonHint}最近 ${carryoverTailCount} 条固定前缀无缝接力）。`,
+      createdAt: now,
+      estimatedTokens: 0,
+      meta: {
+        kind: "rollover_notice",
+        fromSegmentId: prevSeg.segmentId,
+        toSegmentId: nextSegId,
+        carriedWindowCount: carryoverTailCount,
+        topicSummary,
+      },
+    });
+
+    return {
+      triggered: true,
+      fromSegmentId: prevSeg.segmentId,
+      toSegmentId: nextSegId,
+      fromSegmentTokens: prevSeg.estimatedTokens,
+      carriedWindowCount: carryoverTailCount,
+      topicSummary,
+      reason,
+    };
+  }
+
+  // ==================== Group Parallel Review (📢 群会审) ====================
+
+  recordGroupReviewTopic(
+    groupId: string,
+    topic: string,
+    reviewId: string,
+    sopActivation?: SopActivationSummary,
+    options?: { model?: string; provider?: string },
+  ): { topicMessage: ChatMessage; group: VirtualRoom } {
+    const group = this.requireRoom(groupId);
+    if (group.kind !== "group") {
+      throw new Error("仅群聊支持发起群会审");
+    }
+    const now = new Date().toISOString();
+    const tokens = estimateTokens(topic);
+    const topicMessage: ChatMessage = {
+      id: makeId("msg"),
+      segmentId: group.activeSegmentId,
+      role: "user",
+      content: topic,
+      createdAt: now,
+      estimatedTokens: tokens,
+      meta: {
+        kind: "group_review_topic",
+        reviewId,
+        sopActivation,
+        ...(options?.model ? { model: options.model } : {}),
+        ...(options?.provider ? { provider: options.provider } : {}),
+      },
+    };
+    this.storage.appendMessage(groupId, topicMessage);
+    const activeSeg = this.requireActiveSegment(group);
+    activeSeg.messageCount += 1;
+    activeSeg.estimatedTokens += tokens;
+    const summary = buildTopicSummary(topic, 26);
+    if (summary && !activeSeg.topicSummary) {
+      activeSeg.topicSummary = `会审：${summary}`;
+    }
+    group.latestTopicSummary = `📢 会审：${summary || topic.slice(0, 22)}`;
+    group.lastMessagePreview = formatMessagePreview(topicMessage, true) || group.lastMessagePreview;
+    group.runState.currentStep = `群会审进行中：${summary || "评审议题"}`;
+    group.runState.updatedAt = now;
+    group.updatedAt = now;
+    this.storage.saveRoom(group);
+
+    return { topicMessage, group };
+  }
+
+  recordGroupReviewOpinion(
+    groupId: string,
+    params: {
+      reviewId: string;
+      persona: Persona;
+      content: string;
+      durationMs: number;
+      status: "done" | "error";
+      model?: string;
+      provider?: string;
+    },
+  ): ChatMessage {
+    const group = this.requireRoom(groupId);
+    const now = new Date().toISOString();
+    const tokens = estimateTokens(params.content);
+    const opinionMessage: ChatMessage = {
+      id: makeId("msg"),
+      segmentId: group.activeSegmentId,
+      role: "assistant",
+      personaId: params.persona.id,
+      personaName: params.persona.name,
+      personaAvatar: params.persona.avatar,
+      content: params.content,
+      createdAt: now,
+      estimatedTokens: tokens,
+      meta: {
+        kind: "group_review_opinion",
+        reviewId: params.reviewId,
+        personaRole: params.persona.role,
+        reviewStatus: params.status,
+        durationMs: params.durationMs,
+        ...(params.model ? { model: params.model } : {}),
+        ...(params.provider ? { provider: params.provider } : {}),
+      },
+    };
+    this.storage.appendMessage(groupId, opinionMessage);
+    const activeSeg = this.requireActiveSegment(group);
+    activeSeg.messageCount += 1;
+    activeSeg.estimatedTokens += tokens;
+    group.lastMessagePreview = formatMessagePreview(opinionMessage, true) || group.lastMessagePreview;
+    group.updatedAt = now;
+    this.storage.saveRoom(group);
+    return opinionMessage;
+  }
+
+  finishGroupReview(groupId: string, topic: string): VirtualRoom {
+    const group = this.requireRoom(groupId);
+    const now = new Date().toISOString();
+    const summary = buildTopicSummary(topic, 26);
+    group.runState.currentStep = `群会审已完成：${summary || "议题评审"}`;
+    group.runState.updatedAt = now;
+    group.updatedAt = now;
+    this.storage.saveRoom(group);
+    return group;
+  }
+
+  /**
+   * Builds an isolated, lightweight WorkingContext for a single member participating in
+   * a parallel Group Review (`📢 群会审`): combines their persona + their own recent context
+   * + the group's shared SOP anchor + activated SOP guardrails. No cross-member looping.
+   */
+  buildMemberReviewContext(
+    groupId: string,
+    personaId: string,
+    options?: { sopActivation?: SopActivationSummary; sopPromptBlock?: string; locale?: AppLocale },
+  ): WorkingContext {
+    const group = this.requireRoom(groupId);
+    const persona = group.personas.find((p) => p.id === personaId);
+    if (!persona) throw new Error(`Member ${personaId} not in group ${groupId}`);
+
+    const directRoom = this.ensureDirectRoomForPersona(persona.id, group.archived ? undefined : group.id, {
+      repackIfUnsetOnly: true,
+      skipRepack: Boolean(group.archived),
+    });
+    const directMsgs = this.storage.loadSegmentMessages(directRoom.id, directRoom.activeSegmentId);
+    const trails = this.smellTrails();
+    const hubSnapshot = this.hub.getSnapshot();
+    const reviewLocale: AppLocale = options?.locale ?? "en";
+    const isZh = reviewLocale === "zh-CN";
+
+    const baseCtx = buildWorkingContext({
+      room: directRoom,
+      persona,
+      activeSegmentMessages: directMsgs,
+      previousSegmentTail: [],
+      trails,
+      windowTurns: 3,
+      maxActiveMessages: 6,
+      hubSnapshot,
+      sopActivation: options?.sopActivation,
+      sopPromptBlock: options?.sopPromptBlock,
+      personaNeedsInit: false,
+      parentGroup: group,
+      locale: reviewLocale,
+    });
+
+    const reviewInstruction = isZh
+      ? [
+          "",
+          "=== 📢 群会审模式（单轮独立评审，审完即止） ===",
+          `用户正在协作群「${group.name}」发起一轮并行交叉会审，参与评审成员：${group.personas.map((p) => p.name).join("、")}。`,
+          `请你严格立足自己「${persona.name}（${persona.role}）」的专业视角与人设，结合你自己的上下文记忆与群共享 SOP 锚点，给出 1 份独立、直击要害、可执行的评审意见（建议包含：核心判断 / 风险或盲区 / 具体改进建议）。`,
+          "注意：不要与其他成员寒暄或互相追问，输出完你的独立评审意见即止，保持精炼高信息密度（简体中文）。",
+        ].join("\n")
+      : [
+          "",
+          "=== Group Cross-Review Mode (Single-Turn Independent Review) ===",
+          `The user started a parallel cross-review in group "${group.name}". Participating members: ${group.personas.map((p) => p.name).join(", ")}.`,
+          `Respond strictly from your persona's expertise as "${persona.name} (${persona.role})", drawing on your own context memory and the shared group SOP anchor. Deliver 1 independent, concise, actionable review (key judgment / risks or blind spots / concrete recommendations).`,
+          "Rule: Do not greet or cross-question other members; stop after your independent review. Reply concisely in English (matching the user's language).",
+        ].join("\n");
+
+    return {
+      ...baseCtx,
+      systemPrompt: `${baseCtx.systemPrompt}\n${reviewInstruction}`,
+    };
+  }
+
+  getActiveSegmentMeta(roomId: string) {
+    const room = this.requireRoom(roomId);
+    return { ...this.requireActiveSegment(room) };
+  }
+
+  loadSegmentMessages(roomId: string, segmentId: string): ChatMessage[] {
+    return this.storage.loadSegmentMessages(roomId, segmentId);
+  }
+
+  setSegmentCarryoverBaton(
+    roomId: string,
+    segmentId: string,
+    baton: string,
+    source: "llm" | "local" = "llm",
+  ): void {
+    const trimmed = baton.trim();
+    if (!trimmed) return;
+    const room = this.storage.loadRoom(roomId);
+    if (!room) return;
+    const seg = room.segments.find((s) => s.segmentId === segmentId);
+    if (!seg) return;
+    seg.carryoverBaton = trimmed;
+    seg.carryoverBatonSource = source;
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+  }
+
+  setSegmentCliSessionId(
+    roomId: string,
+    segmentId: string,
+    cliSessionId: string,
+    personaSyncedAt?: string,
+  ): void {
+    const room = this.requireRoom(roomId);
+    const seg = room.segments.find((s) => s.segmentId === segmentId);
+    if (!seg) return;
+    seg.cliSessionId = cliSessionId;
+    if (personaSyncedAt) {
+      seg.cliPersonaSyncedAt = personaSyncedAt;
+    }
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+  }
+
+  /**
+   * Clears the bound CLI session UUID on a segment (defaults to active segment)
+   * so the next turn cold-starts a clean session from the exact active window & SOP state.
+   */
+  clearSegmentCliSessionId(roomId: string, segmentId?: string): void {
+    const room = this.storage.loadRoom(roomId);
+    if (!room) return;
+    const targetSegId = segmentId || room.activeSegmentId;
+    const seg = room.segments.find((s) => s.segmentId === targetSegId);
+    if (!seg) return;
+    if (!seg.cliSessionId && !seg.cliPersonaSyncedAt) return;
+    seg.cliSessionId = undefined;
+    seg.cliPersonaSyncedAt = undefined;
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+  }
+
+  private reconcileRoomFromMessages(room: VirtualRoom, targetActiveSegmentId?: string): VirtualRoom {
+    const remaining = this.storage.loadAllActiveMessages(room.id);
+    const bySeg = new Map<string, ChatMessage[]>();
+    for (const msg of remaining) {
+      const list = bySeg.get(msg.segmentId);
+      if (list) list.push(msg);
+      else bySeg.set(msg.segmentId, [msg]);
+    }
+
+    if (targetActiveSegmentId) {
+      const targetIdx = room.segments.findIndex((s) => s.segmentId === targetActiveSegmentId);
+      if (targetIdx >= 0) {
+        room.segments = room.segments.slice(0, targetIdx + 1);
+        room.activeSegmentId = targetActiveSegmentId;
+      }
+    }
+
+    if (room.segments.length === 0) {
+      const now = new Date().toISOString();
+      room.segments = [
+        {
+          segmentId: "seg_001",
+          index: 1,
+          messageCount: 0,
+          estimatedTokens: 0,
+          startedAt: now,
+        },
+      ];
+      room.activeSegmentId = "seg_001";
+    }
+
+    for (const seg of room.segments) {
+      const segMsgs = bySeg.get(seg.segmentId) || [];
+      seg.messageCount = segMsgs.length;
+      seg.estimatedTokens = segMsgs.reduce((acc, m) => acc + (m.estimatedTokens || 0), 0);
+      if (seg.segmentId === room.activeSegmentId) {
+        seg.closedAt = undefined;
+        seg.rolloverReason = undefined;
+        // Always reset CLI session after rollback/rewind so upstream AI context matches rewound history 100%
+        seg.cliSessionId = undefined;
+        seg.cliPersonaSyncedAt = undefined;
+      }
+    }
+
+    const lastUserMsg = [...remaining].reverse().find((m) => m.role === "user");
+    const lastVisibleMsg = [...remaining]
+      .reverse()
+      .find((m) => m.role === "user" || m.role === "assistant");
+    room.latestTopicSummary = lastUserMsg ? buildTopicSummary(lastUserMsg.content, 30) : undefined;
+    room.lastMessagePreview = lastVisibleMsg
+      ? formatMessagePreview(lastVisibleMsg, room.kind === "group" || room.personas.length > 1) ||
+        undefined
+      : undefined;
+    room.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(room);
+    return room;
+  }
+
+  /**
+   * Cleanly rolls back an aborted user turn when the user hit Stop before any assistant text was emitted.
+   */
+  rollbackAbortedUserTurn(
+    roomId: string,
+    userMessageId: string,
+    prevRunState?: SopRunState,
+  ): VirtualRoom | null {
+    const room = this.storage.loadRoom(roomId);
+    if (!room) return null;
+    const savedRunState = prevRunState || this.lastPreTurnRunStateByRoom.get(roomId);
+    this.lastPreTurnRunStateByRoom.delete(roomId);
+    if (savedRunState) {
+      room.runState = JSON.parse(JSON.stringify(savedRunState));
+    }
+    this.storage.softDeleteMessageById(roomId, userMessageId);
+    return this.reconcileRoomFromMessages(room);
+  }
+
+  /**
+   * Rewinds a chat room back to any historical message checkpoint:
+   * - `after`: keeps targetMessage and soft-deletes everything after it (e.g. "恢复到此轮继续聊")
+   * - `before`: soft-deletes targetMessage and everything after it, returning its text/attachments to re-edit
+   * Always clears the active segment's CLI session so the AI's context never retains "future" ghosts.
+   */
+  rewindRoomToMessage(
+    roomId: string,
+    targetMessageId: string,
+    mode: RewindMode = "after",
+  ): RewindResult {
+    const room = this.requireRoom(roomId);
+    const prevSnapshot: VirtualRoom = JSON.parse(JSON.stringify(room));
+
+    const res = this.storage.rewindMessages(roomId, targetMessageId, mode, prevSnapshot);
+    if (!res) {
+      throw new Error(`目标消息不存在或已被撤销：${targetMessageId}`);
+    }
+
+    const updatedRoom = this.reconcileRoomFromMessages(room, res.targetMessage.segmentId);
+
+    return {
+      rewindId: res.rewindId,
+      roomId,
+      targetMessageId,
+      mode,
+      removedCount: res.removedIds.length,
+      activeSegmentId: updatedRoom.activeSegmentId,
+      restoredInputText:
+        mode === "before" && res.targetMessage.role === "user" ? res.targetMessage.content : undefined,
+      restoredAttachments:
+        mode === "before" && res.targetMessage.role === "user"
+          ? res.targetMessage.attachments
+          : undefined,
+      room: updatedRoom,
+    };
+  }
+
+  /**
+   * Undoes a recent rewind operation, restoring all soft-deleted messages & room metadata.
+   */
+  undoLastRewind(roomId: string, rewindId?: string): UndoRewindResult {
+    this.requireRoom(roomId);
+    const res = this.storage.undoRewind(roomId, rewindId);
+    if (!res) {
+      throw new Error("没有可撤销的回溯记录");
+    }
+
+    const restoredRoom = res.prevRoom;
+    // Clear CLI session so next turn re-aligns cleanly with the restored transcript
+    const activeSeg = restoredRoom.segments.find((s) => s.segmentId === restoredRoom.activeSegmentId);
+    if (activeSeg) {
+      activeSeg.cliSessionId = undefined;
+      activeSeg.cliPersonaSyncedAt = undefined;
+    }
+    restoredRoom.updatedAt = new Date().toISOString();
+    this.storage.saveRoom(restoredRoom);
+
+    return {
+      rewindId: res.rewindId,
+      roomId,
+      restoredCount: res.restoredCount,
+      room: restoredRoom,
+    };
+  }
+
+  /**
+   * Open or create an independent 1-on-1 direct chat for a persona (WeChat profile "Send Message" action).
+   * - Default (`observeOnly = false`): surfaces the direct room to the outer list without removing the persona from any group.
+   * - `observeOnly = true` (peeking into a group member from Task Mindmap / group panel): opens their direct room
+   *   for inspection WITHOUT promoting it to the outer Chat Sidebar or detaching it from `groupRoomId`.
+   */
+  openDirectChatForPersona(
+    personaId: string,
+    options?: { observeOnly?: boolean; groupRoomId?: string },
+  ): { room: VirtualRoom; rooms: VirtualRoom[] } {
+    if (options?.observeOnly) {
+      const targetGroupId = options.groupRoomId;
+      const room = this.ensureDirectRoomForPersona(personaId, targetGroupId, {
+        repackIfUnsetOnly: true,
+        skipRepack: !targetGroupId,
+      });
+      let dirty = false;
+      if (room.archived) {
+        room.archived = false;
+        room.archivedAt = undefined;
+        dirty = true;
+      }
+      if (targetGroupId && !room.userInitiatedDirect && room.parentGroupId !== targetGroupId) {
+        room.parentGroupId = targetGroupId;
+        dirty = true;
+      }
+      if (dirty) {
+        room.updatedAt = new Date().toISOString();
+        this.storage.saveRoom(room);
+      }
+      return { room, rooms: this.storage.listRooms() };
+    }
+
+    const room = this.ensureDirectRoomForPersona(personaId, undefined, { skipRepack: true });
+    let dirty = false;
+    if (room.archived) {
+      room.archived = false;
+      room.archivedAt = undefined;
+      dirty = true;
+    }
+    if (room.parentGroupId) {
+      // Surface direct chat cleanly to outer list so user can message them 1-on-1 like WeChat
+      room.parentGroupId = undefined;
+      dirty = true;
+    }
+    if (!room.userInitiatedDirect) {
+      room.userInitiatedDirect = true;
+      dirty = true;
+    }
+    if (dirty) {
+      room.updatedAt = new Date().toISOString();
+      this.storage.saveRoom(room);
+    }
+    return { room, rooms: this.storage.listRooms() };
+  }
+
+  /**
+   * Append a structured chat message directly into a room timeline (e.g. preserving the user's
+   * original request when auto-creating a squad group, or mirroring a specialist's group reply
+   * under their own persona identity without triggering a duplicate LLM turn).
+   */
+  recordRoomMessage(
+    roomId: string,
+    payload: {
+      role: "user" | "assistant" | "system";
+      content: string;
+      personaId?: string;
+      meta?: Record<string, unknown>;
+    },
+  ): { message: ChatMessage; room: VirtualRoom } {
+    const room = this.requireRoom(roomId);
+    const trimmed = String(payload.content || "").trim();
+    if (!trimmed) {
+      throw new Error("Message content is required");
+    }
+    const nowMs = Math.max(Date.now(), (room.clearedTs ?? 0) + 1);
+    const now = new Date(nowMs).toISOString();
+    const persona =
+      payload.role === "assistant"
+        ? (payload.personaId
+            ? room.personas.find((p) => p.id === payload.personaId) ||
+              this.storage.loadPersonas().find((p) => p.id === payload.personaId)
+            : undefined) ||
+          room.personas.find((p) => p.id === room.activePersonaId) ||
+          room.personas[0]
+        : undefined;
+
+    const tokens = estimateTokens(trimmed);
+    const msg: ChatMessage = {
+      id: makeId("msg"),
+      segmentId: room.activeSegmentId,
+      role: payload.role,
+      personaId: persona?.id,
+      personaName: persona?.name,
+      personaAvatar: persona?.avatar,
+      content: trimmed,
+      createdAt: now,
+      estimatedTokens: tokens,
+      meta: {
+        kind: "normal",
+        ...(payload.meta || {}),
+      },
+    };
+
+    if (room.archived) {
+      room.archived = false;
+      room.archivedAt = undefined;
+    }
+
+    this.storage.appendMessage(roomId, msg);
+    const activeSeg = this.requireActiveSegment(room);
+    activeSeg.messageCount += 1;
+    activeSeg.estimatedTokens += tokens;
+    if (payload.role !== "system") {
+      room.lastMessagePreview =
+        formatMessagePreview(msg, room.kind === "group" || room.personas.length > 1) ||
+        room.lastMessagePreview;
+    }
+    room.updatedAt = now;
+    this.storage.saveRoom(room);
+    return { message: msg, room };
+  }
+
+  getConfig(): KernelConfig {
+    return { ...this.config };
+  }
+
+  saveSquadRun(record: SquadDispatchRunRecord): void {
+    this.storage.saveSquadRun(record);
+  }
+
+  loadSquadRun(key: string): SquadDispatchRunRecord | null {
+    return this.storage.loadSquadRun(key);
+  }
+
+  listSquadRuns(limit = 50): SquadDispatchRunRecord[] {
+    return this.storage.listSquadRuns(limit);
+  }
+
+  findLatestSquadRunForRoom(roomId: string): SquadDispatchRunRecord | null {
+    return this.storage.findLatestSquadRunForRoom(roomId);
+  }
+
+  dispose(): void {
+    this.upstream.dispose();
+    this.storage.close();
+  }
+
+  private requireRoom(roomId: string): VirtualRoom {
+    const room = this.storage.loadRoom(roomId);
+    if (!room) throw new Error(`VirtualRoom not found: ${roomId}`);
+    return room;
+  }
+
+  private requireActiveSegment(room: VirtualRoom) {
+    const seg = room.segments.find((s) => s.segmentId === room.activeSegmentId);
+    if (!seg) throw new Error(`Active segment not found: ${room.activeSegmentId}`);
+    return seg;
+  }
+}

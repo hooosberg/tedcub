@@ -1,0 +1,137 @@
+import type { ChatMessage } from "../api";
+
+export interface ExtractedArtifact {
+  /** Path or /api/uploads/... URL used for preview & reveal */
+  path: string;
+  label: string;
+  ext: string;
+  source: "attachment" | "markdown-link" | "text-path" | "tool-step";
+}
+
+const KNOWN_FILE_EXTS = new Set([
+  ".md", ".markdown", ".mdx", ".html", ".htm",
+  ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".bmp", ".ico", ".avif",
+  ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".rtf",
+  ".json", ".jsonl", ".csv", ".tsv", ".txt", ".log", ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".sub",
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs",
+  ".py", ".rb", ".swift", ".go", ".rs", ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs", ".php",
+  ".sh", ".zsh", ".bash", ".sql", ".css", ".scss", ".less", ".xml", ".plist", ".yaml", ".yml", ".toml", ".ini", ".conf",
+  ".vue", ".svelte", ".astro", ".diff", ".patch",
+  ".zip", ".tar", ".gz", ".tgz", ".7z", ".rar", ".dmg", ".pkg",
+  ".mp4", ".mov", ".webm", ".m4v", ".mkv", ".avi", ".ogv",
+  ".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac",
+]);
+
+function getExt(p: string): string {
+  const clean = p.split(/[?#]/)[0];
+  const base = clean.split("/").pop() || "";
+  const idx = base.lastIndexOf(".");
+  if (idx <= 0 || idx === base.length - 1) return "";
+  return base.slice(idx).toLowerCase();
+}
+
+function getBaseName(p: string): string {
+  const clean = p.split(/[?#]/)[0].replace(/\/+$/, "");
+  return clean.split("/").pop() || clean;
+}
+
+export function isLikelyLocalFilePath(raw: string): boolean {
+  const s = raw.trim();
+  if (!s || s.length > 360) return false;
+  if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return false;
+  if (s.startsWith("file://")) return true;
+  if (s.startsWith("/api/uploads/")) return true;
+  if (s.startsWith("~/") || s.startsWith("/Users/") || s.startsWith("/tmp/") || s.startsWith("/private/tmp/") || s.startsWith("/var/")) {
+    const ext = getExt(s);
+    return Boolean(ext && KNOWN_FILE_EXTS.has(ext));
+  }
+  return false;
+}
+
+export function normalizeArtifactPath(raw: string): string {
+  let s = raw.trim().replace(/^["'`(<【「]+/, "").replace(/["'`)>】」。，,.;:]+$/, "");
+  if (s.startsWith("file://")) {
+    try {
+      s = decodeURIComponent(s.replace(/^file:\/\//, ""));
+    } catch {
+      s = s.replace(/^file:\/\//, "");
+    }
+  }
+  // Strip optional :line or #L12 suffix
+  s = s.replace(/#L\d+(-L\d+)?$/i, "").replace(/:\d+(:\d+)?$/, "");
+  return s.trim();
+}
+
+export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact[] {
+  const found: ExtractedArtifact[] = [];
+  const seen = new Set<string>();
+
+  const push = (rawPath: string, source: ExtractedArtifact["source"], labelOverride?: string) => {
+    const norm = normalizeArtifactPath(rawPath);
+    if (!norm) return;
+    const key = norm.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({
+      path: norm,
+      label: labelOverride || getBaseName(norm),
+      ext: getExt(norm),
+      source,
+    });
+  };
+
+  // 1. Message attachments
+  if (msg.attachments) {
+    for (const att of msg.attachments) {
+      if (att.url) {
+        push(att.url, "attachment", att.name);
+      }
+    }
+  }
+
+  const text = msg.content || "";
+
+  // 2. Markdown file:// links: [label](file:///path/to/file.md)
+  const fileLinkRe = /\[([^\]]+)\]\((file:\/\/[^)\s]+)\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = fileLinkRe.exec(text)) !== null) {
+    const norm = normalizeArtifactPath(m[2]);
+    if (norm) push(norm, "markdown-link", m[1] || getBaseName(norm));
+  }
+
+  // 3. Inline backtick paths or plain absolute paths (/Users/..., /tmp/..., ~/...)
+  const pathRe = /(?:`([^`\n]+)`|((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/)[^\s`"'()<>，。；：、！？\]】]+))/g;
+  while ((m = pathRe.exec(text)) !== null) {
+    const candidate = (m[1] || m[2] || "").trim();
+    const norm = normalizeArtifactPath(candidate);
+    if (isLikelyLocalFilePath(norm)) {
+      push(norm, "text-path");
+    }
+  }
+
+  // 4. Tool step details (e.g. write_file / edit_file / read_file output paths)
+  // Skip ephemeral OS scratch paths (/tmp/, /private/tmp/, /var/folders/) so transient CLI test files
+  // don't pollute the delivered artifact chips below chat bubbles.
+  if (msg.meta?.steps) {
+    for (const step of msg.meta.steps) {
+      if (step.kind !== "tool") continue;
+      const hay = `${step.detail || ""} ${step.outputPreview || ""}`;
+      const stepPathRe = /((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g;
+      while ((m = stepPathRe.exec(hay)) !== null) {
+        const norm = normalizeArtifactPath(m[1]);
+        if (
+          norm.startsWith("/tmp/") ||
+          norm.startsWith("/private/tmp/") ||
+          norm.startsWith("/var/folders/")
+        ) {
+          continue;
+        }
+        if (isLikelyLocalFilePath(norm)) {
+          push(norm, "tool-step");
+        }
+      }
+    }
+  }
+
+  return found;
+}

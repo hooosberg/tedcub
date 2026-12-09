@@ -1,0 +1,5959 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import { AlertTriangle, RotateCcw } from "lucide-react";
+import {
+  api,
+  type ApprovalDecision,
+  type ChatAttachment,
+  type ChatMessage,
+  type ExecutionStep,
+  type GroupOriginExcerpt,
+  type HealthInfo,
+  type InteractivePromptPayload,
+  type PendingApprovalRequest,
+  type Persona,
+  type SegmentResponse,
+  type SopHubSnapshot,
+  type TaskPlanStep,
+  type TrailEntry,
+  type TurnTrace,
+  type VirtualRoom,
+} from "./api";
+import { ActivityRail } from "./components/ActivityRail";
+import { ChatInfoSheet } from "./components/ChatInfoSheet";
+import { ChatStage } from "./components/ChatStage";
+import { ContactDetailStage } from "./components/ContactDetailStage";
+import { ContactsSidebar } from "./components/ContactsSidebar";
+import { DraftStage } from "./components/DraftStage";
+import type { LiveReviewState } from "./components/GroupReviewStage";
+import { HistorySearchDialog } from "./components/HistorySearchDialog";
+import { PersonaProfileModal } from "./components/PersonaProfileModal";
+import { ResizableDivider } from "./components/ResizableDivider";
+import {
+  RightPaneHost,
+  type RightPaneQuickPanelItem,
+  type SuggestedArtifactItem,
+} from "./components/RightPaneHost";
+import { SettingsWindow, type SettingsTabId } from "./components/SettingsWindow";
+import { Sidebar } from "./components/Sidebar";
+import { SummaryBatonDialog } from "./components/SummaryBatonDialog";
+import type { LiveTaskPlanState } from "./components/TaskPlanTray";
+import {
+  BUILTIN_UI_PLUGINS,
+  loadUiPluginStates,
+  saveUiPluginStates,
+  type UiPluginId,
+  type UiPluginStateMap,
+} from "./plugins";
+import { extractArtifactsFromMessage } from "./plugins/artifact-extractor";
+import {
+  CHAT_INFO_PLUGIN_ID,
+  CHAT_INFO_TAB_ID,
+  createArtifactTab,
+  createChatInfoTab,
+  loadRightPaneRecent,
+  recordRightPaneRecent,
+  removeRightPaneRecent,
+  type RightPaneRecentItem,
+  type RightPaneTab,
+} from "./plugins/right-pane-tabs";
+import {
+  abandonSquadFlow,
+  connectSquadBackendSync,
+  createSquadBoardTab,
+  executeShallowSquadDispatch,
+  extractSquadPlanFromMessage,
+  findLatestSquadRecordForRoom,
+  getActiveSquadGroupForRoom,
+  getAllSquadLiveFlows,
+  getPausedSquadRecordForRoom,
+  getSquadDispatchRecord,
+  getSquadLiveFlow,
+  isAutoConjuredHostPersona,
+  isEphemeralSquadPersona,
+  isShortExecuteConfirmation,
+  pauseSquadFlowForSteer,
+  recordSquadFollowUpForGroup,
+  resolveGroupLeadPersonaClient,
+  resumeSquadFlow,
+  SQUAD_BOARD_PLUGIN_ID,
+  SQUAD_BOARD_TAB_ID,
+  SquadBoardTab,
+  stopSquadFlowByRoom,
+  subscribeSquadLiveFlow,
+  subscribeSquadProgress,
+  type SquadDelegateSpec,
+  type SquadDispatchRunRecord,
+  type SquadLiveFlowSnapshot,
+  type SquadPlanSpec,
+  type SquadRemoveSpec,
+} from "./plugins/squad-board";
+import { useAppPreferences } from "./preferences";
+import {
+  buildRoomActivityStatusMap,
+  loadUnreadRoomStatuses,
+  saveUnreadRoomStatuses,
+  type LiveRoomTurnStatus,
+  type UnreadRoomStatus,
+} from "./utils/room-status";
+import {
+  DEFAULT_SETTINGS_SUB_TABS,
+  LEGACY_LAST_ROOM_STORAGE_KEY,
+  loadPersistedWorkspaceState,
+  savePersistedWorkspaceState,
+  type PersistedWorkspaceState,
+  type RailSectionId,
+  type SelectedContactRef,
+  type SettingsSubTabState,
+} from "./workspace-state";
+
+const DRAFT_TEXT_PREFIX = "chat_sop_draft_text_";
+const LAYOUT_STORAGE_KEY = "tedcub_layout_v2";
+const DISMISSED_PROMPTS_STORAGE_KEY = "tedcub_dismissed_prompts_v1";
+
+function isSystemSquadDispatchText(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return /^\[(主线派单|Task Dispatch)(?=[\s·:\]]|$)/i.test(raw.trim());
+}
+
+/**
+ * Reads an unsent composer draft while automatically purging any leaked internal
+ * `[主线派单 · ...]` / `[Task Dispatch · ...]` system dispatch prompt.
+ */
+function readCleanDraftStorage(key: string): string {
+  const val = readStorage(key);
+  if (isSystemSquadDispatchText(val)) {
+    writeStorage(key, "");
+    return "";
+  }
+  return val;
+}
+
+function loadDismissedPromptIds(): Record<string, boolean> {
+  if (typeof window === "undefined") return {};
+  try {
+    const raw = window.localStorage.getItem(DISMISSED_PROMPTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const id of parsed) {
+      if (typeof id === "string" && id.trim()) out[id] = true;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function saveDismissedPromptIds(map: Record<string, boolean>): void {
+  if (typeof window === "undefined") return;
+  try {
+    const ids = Object.keys(map).filter((k) => map[k]).slice(-60);
+    if (ids.length === 0) {
+      window.localStorage.removeItem(DISMISSED_PROMPTS_STORAGE_KEY);
+    } else {
+      window.localStorage.setItem(DISMISSED_PROMPTS_STORAGE_KEY, JSON.stringify(ids));
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+const PANE_ANIMATION_MS = 260;
+const RIGHT_PANE_HIBERNATE_MS = 60_000;
+
+type PaneMode = "left" | "right" | "expanded";
+
+const LAYOUT_LIMITS = {
+  RAIL_WIDTH: 76,
+  LEFT_MIN: 216,
+  LEFT_MAX: 420,
+  LEFT_DEFAULT: 320,
+  RIGHT_MIN: 280,
+  RIGHT_MAX: 960,
+  RIGHT_DEFAULT: 320,
+  CENTER_MIN: 340,
+} as const;
+
+interface PersistedLayout {
+  leftCollapsed: boolean;
+  leftWidth: number;
+  rightWidth: number;
+}
+
+function loadPersistedLayout(): PersistedLayout {
+  try {
+    const raw = window.localStorage.getItem(LAYOUT_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedLayout>;
+      const leftWidth =
+        typeof parsed.leftWidth === "number" && Number.isFinite(parsed.leftWidth)
+          ? Math.max(LAYOUT_LIMITS.LEFT_MIN, Math.min(LAYOUT_LIMITS.LEFT_MAX, Math.round(parsed.leftWidth)))
+          : LAYOUT_LIMITS.LEFT_DEFAULT;
+      const rightWidth =
+        typeof parsed.rightWidth === "number" && Number.isFinite(parsed.rightWidth)
+          ? Math.max(LAYOUT_LIMITS.RIGHT_MIN, Math.min(LAYOUT_LIMITS.RIGHT_MAX, Math.round(parsed.rightWidth)))
+          : LAYOUT_LIMITS.RIGHT_DEFAULT;
+      return {
+        leftCollapsed: Boolean(parsed.leftCollapsed),
+        leftWidth,
+        rightWidth,
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    leftCollapsed: false,
+    leftWidth: LAYOUT_LIMITS.LEFT_DEFAULT,
+    rightWidth: LAYOUT_LIMITS.RIGHT_DEFAULT,
+  };
+}
+
+function readStorage(key: string): string {
+  try {
+    return window.localStorage.getItem(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStorage(key: string, val: string): void {
+  try {
+    if (val) window.localStorage.setItem(key, val);
+    else window.localStorage.removeItem(key);
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
+export default function App() {
+  const { resolvedTheme, language } = useAppPreferences();
+
+  // Synchronously load the persisted workspace view snapshot so refreshes restore
+  // the exact last screen (New Chat, specific room/segment, Settings tab, overlays, right pane)
+  // without ever snapping back to a hardcoded room or flashing.
+  const initialWorkspaceRef = useRef<PersistedWorkspaceState | null | undefined>(undefined);
+  if (initialWorkspaceRef.current === undefined) {
+    initialWorkspaceRef.current = loadPersistedWorkspaceState();
+  }
+  const initialWorkspace = initialWorkspaceRef.current;
+
+  const [booting, setBooting] = useState<boolean>(true);
+  const workspaceHydratedRef = useRef<boolean>(false);
+  const userNavigatedDuringBootRef = useRef<boolean>(false);
+  const pendingProfilePersonaIdRef = useRef<string | null>(
+    initialWorkspace?.overlays.profilePersonaId ?? null,
+  );
+  const pendingSegmentRestoreRef = useRef<{
+    roomId: string;
+    segmentId: string;
+    segmentTopic?: string;
+    messageId?: string;
+  } | null>(
+    initialWorkspace?.stage.kind === "room" && initialWorkspace.stage.segmentId
+      ? {
+          roomId: initialWorkspace.stage.roomId,
+          segmentId: initialWorkspace.stage.segmentId,
+          segmentTopic: initialWorkspace.stage.segmentTopic,
+        }
+      : null,
+  );
+
+  const [health, setHealth] = useState<HealthInfo | null>(null);
+  const [hub, setHub] = useState<SopHubSnapshot | null>(null);
+  const [rooms, setRooms] = useState<VirtualRoom[]>([]);
+  const [personas, setPersonas] = useState<Persona[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string>(
+    initialWorkspace?.stage.kind === "room" ? initialWorkspace.stage.roomId : "",
+  );
+  const [draftMode, setDraftMode] = useState<boolean>(
+    initialWorkspace?.stage.kind === "draft",
+  );
+  const [activeRail, setActiveRail] = useState<RailSectionId>(
+    initialWorkspace?.rail ?? "chats",
+  );
+  const [selectedContact, setSelectedContact] = useState<SelectedContactRef | null>(
+    initialWorkspace?.selectedContact ?? null,
+  );
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState<boolean>(false);
+
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [oldestPrevSegId, setOldestPrevSegId] = useState<string | null>(null);
+  const [hasMoreOlderMessages, setHasMoreOlderMessages] = useState<boolean>(false);
+  const [olderCursor, setOlderCursor] = useState<{ beforeTs: number; beforeId: string | null } | null>(
+    null,
+  );
+  const [loadingOlderMessages, setLoadingOlderMessages] = useState<boolean>(false);
+  const [nextSegId, setNextSegId] = useState<string | null>(null);
+  const [viewingSegmentRoomId, setViewingSegmentRoomId] = useState<string | null>(null);
+  const [viewingSegmentId, setViewingSegmentId] = useState<string | null>(null);
+  const [viewingSegmentTopic, setViewingSegmentTopic] = useState<string | undefined>(undefined);
+
+  const [trails, setTrails] = useState<TrailEntry[]>([]);
+  const [traces, setTraces] = useState<TurnTrace[]>([]);
+
+  // Composer & live streaming state
+  const [inputText, setInputText] = useState<string>(() => {
+    if (initialWorkspace?.stage.kind === "draft") {
+      return readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`);
+    }
+    if (initialWorkspace?.stage.kind === "room" && initialWorkspace.stage.roomId) {
+      return readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${initialWorkspace.stage.roomId}`);
+    }
+    return "";
+  });
+  const [preferredSquadGroupId, setPreferredSquadGroupId] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [backgroundRunningRoomIds, setBackgroundRunningRoomIds] = useState<string[]>([]);
+  const [liveRoomTurnStatuses, setLiveRoomTurnStatuses] = useState<
+    Record<string, LiveRoomTurnStatus>
+  >({});
+  const [unreadRoomStatuses, setUnreadRoomStatuses] = useState<Record<string, UnreadRoomStatus>>(
+    () => loadUnreadRoomStatuses(),
+  );
+  const [streamingText, setStreamingText] = useState("");
+  const [streamingSteps, setStreamingSteps] = useState<ExecutionStep[]>([]);
+  const [liveTaskPlan, setLiveTaskPlan] = useState<LiveTaskPlanState | null>(null);
+  const [liveInteractivePrompt, setLiveInteractivePrompt] = useState<{
+    roomId: string;
+    prompt: InteractivePromptPayload;
+  } | null>(null);
+  const [dismissedPromptIds, setDismissedPromptIds] = useState<Record<string, boolean>>(() =>
+    loadDismissedPromptIds(),
+  );
+  const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRequest[]>([]);
+  const [streamingPersona, setStreamingPersona] = useState<Persona | null>(null);
+  const [streamingStartedAt, setStreamingStartedAt] = useState<number | null>(null);
+  const [draftNotices, setDraftNotices] = useState<string[]>([]);
+  const pendingRoomNoticesRef = useRef<Record<string, ChatMessage[]>>({});
+
+  // Per-room recent rewind info for one-click Undo banner (also preserves pre-rewind draft cleanly)
+  const [lastRewindByRoom, setLastRewindByRoom] = useState<
+    Record<
+      string,
+      {
+        rewindId: string;
+        removedCount: number;
+        mode?: "after" | "before";
+        restoredInputText?: string;
+        prevDraftText?: string;
+        prevAttachments?: ChatAttachment[];
+      }
+    >
+  >({});
+
+  // Inline Group Parallel Cross-Review (`@所有人`) state
+  const [reviewRunning, setReviewRunning] = useState(false);
+  const [liveReview, setLiveReview] = useState<LiveReviewState | null>(null);
+
+  // Unified Squad Pipeline Flow live snapshots (keyed by groupRoomId) & paused micro-control state
+  const [liveSquadFlowsByGroup, setLiveSquadFlowsByGroup] = useState<
+    Record<string, SquadLiveFlowSnapshot>
+  >({});
+  const [pausedSquadRecord, setPausedSquadRecord] = useState<SquadDispatchRunRecord | null>(null);
+
+  // Clean WeChat-style dialogs (restored from persisted workspace state on refresh)
+  const [profilePersona, setProfilePersona] = useState<Persona | null>(null);
+  const [showSummaryBaton, setShowSummaryBaton] = useState<boolean>(
+    Boolean(initialWorkspace?.stage.kind === "room" && initialWorkspace.overlays.summaryBaton),
+  );
+  const [showSettingsWindow, setShowSettingsWindow] = useState<boolean>(
+    Boolean(initialWorkspace?.settings.open),
+  );
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>(
+    initialWorkspace?.settings.tab ?? "general",
+  );
+  const [settingsSubTabs, setSettingsSubTabs] = useState<SettingsSubTabState>(
+    initialWorkspace?.settings.subTabs ?? DEFAULT_SETTINGS_SUB_TABS,
+  );
+  const [showSearch, setShowSearch] = useState<boolean>(
+    Boolean(initialWorkspace?.stage.kind === "room" && initialWorkspace.overlays.historySearch),
+  );
+  const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const flashHighlightMessage = useCallback((messageId: string) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedMessageId(messageId);
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMessageId((cur) => (cur === messageId ? null : cur));
+      highlightTimerRef.current = null;
+    }, 3200);
+  }, []);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<VirtualRoom | null>(null);
+  const [deleteRoomError, setDeleteRoomError] = useState<string | null>(null);
+  const [deletingRoom, setDeletingRoom] = useState<boolean>(false);
+  const [confirmRewind, setConfirmRewind] = useState<{
+    room: VirtualRoom;
+    msg: ChatMessage;
+    mode: "after" | "before";
+  } | null>(null);
+  const [rewinding, setRewinding] = useState<boolean>(false);
+  const [confirmDissolveGroup, setConfirmDissolveGroup] = useState<VirtualRoom | null>(null);
+  const [dissolvingGroup, setDissolvingGroup] = useState<boolean>(false);
+  const [confirmBatchDeleteRooms, setConfirmBatchDeleteRooms] = useState<{
+    rooms: VirtualRoom[];
+    onDone?: () => void;
+  } | null>(null);
+  const [batchDeletingRooms, setBatchDeletingRooms] = useState<boolean>(false);
+  const [confirmBatchCleanContacts, setConfirmBatchCleanContacts] = useState<{
+    rooms: VirtualRoom[];
+    personas: Persona[];
+    onDone?: () => void;
+  } | null>(null);
+  const [batchCleaningContacts, setBatchCleaningContacts] = useState<boolean>(false);
+
+  // Layer 1 UI Plugin states & Right-side Modular Tabbed Workspace Host
+  // (Seamlessly migrates legacy `overlays.infoSheet` into the unified RightPaneHost tab strip)
+  const legacyInfoOpen = Boolean(
+    initialWorkspace?.stage.kind === "room" && initialWorkspace.overlays.infoSheet,
+  );
+  const [uiPlugins, setUiPlugins] = useState<UiPluginStateMap>(() => loadUiPluginStates());
+  const [rightPaneOpen, setRightPaneOpen] = useState<boolean>(
+    Boolean(initialWorkspace?.rightPane.open || legacyInfoOpen),
+  );
+  const [rightPaneTabs, setRightPaneTabs] = useState<RightPaneTab[]>(() => {
+    const base = initialWorkspace?.rightPane.tabs ?? [];
+    if (legacyInfoOpen && !base.some((t) => t.id === CHAT_INFO_TAB_ID)) {
+      return [...base, createChatInfoTab()];
+    }
+    return base;
+  });
+  const [activeRightTabId, setActiveRightTabId] = useState<string | null>(() => {
+    if (legacyInfoOpen) return CHAT_INFO_TAB_ID;
+    return initialWorkspace?.rightPane.activeTabId ?? null;
+  });
+  const [rightPaneRecent, setRightPaneRecent] = useState<RightPaneRecentItem[]>(() =>
+    loadRightPaneRecent(),
+  );
+
+  // Layout Management (Resizable middle & right widths + 3-column Right Pane expand)
+  const initialLayoutRef = useRef<PersistedLayout | null>(null);
+  if (!initialLayoutRef.current) {
+    initialLayoutRef.current = loadPersistedLayout();
+  }
+  const [leftSidebarWidth, setLeftSidebarWidth] = useState<number>(
+    initialLayoutRef.current.leftWidth,
+  );
+  const [rightDrawerWidth, setRightDrawerWidth] = useState<number>(
+    initialLayoutRef.current.rightWidth,
+  );
+  const [rightDrawerExpanded, setRightDrawerExpanded] = useState<boolean>(
+    Boolean(initialWorkspace?.rightPane.open && initialWorkspace?.rightPane.expanded),
+  );
+  const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1280,
+  );
+  const unifiedCardRef = useRef<HTMLDivElement | null>(null);
+  const [cardWidth, setCardWidth] = useState<number>(0);
+  const dragStartWidthRef = useRef<number>(0);
+
+  // Right-side reader/file manager is a built-in core capability (always available, never disabled by plugin switches)
+  const canToggleRightPane = true;
+  const isPreviewOpen = Boolean(rightPaneOpen);
+  const hasSystemRightTab = useMemo(
+    () => rightPaneTabs.some((t) => t.id === CHAT_INFO_TAB_ID),
+    [rightPaneTabs],
+  );
+  const isRightExpanded = isPreviewOpen && (rightDrawerExpanded || viewportWidth < 680);
+  const targetPaneMode: PaneMode = !isPreviewOpen
+    ? "left"
+    : isRightExpanded
+      ? "expanded"
+      : "right";
+
+  // Pure-GPU 3-Layer Compositor Sliding State Machine (100% `transform: translate3d` + `opacity`):
+  // - Zero per-frame `width` / `margin` animations (runs on macOS CoreAnimation GPU thread at 60/120fps).
+  // - Pre-warms RightPaneHost silently after idle so even the very first open slides on Frame 1 (<16ms).
+  // - Keeps RightPaneHost warm off-screen (`visibility: hidden`) after closing for instant 0ms re-open.
+  // - Fullscreen expand/restore uses inverse-transform header pinning so tabs sweep smoothly right→left
+  //   with ZERO per-frame layout reflow and rock-solid pinned top-right controls.
+  const [rightPaneMounted, setRightPaneMounted] = useState<boolean>(() => isPreviewOpen);
+  const rightPaneMountedRef = useRef<boolean>(rightPaneMounted);
+  rightPaneMountedRef.current = rightPaneMounted;
+  const [visualPaneMode, setVisualPaneMode] = useState<PaneMode>(() => targetPaneMode);
+  const visualPaneModeRef = useRef<PaneMode>(visualPaneMode);
+  visualPaneModeRef.current = visualPaneMode;
+  const [rightFullWidth, setRightFullWidth] = useState<boolean>(() => targetPaneMode === "expanded");
+  const rightFullWidthRef = useRef<boolean>(rightFullWidth);
+  rightFullWidthRef.current = rightFullWidth;
+  const [centerWidthMode, setCenterWidthMode] = useState<"left" | "right">(() =>
+    targetPaneMode === "left" ? "left" : "right",
+  );
+  const [isPaneAnimating, setIsPaneAnimating] = useState<boolean>(false);
+  const [rightPaneBodyHibernated, setRightPaneBodyHibernated] = useState<boolean>(false);
+  const paneAnimTimerRef = useRef<number | null>(null);
+  const paneRaf1Ref = useRef<number | null>(null);
+  const panePrewarmTimerRef = useRef<number | null>(null);
+  const prevTargetPaneModeRef = useRef<PaneMode>(targetPaneMode);
+
+  // Idle memory guard: if Right Pane stays closed for 60s, hibernate heavy file previews (PDF/video/image/xlsx)
+  // while keeping the lightweight RightPaneHost shell warm for 0ms Frame-1 slide-in on next open.
+  useEffect(() => {
+    if (isPreviewOpen) {
+      setRightPaneBodyHibernated(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setRightPaneBodyHibernated(true);
+    }, RIGHT_PANE_HIBERNATE_MS);
+    return () => window.clearTimeout(timer);
+  }, [isPreviewOpen]);
+
+  // Idle pre-warm: mount RightPaneHost quietly off-screen 600ms after boot so even the 1st click is 0ms instant
+  useEffect(() => {
+    if (rightPaneMounted) return;
+    panePrewarmTimerRef.current = window.setTimeout(() => {
+      panePrewarmTimerRef.current = null;
+      setRightPaneMounted(true);
+    }, 600);
+    return () => {
+      if (panePrewarmTimerRef.current !== null) {
+        window.clearTimeout(panePrewarmTimerRef.current);
+        panePrewarmTimerRef.current = null;
+      }
+    };
+  }, [rightPaneMounted]);
+
+  useEffect(() => {
+    if (prevTargetPaneModeRef.current === targetPaneMode) return;
+    const fromMode = visualPaneModeRef.current;
+    prevTargetPaneModeRef.current = targetPaneMode;
+
+    if (paneAnimTimerRef.current !== null) {
+      window.clearTimeout(paneAnimTimerRef.current);
+      paneAnimTimerRef.current = null;
+    }
+    if (paneRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(paneRaf1Ref.current);
+      paneRaf1Ref.current = null;
+    }
+
+    const scheduleSettle = (nextMode: PaneMode) => {
+      paneAnimTimerRef.current = window.setTimeout(() => {
+        paneAnimTimerRef.current = null;
+        setIsPaneAnimating(false);
+        setRightFullWidth(nextMode === "expanded");
+        setCenterWidthMode(nextMode === "left" ? "left" : "right");
+      }, PANE_ANIMATION_MS + 30);
+    };
+
+    const launchWithPreFrame = (setupPreFrame: () => void, nextMode: PaneMode) => {
+      setupPreFrame();
+      let started = false;
+      const startSlide = () => {
+        if (started) return;
+        started = true;
+        if (paneRaf1Ref.current !== null) {
+          window.cancelAnimationFrame(paneRaf1Ref.current);
+          paneRaf1Ref.current = null;
+        }
+        if (paneAnimTimerRef.current !== null) {
+          window.clearTimeout(paneAnimTimerRef.current);
+          paneAnimTimerRef.current = null;
+        }
+        setIsPaneAnimating(true);
+        setVisualPaneMode(nextMode);
+        scheduleSettle(nextMode);
+      };
+      paneRaf1Ref.current = window.requestAnimationFrame(() => {
+        paneRaf1Ref.current = window.requestAnimationFrame(startSlide);
+      });
+      paneAnimTimerRef.current = window.setTimeout(startSlide, 36);
+    };
+
+    // Case 1: Opening Right before idle pre-warm finished
+    if (targetPaneMode !== "left" && !rightPaneMountedRef.current) {
+      launchWithPreFrame(() => {
+        setRightPaneMounted(true);
+        if (targetPaneMode === "expanded") {
+          setRightFullWidth(true);
+        }
+      }, targetPaneMode);
+      return;
+    }
+
+    // Case 2: Expanding Right from split ("right" -> "expanded")
+    // Pre-commit Right at full card width shifted +C (visually pixel-identical), then pure-GPU slide to 0!
+    if (targetPaneMode === "expanded" && !rightFullWidthRef.current) {
+      launchWithPreFrame(() => {
+        setIsPaneAnimating(false);
+        setRightFullWidth(true);
+      }, "expanded");
+      return;
+    }
+
+    // Case 3: Immediate Frame-1 GPU slide (<16ms):
+    // - left -> right (pre-warmed!)
+    // - right -> left
+    // - expanded -> right (keeps rightFullWidth=true during slide, settles to R on end!)
+    // - expanded -> left (keeps rightFullWidth=true during slide, settles to R on end!)
+    if (targetPaneMode === "right" && fromMode === "left") {
+      // If user manually dragged Right narrower than Left, pre-expand Center once so no gap appears
+      if (rightDrawerWidth < leftSidebarWidth) {
+        setCenterWidthMode("right");
+      }
+    } else if (targetPaneMode === "left" && fromMode !== "left") {
+      if (leftSidebarWidth < rightDrawerWidth) {
+        setCenterWidthMode("left");
+      }
+    }
+    setIsPaneAnimating(true);
+    setVisualPaneMode(targetPaneMode);
+    scheduleSettle(targetPaneMode);
+  }, [targetPaneMode, leftSidebarWidth, rightDrawerWidth]);
+
+  useEffect(() => {
+    return () => {
+      if (paneAnimTimerRef.current !== null) window.clearTimeout(paneAnimTimerRef.current);
+      if (paneRaf1Ref.current !== null) window.cancelAnimationFrame(paneRaf1Ref.current);
+      if (panePrewarmTimerRef.current !== null) window.clearTimeout(panePrewarmTimerRef.current);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const el = unifiedCardRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const next = Math.round(el.clientWidth);
+      if (next > 0) {
+        setCardWidth((prev) => (prev === next ? prev : next));
+      }
+    };
+    syncWidth();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const entry = entries[0];
+      const next = Math.round(entry ? entry.contentRect.width : el.clientWidth);
+      if (next > 0) {
+        setCardWidth((prev) => (prev === next ? prev : next));
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const isChatInfoOpen = Boolean(
+    isPreviewOpen &&
+      hasSystemRightTab &&
+      activeRightTabId === CHAT_INFO_TAB_ID,
+  );
+  const isSquadBoardOpen = Boolean(
+    isPreviewOpen &&
+      rightPaneTabs.some((t) => t.id === SQUAD_BOARD_TAB_ID) &&
+      activeRightTabId === SQUAD_BOARD_TAB_ID,
+  );
+
+  useEffect(() => {
+    const onWinResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onWinResize);
+    return () => window.removeEventListener("resize", onWinResize);
+  }, []);
+
+  // Suppress browser/WKWebView context menu ("Reload / Inspect Element") across the app UI,
+  // while keeping the native OS menu whenever the user selects text or right-clicks inside an editable input.
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isEditable = Boolean(
+        target &&
+          (target.tagName === "INPUT" ||
+            target.tagName === "TEXTAREA" ||
+            target.isContentEditable ||
+            target.closest("input, textarea, [contenteditable='true']")),
+      );
+      const hasSelection = Boolean(window.getSelection()?.toString().trim());
+      if (!isEditable && !hasSelection) {
+        e.preventDefault();
+      }
+    };
+    window.addEventListener("contextmenu", onContextMenu);
+    return () => window.removeEventListener("contextmenu", onContextMenu);
+  }, []);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        LAYOUT_STORAGE_KEY,
+        JSON.stringify({
+          leftCollapsed: false,
+          leftWidth: leftSidebarWidth,
+          rightWidth: rightDrawerWidth,
+        } satisfies PersistedLayout),
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }, [leftSidebarWidth, rightDrawerWidth]);
+
+  // Two-column mutual-exclusion widths: Left only shares the unified card with Center,
+  // and Right only shares the unified card with Center — maximizing breathing room for both!
+  const hasDesktopLeft = viewportWidth >= 768;
+  const effectiveCardWidth = useMemo(() => {
+    if (cardWidth > 0) return cardWidth;
+    return Math.max(
+      320,
+      hasDesktopLeft
+        ? viewportWidth - LAYOUT_LIMITS.RAIL_WIDTH - 10
+        : viewportWidth - 2,
+    );
+  }, [cardWidth, hasDesktopLeft, viewportWidth]);
+
+  const effectiveLeftWidth = useMemo(() => {
+    const maxByCard = Math.max(
+      LAYOUT_LIMITS.LEFT_MIN,
+      effectiveCardWidth - LAYOUT_LIMITS.CENTER_MIN,
+    );
+    return Math.round(
+      Math.max(
+        LAYOUT_LIMITS.LEFT_MIN,
+        Math.min(LAYOUT_LIMITS.LEFT_MAX, maxByCard, leftSidebarWidth),
+      ),
+    );
+  }, [effectiveCardWidth, leftSidebarWidth]);
+
+  const effectiveRightWidth = useMemo(() => {
+    if (viewportWidth < 680) return effectiveCardWidth;
+    const maxByCard = Math.max(
+      LAYOUT_LIMITS.RIGHT_MIN,
+      effectiveCardWidth - LAYOUT_LIMITS.CENTER_MIN,
+    );
+    return Math.round(
+      Math.max(
+        LAYOUT_LIMITS.RIGHT_MIN,
+        Math.min(LAYOUT_LIMITS.RIGHT_MAX, maxByCard, rightDrawerWidth),
+      ),
+    );
+  }, [viewportWidth, effectiveCardWidth, rightDrawerWidth]);
+
+  const clampLeftWidth = useCallback(
+    (candidate: number, cw = effectiveCardWidth) => {
+      const maxByCard = Math.max(LAYOUT_LIMITS.LEFT_MIN, cw - LAYOUT_LIMITS.CENTER_MIN);
+      return Math.round(
+        Math.max(LAYOUT_LIMITS.LEFT_MIN, Math.min(LAYOUT_LIMITS.LEFT_MAX, maxByCard, candidate)),
+      );
+    },
+    [effectiveCardWidth],
+  );
+
+  const clampRightWidth = useCallback(
+    (candidate: number, cw = effectiveCardWidth) => {
+      const maxByCard = Math.max(LAYOUT_LIMITS.RIGHT_MIN, cw - LAYOUT_LIMITS.CENTER_MIN);
+      return Math.round(
+        Math.max(LAYOUT_LIMITS.RIGHT_MIN, Math.min(LAYOUT_LIMITS.RIGHT_MAX, maxByCard, candidate)),
+      );
+    },
+    [effectiveCardWidth],
+  );
+
+  const handleCollapseRightPane = useCallback(() => {
+    setRightPaneOpen(false);
+    setRightDrawerExpanded(false);
+  }, []);
+
+  const handleToggleUiPlugin = useCallback((id: UiPluginId) => {
+    setUiPlugins((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      saveUiPluginStates(next);
+      if (!next[id] && id === "squad-board") {
+        setRightPaneTabs((prevTabs) => {
+          const remaining = prevTabs.filter((t) => t.pluginId !== id);
+          if (remaining.length === 0) {
+            setActiveRightTabId(null);
+            setRightPaneOpen(false);
+            setRightDrawerExpanded(false);
+          } else {
+            setActiveRightTabId((curr) =>
+              remaining.some((t) => t.id === curr) ? curr : remaining[0].id,
+            );
+          }
+          return remaining;
+        });
+      }
+      return next;
+    });
+  }, []);
+
+  const handleOpenArtifact = useCallback((filePath: string, label?: string) => {
+    const clean = filePath.trim();
+    if (!clean) return;
+    const nextTab = createArtifactTab(clean, label);
+    setRightPaneTabs((prev) => {
+      const existing = prev.find((t) => t.id === nextTab.id);
+      if (existing) return prev;
+      return [...prev, nextTab];
+    });
+    setActiveRightTabId(nextTab.id);
+    setRightPaneRecent((prev) => recordRightPaneRecent(prev, nextTab));
+    setRightPaneOpen(true);
+  }, []);
+
+  const handleCloseRightTab = useCallback(
+    (tabId: string) => {
+      const idx = rightPaneTabs.findIndex((t) => t.id === tabId);
+      if (idx === -1) return;
+      const next = rightPaneTabs.filter((t) => t.id !== tabId);
+      setRightPaneTabs(next);
+      if (next.length === 0) {
+        setActiveRightTabId(null);
+        setRightPaneOpen(false);
+        setRightDrawerExpanded(false);
+      } else if (activeRightTabId === tabId) {
+        const fallback = next[Math.min(idx, next.length - 1)] || next[0];
+        setActiveRightTabId(fallback ? fallback.id : null);
+      }
+    },
+    [rightPaneTabs, activeRightTabId],
+  );
+
+  const handleRemoveRightRecent = useCallback((id: string) => {
+    setRightPaneRecent((prev) => removeRightPaneRecent(prev, id));
+  }, []);
+
+  const enabledUiPluginsCount = useMemo(
+    () => BUILTIN_UI_PLUGINS.filter((p) => uiPlugins[p.id]).length,
+    [uiPlugins],
+  );
+
+  const skipNextLoadRoomIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef<number>(0);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const activeStreamAbortRef = useRef<AbortController | null>(null);
+  const steerInterruptInProgressRef = useRef<boolean>(false);
+  const steerCancelledByStopRef = useRef<boolean>(false);
+  const reattachAbortRef = useRef<AbortController | null>(null);
+  const activeTurnRoomIdRef = useRef<string>("");
+  const activeTurnRunIdRef = useRef<string>("");
+  const stopFallbackTimerRef = useRef<number | null>(null);
+  const detachedStreamsRef = useRef<WeakSet<AbortController>>(new WeakSet());
+  const activeRoomIdRef = useRef<string>(activeRoomId);
+  activeRoomIdRef.current = activeRoomId;
+  const roomsRef = useRef<VirtualRoom[]>(rooms);
+  roomsRef.current = rooms;
+  const draftModeRef = useRef<boolean>(draftMode);
+  draftModeRef.current = draftMode;
+  const activeRailRef = useRef<RailSectionId>(activeRail);
+  activeRailRef.current = activeRail;
+  const nextSegIdRef = useRef<string | null>(nextSegId);
+  nextSegIdRef.current = nextSegId;
+  const liveRoomTurnStatusesRef = useRef<Record<string, LiveRoomTurnStatus>>(liveRoomTurnStatuses);
+  liveRoomTurnStatusesRef.current = liveRoomTurnStatuses;
+  const backgroundRunningRoomIdsRef = useRef<string[]>(backgroundRunningRoomIds);
+  backgroundRunningRoomIdsRef.current = backgroundRunningRoomIds;
+  const roomMessagesCacheRef = useRef<Map<string, SegmentResponse>>(new Map());
+  const liveRoomRunIdsRef = useRef<Record<string, string>>({});
+  const notifiedNoticeKeysRef = useRef<Set<string>>(new Set());
+
+  const createClientRunId = useCallback(
+    () => `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    [],
+  );
+
+  const clearUnreadRoomStatus = useCallback((roomId: string) => {
+    if (!roomId) return;
+    setUnreadRoomStatuses((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      saveUnreadRoomStatuses(next);
+      return next;
+    });
+  }, []);
+
+  const markUnreadRoomStatus = useCallback((roomId: string, status: UnreadRoomStatus) => {
+    if (!roomId) return;
+    setUnreadRoomStatuses((prev) => {
+      if (prev[roomId] === status) return prev;
+      const next = { ...prev, [roomId]: status };
+      saveUnreadRoomStatuses(next);
+      return next;
+    });
+  }, []);
+
+  const clearLiveRoomTurnStatus = useCallback((roomId: string) => {
+    if (!roomId) return;
+    setLiveRoomTurnStatuses((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setBackgroundRunningRoomIds((prev) =>
+      prev.includes(roomId) ? prev.filter((id) => id !== roomId) : prev,
+    );
+  }, []);
+
+  const clearStopFallbackTimer = useCallback(() => {
+    if (stopFallbackTimerRef.current !== null) {
+      window.clearTimeout(stopFallbackTimerRef.current);
+      stopFallbackTimerRef.current = null;
+    }
+  }, []);
+
+  const selectedRoom = useMemo(
+    () => rooms.find((r) => r.id === activeRoomId) || null,
+    [rooms, activeRoomId],
+  );
+
+  const pickFirstVisibleRoom = useCallback((allRooms: VirtualRoom[], excludeId?: string) => {
+    const activeGroups = allRooms.filter((r) => r.kind === "group" && !r.archived);
+    const groupIds = new Set(activeGroups.map((r) => r.id));
+    const activeGroupMemberIds = new Set<string>();
+    for (const g of activeGroups) {
+      for (const p of g.personas) activeGroupMemberIds.add(p.id);
+    }
+    return (
+      allRooms.find((r) => {
+        if (r.id === excludeId || r.archived) return false;
+        if (r.kind === "direct" && r.parentGroupId && groupIds.has(r.parentGroupId)) return false;
+        if (r.kind === "direct") {
+          const primary = r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
+          const isBackgroundGroupRole =
+            Boolean(primary) &&
+            (primary!.id.startsWith("persona_host_") ||
+              (primary!.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+          if (isBackgroundGroupRole && primary!.inContacts !== true) {
+            if (activeGroupMemberIds.has(primary!.id) || !r.userInitiatedDirect) {
+              return false;
+            }
+          }
+        }
+        return true;
+      }) || null
+    );
+  }, []);
+
+  const refreshAll = useCallback(async () => {
+    const [h, r, t, hubRes, trRes] = await Promise.all([
+      api.health(),
+      api.listRooms(),
+      api.listTrails(),
+      api.getHub(),
+      api.listTraces(),
+    ]);
+    setHealth(h);
+    setHub(hubRes.hub);
+    setRooms(r.rooms);
+    setPersonas(r.personas);
+    setTrails(t.trails);
+    setTraces(trRes.traces);
+    return { rooms: r.rooms, personas: r.personas };
+  }, []);
+
+  const refreshSopStatus = useCallback(async () => {
+    try {
+      const [h, hubRes] = await Promise.all([api.health(), api.getHub()]);
+      setHealth(h);
+      setHub(hubRes.hub);
+    } catch {
+      // ignore transient refresh failure
+    }
+  }, []);
+
+  const handleLoadSettingsTabData = useCallback(
+    (tab: SettingsTabId) => {
+      if (tab === "sop" || tab === "trails" || tab === "auth") {
+        void refreshSopStatus();
+      } else if (tab === "diag") {
+        api
+          .listTraces()
+          .then((r) => setTraces(r.traces))
+          .catch(() => {});
+      }
+    },
+    [refreshSopStatus],
+  );
+
+  const openSettingsWindow = useCallback(
+    (tab: SettingsTabId = "general") => {
+      setSettingsTab(tab);
+      setShowSettingsWindow(true);
+      handleLoadSettingsTabData(tab);
+    },
+    [handleLoadSettingsTabData],
+  );
+
+  const appendSystemNotice = useCallback(
+    (content: string, roomId?: string, dedupKey?: string) => {
+      const clean = content.trim();
+      if (!clean) return;
+      if (dedupKey) {
+        if (notifiedNoticeKeysRef.current.has(dedupKey)) return;
+        notifiedNoticeKeysRef.current.add(dedupKey);
+        if (notifiedNoticeKeysRef.current.size > 120) {
+          const oldest = notifiedNoticeKeysRef.current.values().next().value;
+          if (oldest) notifiedNoticeKeysRef.current.delete(oldest);
+        }
+      }
+      const targetRoomId = roomId ?? (draftModeRef.current ? "" : activeRoomIdRef.current);
+      if (!targetRoomId) {
+        setDraftNotices((prev) =>
+          prev[prev.length - 1] === clean ? prev : [...prev.slice(-2), clean],
+        );
+        return;
+      }
+      const existing = pendingRoomNoticesRef.current[targetRoomId] || [];
+      const lastPending = existing[existing.length - 1];
+      if (
+        lastPending &&
+        lastPending.content === clean &&
+        Date.now() - Date.parse(lastPending.createdAt) < 3_000
+      ) {
+        return;
+      }
+      const noticeMsg: ChatMessage = {
+        id: `notice_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        segmentId: "seg_notice",
+        role: "system",
+        content: clean,
+        createdAt: new Date().toISOString(),
+        estimatedTokens: 0,
+        meta: { kind: "client_notice" },
+      };
+      pendingRoomNoticesRef.current[targetRoomId] = [...existing.slice(-2), noticeMsg];
+      if (!draftModeRef.current && activeRoomIdRef.current === targetRoomId) {
+        setMessages((prev) => [...prev, noticeMsg]);
+      }
+    },
+    [],
+  );
+
+  const handleQuickSelectModel = useCallback(
+    async (modelId: string) => {
+      if (!health) return;
+      try {
+        const res = await api.updateLlmConfig({
+          mode: health.llm.mode,
+          model: modelId,
+        });
+        setHealth((prev) =>
+          prev ? { ...prev, llm: res.llm, providers: res.providers ?? prev.providers } : prev,
+        );
+      } catch (err) {
+        appendSystemNotice(`切换模型失败：${(err as Error).message}`);
+      }
+    },
+    [health, appendSystemNotice],
+  );
+
+  const invalidateRoomMessagesCache = useCallback((roomId?: string | null) => {
+    if (!roomId) return;
+    roomMessagesCacheRef.current.delete(roomId);
+  }, []);
+
+  const cacheRoomSegmentWindow = useCallback((roomId: string, seg: SegmentResponse) => {
+    if (seg.nextSegmentId) return;
+    const cache = roomMessagesCacheRef.current;
+    cache.delete(roomId);
+    cache.set(roomId, seg);
+    if (cache.size > 24) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey) cache.delete(oldestKey);
+    }
+  }, []);
+
+  const syncSegmentPaginationState = useCallback(
+    (roomId: string, seg: SegmentResponse, topicSummary?: string) => {
+      const isHistoricalSegment = Boolean(seg.nextSegmentId);
+      setViewingSegmentRoomId(roomId);
+      setOldestPrevSegId(seg.previousSegmentId);
+      setHasMoreOlderMessages(Boolean(seg.hasMoreOlder));
+      setOlderCursor(
+        seg.hasMoreOlder && seg.nextBeforeTs != null
+          ? { beforeTs: seg.nextBeforeTs, beforeId: seg.nextBeforeId ?? null }
+          : null,
+      );
+      setNextSegId(seg.nextSegmentId);
+      setViewingSegmentId(isHistoricalSegment ? seg.segmentId : null);
+      setViewingSegmentTopic(isHistoricalSegment ? topicSummary : undefined);
+    },
+    [],
+  );
+
+  const clearLastRewindForRoom = useCallback((roomId?: string | null) => {
+    if (!roomId) return;
+    setLastRewindByRoom((prev) => {
+      if (!prev[roomId]) return prev;
+      const copy = { ...prev };
+      delete copy[roomId];
+      return copy;
+    });
+  }, []);
+
+  const loadRoomMessages = useCallback(
+    async (
+      roomId: string,
+      segmentId?: string,
+      topicSummary?: string,
+    ): Promise<SegmentResponse | null> => {
+      const seq = ++loadSeqRef.current;
+
+      const applySegment = (seg: SegmentResponse, skipIfSame = false) => {
+        // Guard against background room refreshes overwriting a different currently-viewed room
+        if (draftModeRef.current || activeRoomIdRef.current !== roomId) {
+          return;
+        }
+        const pendingNotices = !segmentId ? pendingRoomNoticesRef.current[roomId] || [] : [];
+        const baseList =
+          pendingNotices.length > 0 ? [...seg.messages, ...pendingNotices] : seg.messages;
+        setMessages((prev) => {
+          // Preserve any in-flight optimistic user bubble if server segment doesn't contain it yet
+          let nextList = baseList;
+          if (!segmentId && activeTurnRoomIdRef.current === roomId) {
+            const optimisticUsers = prev.filter(
+              (m) =>
+                m.role === "user" &&
+                (m.id.startsWith("temp_") || m.id.startsWith("reattach_temp_")),
+            );
+            if (optimisticUsers.length > 0) {
+              const tailServerTexts = new Set(
+                baseList
+                  .slice(-4)
+                  .filter((m) => m.role === "user")
+                  .map((m) => m.content.trim()),
+              );
+              const missingOptimistic = optimisticUsers.filter(
+                (opt) => !tailServerTexts.has(opt.content.trim()),
+              );
+              if (missingOptimistic.length > 0) {
+                nextList = [...baseList, ...missingOptimistic];
+              }
+            }
+          }
+          if (
+            skipIfSame &&
+            prev.length === nextList.length &&
+            prev.every(
+              (m, i) =>
+                m.id === nextList[i]?.id &&
+                m.content === nextList[i]?.content &&
+                m.createdAt === nextList[i]?.createdAt &&
+                m.meta?.aborted === nextList[i]?.meta?.aborted,
+            )
+          ) {
+            return prev;
+          }
+          return nextList;
+        });
+        syncSegmentPaginationState(roomId, seg, topicSummary);
+      };
+
+      // Instant 0ms hydration from in-memory LRU cache when switching back to a visited room
+      let hydratedFromCache = false;
+      if (!segmentId) {
+        const cached = roomMessagesCacheRef.current.get(roomId);
+        if (cached) {
+          hydratedFromCache = true;
+          applySegment(cached, false);
+        }
+      }
+
+      const seg = await api.getMessages(roomId, segmentId, { limit: 50 });
+      if (!segmentId) {
+        cacheRoomSegmentWindow(roomId, seg);
+      }
+      if (seq !== loadSeqRef.current) return null;
+      applySegment(seg, hydratedFromCache);
+      return seg;
+    },
+    [cacheRoomSegmentWindow, syncSegmentPaginationState],
+  );
+
+  // Connect global backend-authoritative Squad Pipeline SSE (100% refresh-decoupled)
+  useEffect(() => {
+    return connectSquadBackendSync({
+      onHydrated: ({ liveFlows }) => {
+        setLiveSquadFlowsByGroup(liveFlows);
+        const rid = draftModeRef.current ? "" : activeRoomIdRef.current;
+        setPausedSquadRecord(rid ? getPausedSquadRecordForRoom(rid) : null);
+      },
+      onRoomUpdated: (updatedRoom) => {
+        setRooms((prev) =>
+          prev.some((r) => r.id === updatedRoom.id)
+            ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+            : [updatedRoom, ...prev],
+        );
+      },
+      onGroupMessagesUpdated: (groupRoomId) => {
+        invalidateRoomMessagesCache(groupRoomId);
+        if (
+          activeRailRef.current === "chats" &&
+          !draftModeRef.current &&
+          activeRoomIdRef.current === groupRoomId &&
+          !nextSegIdRef.current
+        ) {
+          void loadRoomMessages(groupRoomId).catch(() => {});
+        }
+      },
+      onNotice: (message, roomId) => {
+        appendSystemNotice(message, roomId);
+      },
+    });
+  }, [invalidateRoomMessagesCache, loadRoomMessages, appendSystemNotice]);
+
+  // Sync unified squad pipeline live snapshots & paused micro-control state
+  useEffect(() => {
+    const syncPausedForCurrent = () => {
+      const rid = draftModeRef.current ? "" : activeRoomIdRef.current;
+      setPausedSquadRecord(rid ? getPausedSquadRecordForRoom(rid) : null);
+    };
+
+    syncPausedForCurrent();
+    const allLive = getAllSquadLiveFlows();
+    if (Object.keys(allLive).length > 0) {
+      setLiveSquadFlowsByGroup((prev) => ({ ...prev, ...allLive }));
+    }
+    if (!draftMode && activeRoomId) {
+      const existingLive = getSquadLiveFlow(activeRoomId);
+      if (existingLive) {
+        setLiveSquadFlowsByGroup((prev) => ({ ...prev, [activeRoomId]: existingLive }));
+      }
+    }
+
+    const unsubLive = subscribeSquadLiveFlow(({ groupRoomId, snapshot }) => {
+      setLiveSquadFlowsByGroup((prev) => {
+        if (!snapshot) {
+          if (!(groupRoomId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[groupRoomId];
+          return copy;
+        }
+        return { ...prev, [groupRoomId]: snapshot };
+      });
+    });
+
+    const unsubProgress = subscribeSquadProgress(() => {
+      syncPausedForCurrent();
+    });
+
+    return () => {
+      unsubLive();
+      unsubProgress();
+    };
+  }, [activeRoomId, draftMode]);
+
+  useEffect(() => {
+    Promise.all([
+      refreshAll(),
+      api.listActiveTurns().catch(() => ({ runningRoomIds: [], statuses: [] })),
+    ])
+      .then(([{ rooms: loadedRooms, personas: loadedPersonas }, activeTurns]) => {
+        setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
+        if (activeTurns.statuses && activeTurns.statuses.length > 0) {
+          const initialLive: Record<string, LiveRoomTurnStatus> = {};
+          for (const item of activeTurns.statuses) {
+            initialLive[item.roomId] =
+              item.status === "waiting_approval" ? "waiting_approval" : "typing";
+            if (item.runId) {
+              liveRoomRunIdsRef.current[item.roomId] = item.runId;
+            }
+          }
+          setLiveRoomTurnStatuses(initialLive);
+        }
+        const persisted = initialWorkspaceRef.current;
+
+        // Restore persona profile modal if it was open before refresh
+        const pendingPersonaId = pendingProfilePersonaIdRef.current;
+        pendingProfilePersonaIdRef.current = null;
+        if (pendingPersonaId) {
+          const matchedPersona = loadedPersonas.find((p) => p.id === pendingPersonaId) || null;
+          setProfilePersona(matchedPersona);
+        }
+
+        // If the user already manually navigated while initial boot was in flight, respect their action
+        if (!userNavigatedDuringBootRef.current) {
+          const runningRoom =
+            activeTurns.runningRoomIds.length > 0
+              ? loadedRooms.find((r) => r.id === activeTurns.runningRoomIds[0] && !r.archived)
+              : null;
+
+          if (persisted) {
+            if (persisted.stage.kind === "draft") {
+              setDraftMode(true);
+              setActiveRoomId("");
+              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+              setShowSummaryBaton(false);
+              setShowSearch(false);
+            } else {
+              const savedRoomId = persisted.stage.roomId;
+              const savedRoom = loadedRooms.find(
+                (r) => r.id === savedRoomId && !r.archived,
+              );
+              if (savedRoom) {
+                setActiveRoomId(savedRoom.id);
+                setDraftMode(false);
+                setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${savedRoom.id}`));
+              } else {
+                // Saved room was deleted/archived externally — fall back cleanly
+                pendingSegmentRestoreRef.current = null;
+                setShowSummaryBaton(false);
+                setShowSearch(false);
+                const fallback = runningRoom || pickFirstVisibleRoom(loadedRooms);
+                if (fallback) {
+                  setActiveRoomId(fallback.id);
+                  setDraftMode(false);
+                  setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${fallback.id}`));
+                } else {
+                  setActiveRoomId("");
+                  setDraftMode(true);
+                  setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+                }
+              }
+            }
+          } else {
+            // First boot (or migration from legacy last-room storage key)
+            const legacyRoomId = readStorage(LEGACY_LAST_ROOM_STORAGE_KEY);
+            const legacyRoom = legacyRoomId
+              ? loadedRooms.find((r) => r.id === legacyRoomId && !r.archived)
+              : null;
+            const target = legacyRoom || runningRoom || pickFirstVisibleRoom(loadedRooms);
+            if (target) {
+              setActiveRoomId(target.id);
+              setDraftMode(false);
+              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${target.id}`));
+            } else {
+              setActiveRoomId("");
+              setDraftMode(true);
+              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+            }
+          }
+        }
+
+        workspaceHydratedRef.current = true;
+        setBooting(false);
+      })
+      .catch((err) => {
+        console.error(err);
+        workspaceHydratedRef.current = true;
+        setBooting(false);
+      });
+  }, [refreshAll, pickFirstVisibleRoom]);
+
+  // Global real-time room turn status state machine subscription (zero-polling SSE)
+  useEffect(() => {
+    return api.subscribeGlobalTurnEvents({
+      onSnapshot: ({ runningRoomIds, statuses }) => {
+        setBackgroundRunningRoomIds(runningRoomIds);
+        const next: Record<string, LiveRoomTurnStatus> = {};
+        const nextRunIds: Record<string, string> = {};
+        for (const id of runningRoomIds) {
+          next[id] = "typing";
+        }
+        for (const item of statuses) {
+          next[item.roomId] =
+            item.status === "waiting_approval" ? "waiting_approval" : "typing";
+          if (item.runId) {
+            nextRunIds[item.roomId] = item.runId;
+          }
+        }
+        // Reconcile any room that finished while SSE was temporarily disconnected
+        // (computed outside setState updater to keep StrictMode pure).
+        const prev = liveRoomTurnStatusesRef.current;
+        const finishedWhileAway: string[] = [];
+        const finishedViewingRooms: string[] = [];
+        for (const prevRoomId of Object.keys(prev)) {
+          if (!(prevRoomId in next)) {
+            const isViewing =
+              activeRailRef.current === "chats" &&
+              !draftModeRef.current &&
+              activeRoomIdRef.current === prevRoomId;
+            if (!isViewing) {
+              finishedWhileAway.push(prevRoomId);
+            } else if (
+              !nextSegIdRef.current &&
+              (activeTurnRoomIdRef.current !== prevRoomId || !activeStreamAbortRef.current)
+            ) {
+              finishedViewingRooms.push(prevRoomId);
+            }
+          }
+        }
+        liveRoomTurnStatusesRef.current = next;
+        liveRoomRunIdsRef.current = nextRunIds;
+        setLiveRoomTurnStatuses(next);
+        if (finishedWhileAway.length > 0 || finishedViewingRooms.length > 0) {
+          for (const rid of finishedWhileAway) {
+            markUnreadRoomStatus(rid, "awaiting_reply");
+          }
+          for (const rid of finishedViewingRooms) {
+            void loadRoomMessages(rid).catch(() => {});
+          }
+          api
+            .listRooms()
+            .then((res) => setRooms(res.rooms))
+            .catch(() => {});
+        }
+      },
+      onStatus: (ev) => {
+        if (ev.room) {
+          const updatedRoom = ev.room;
+          setRooms((prev) =>
+            prev.some((r) => r.id === updatedRoom.id)
+              ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+              : [updatedRoom, ...prev],
+          );
+          if (updatedRoom.personas.length > 0) {
+            setPersonas((prev) => {
+              const byId = new Map(prev.map((p) => [p.id, p]));
+              for (const p of updatedRoom.personas) byId.set(p.id, p);
+              return Array.from(byId.values());
+            });
+          }
+        }
+
+        const isViewingNow =
+          activeRailRef.current === "chats" &&
+          !draftModeRef.current &&
+          activeRoomIdRef.current === ev.roomId;
+
+        if (ev.status === "running" || ev.status === "waiting_approval") {
+          if (ev.runId) {
+            liveRoomRunIdsRef.current[ev.roomId] = ev.runId;
+          }
+          const liveState: LiveRoomTurnStatus =
+            ev.status === "waiting_approval" ? "waiting_approval" : "typing";
+          setLiveRoomTurnStatuses((prev) =>
+            prev[ev.roomId] === liveState ? prev : { ...prev, [ev.roomId]: liveState },
+          );
+          setBackgroundRunningRoomIds((prev) =>
+            prev.includes(ev.roomId) ? prev : [...prev, ev.roomId],
+          );
+          clearUnreadRoomStatus(ev.roomId);
+          return;
+        }
+
+        // Ignore stale terminal events from a superseded earlier run in the same room
+        const latestRunId = liveRoomRunIdsRef.current[ev.roomId];
+        if (latestRunId && ev.runId && latestRunId !== ev.runId) {
+          return;
+        }
+        delete liveRoomRunIdsRef.current[ev.roomId];
+
+        // Terminal status: completed / aborted / error
+        clearLiveRoomTurnStatus(ev.roomId);
+
+        const hasForegroundStreamForRoom =
+          activeTurnRoomIdRef.current === ev.roomId &&
+          Boolean(activeStreamAbortRef.current);
+
+        if (ev.status === "completed") {
+          if (isViewingNow) {
+            clearUnreadRoomStatus(ev.roomId);
+            if (!hasForegroundStreamForRoom && !nextSegIdRef.current) {
+              void loadRoomMessages(ev.roomId).catch(() => {});
+            }
+          } else {
+            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
+          }
+        } else if (ev.status === "aborted") {
+          if (
+            isViewingNow &&
+            ev.partialSaved &&
+            !hasForegroundStreamForRoom &&
+            !steerInterruptInProgressRef.current &&
+            !nextSegIdRef.current
+          ) {
+            void loadRoomMessages(ev.roomId).catch(() => {});
+          } else if (!isViewingNow && ev.partialSaved) {
+            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
+          }
+        } else if (ev.status === "error") {
+          if (ev.error && !hasForegroundStreamForRoom) {
+            appendSystemNotice(
+              `生成异常：${ev.error}`,
+              ev.roomId,
+              ev.runId ? `run_err:${ev.runId}` : undefined,
+            );
+          }
+          if (!isViewingNow) {
+            markUnreadRoomStatus(ev.roomId, "error");
+          }
+        }
+      },
+    });
+  }, [
+    clearLiveRoomTurnStatus,
+    clearUnreadRoomStatus,
+    markUnreadRoomStatus,
+    appendSystemNotice,
+    loadRoomMessages,
+  ]);
+
+  // Clicking/viewing a room immediately clears its "awaiting reply / error" sidebar status back to idle
+  useEffect(() => {
+    if (activeRail === "chats" && !draftMode && activeRoomId) {
+      clearUnreadRoomStatus(activeRoomId);
+    }
+  }, [activeRail, draftMode, activeRoomId, clearUnreadRoomStatus]);
+
+  // Listen for native macOS menu shortcut (Cmd+,) event to open unified Settings Window
+  useEffect(() => {
+    const onOpenSettings = (ev: Event) => {
+      const requestedTab = (ev as CustomEvent<{ tab?: SettingsTabId }>).detail?.tab;
+      openSettingsWindow(requestedTab || "general");
+    };
+    const onOpenAuth = () => openSettingsWindow("auth");
+    window.addEventListener("tedcub:open-settings", onOpenSettings);
+    window.addEventListener("tedcub:open-auth-settings", onOpenAuth);
+    return () => {
+      window.removeEventListener("tedcub:open-settings", onOpenSettings);
+      window.removeEventListener("tedcub:open-auth-settings", onOpenAuth);
+    };
+  }, [openSettingsWindow]);
+
+  const handleResolveApproval = useCallback(
+    async (requestId: string, decision: ApprovalDecision) => {
+      try {
+        await api.resolvePendingApproval(requestId, decision);
+        setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
+        setLiveSquadFlowsByGroup((prev) => {
+          let changed = false;
+          const next: Record<string, SquadLiveFlowSnapshot> = {};
+          for (const [gid, snap] of Object.entries(prev)) {
+            if (snap.pendingApprovals?.some((a) => a.requestId === requestId)) {
+              changed = true;
+              const remaining = snap.pendingApprovals.filter((a) => a.requestId !== requestId);
+              next[gid] = {
+                ...snap,
+                pendingApprovals: remaining.length > 0 ? remaining : undefined,
+              };
+            } else {
+              next[gid] = snap;
+            }
+          }
+          return changed ? next : prev;
+        });
+        void refreshSopStatus();
+      } catch (err) {
+        appendSystemNotice(`处理授权失败：${(err as Error).message}`);
+      }
+    },
+    [refreshSopStatus, appendSystemNotice],
+  );
+
+  // Persist the exact current workspace view (main stage, active room/segment or draft,
+  // Settings window & tabs/sub-tabs, overlays, and right pane workspace) so refreshing always
+  // lands right back on whatever screen the user was last interacting with.
+  useEffect(() => {
+    if (booting || !workspaceHydratedRef.current) return;
+    const isInRoom = !draftMode && Boolean(activeRoomId);
+    const pendingSeg =
+      isInRoom && pendingSegmentRestoreRef.current?.roomId === activeRoomId
+        ? pendingSegmentRestoreRef.current
+        : null;
+    const hasPinnedHistoricalSegment = Boolean(
+      isInRoom && viewingSegmentRoomId === activeRoomId && nextSegId && viewingSegmentId,
+    );
+    const pinnedSegmentId = hasPinnedHistoricalSegment
+      ? viewingSegmentId
+      : pendingSeg?.segmentId;
+    const pinnedSegmentTopic = hasPinnedHistoricalSegment
+      ? viewingSegmentTopic
+      : pendingSeg?.segmentTopic;
+
+    savePersistedWorkspaceState({
+      version: 1,
+      rail: activeRail,
+      selectedContact,
+      stage: isInRoom
+        ? {
+            kind: "room",
+            roomId: activeRoomId,
+            ...(pinnedSegmentId
+              ? {
+                  segmentId: pinnedSegmentId,
+                  segmentTopic: pinnedSegmentTopic,
+                }
+              : {}),
+          }
+        : { kind: "draft" },
+      settings: {
+        open: showSettingsWindow,
+        tab: settingsTab,
+        subTabs: settingsSubTabs,
+      },
+      overlays: {
+        infoSheet: false,
+        summaryBaton: isInRoom && showSummaryBaton,
+        historySearch: isInRoom && showSearch,
+        profilePersonaId: profilePersona?.id ?? null,
+      },
+      rightPane: {
+        open: rightPaneOpen,
+        expanded: rightPaneOpen && rightDrawerExpanded,
+        tabs: rightPaneTabs,
+        activeTabId: activeRightTabId,
+      },
+    });
+  }, [
+    booting,
+    activeRail,
+    selectedContact,
+    draftMode,
+    activeRoomId,
+    viewingSegmentRoomId,
+    nextSegId,
+    viewingSegmentId,
+    viewingSegmentTopic,
+    showSettingsWindow,
+    settingsTab,
+    settingsSubTabs,
+    showSummaryBaton,
+    showSearch,
+    profilePersona,
+    rightPaneOpen,
+    rightDrawerExpanded,
+    rightPaneTabs,
+    activeRightTabId,
+  ]);
+
+  // Persist unsent composer draft per room
+  const draftStorageKey = draftMode || !activeRoomId ? `${DRAFT_TEXT_PREFIX}__draft__` : `${DRAFT_TEXT_PREFIX}${activeRoomId}`;
+  const handleInputChange = useCallback(
+    (val: string) => {
+      setInputText(val);
+      writeStorage(draftStorageKey, val);
+    },
+    [draftStorageKey],
+  );
+
+  const finalizeLiveTaskPlan = useCallback(
+    (
+      roomId: string,
+      phase: "completing" | "stopped",
+      fallbackSteps?: TaskPlanStep[],
+    ) => {
+      setLiveTaskPlan((prev) => {
+        const sourceSteps =
+          prev && (!prev.roomId || prev.roomId === roomId) && prev.steps.length > 0
+            ? prev.steps
+            : fallbackSteps && fallbackSteps.length > 0
+              ? fallbackSteps
+              : null;
+        if (!sourceSteps) return prev;
+        const normalized = sourceSteps.map((s) => {
+          if (s.status !== "in_progress") return s;
+          return { ...s, status: phase === "completing" ? ("done" as const) : ("failed" as const) };
+        });
+        return {
+          roomId,
+          steps: normalized,
+          phase,
+        };
+      });
+    },
+    [],
+  );
+
+  // Effect A: Load room messages on room switch & tear down any previous room's reattach stream
+  useEffect(() => {
+    if (draftMode || !activeRoomId) {
+      reattachAbortRef.current?.abort();
+      reattachAbortRef.current = null;
+      return;
+    }
+
+    if (skipNextLoadRoomIdRef.current === activeRoomId) {
+      skipNextLoadRoomIdRef.current = null;
+      return;
+    }
+
+    reattachAbortRef.current?.abort();
+    reattachAbortRef.current = null;
+    const targetRoomId = activeRoomId;
+    let cancelled = false;
+
+    void (async () => {
+      const pendingSeg =
+        pendingSegmentRestoreRef.current?.roomId === targetRoomId
+          ? pendingSegmentRestoreRef.current
+          : null;
+      try {
+        if (pendingSeg) {
+          const targetRoom = roomsRef.current.find((r) => r.id === targetRoomId);
+          const isTargetActiveSeg = Boolean(
+            targetRoom && pendingSeg.segmentId === targetRoom.activeSegmentId,
+          );
+          if (isTargetActiveSeg) {
+            // Keep continuous multi-segment window when jumping to the active segment;
+            // only fall back to single-segment load if the specific hit is older than the 50-item window.
+            const loaded = await loadRoomMessages(targetRoomId);
+            if (
+              pendingSeg.messageId &&
+              loaded &&
+              !loaded.messages.some((m) => m.id === pendingSeg.messageId)
+            ) {
+              await loadRoomMessages(targetRoomId, pendingSeg.segmentId, pendingSeg.segmentTopic);
+            }
+          } else {
+            try {
+              await loadRoomMessages(targetRoomId, pendingSeg.segmentId, pendingSeg.segmentTopic);
+            } catch {
+              await loadRoomMessages(targetRoomId);
+            }
+          }
+        } else {
+          await loadRoomMessages(targetRoomId);
+        }
+      } catch (err) {
+        if (!cancelled) console.error(err);
+      } finally {
+        if (pendingSegmentRestoreRef.current?.roomId === targetRoomId) {
+          pendingSegmentRestoreRef.current = null;
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      reattachAbortRef.current?.abort();
+      reattachAbortRef.current = null;
+    };
+  }, [activeRoomId, draftMode, loadRoomMessages]);
+
+  // Effect B: Reactive zero-race reattach — connects whenever the currently viewed room has
+  // an active backend turn (even if global SSE turn_statuses_snapshot arrives AFTER mount!).
+  // Never aborts on status->idle transition so the stream receives its own terminal done frame.
+  const activeRoomNeedsReattach = Boolean(
+    !draftMode &&
+      activeRoomId &&
+      !liveSquadFlowsByGroup[activeRoomId] &&
+      (Boolean(liveRoomTurnStatuses[activeRoomId]) ||
+        backgroundRunningRoomIds.includes(activeRoomId)),
+  );
+
+  useEffect(() => {
+    if (!activeRoomNeedsReattach || !activeRoomId || draftMode) return;
+    const targetRoomId = activeRoomId;
+
+    // Skip if handleSend or an existing reattach stream already owns this room
+    if (activeTurnRoomIdRef.current === targetRoomId && activeStreamAbortRef.current) return;
+    if (reattachAbortRef.current && !reattachAbortRef.current.signal.aborted) return;
+
+    const attachCtrl = new AbortController();
+    reattachAbortRef.current = attachCtrl;
+    const wasRunningBeforeLoad = true;
+    const pendingSeg =
+      pendingSegmentRestoreRef.current?.roomId === targetRoomId
+        ? pendingSegmentRestoreRef.current
+        : null;
+
+    void (async () => {
+      let attached = false;
+      let handledTerminal = false;
+      let tempUserMsgId = "";
+      let attachedRunId = "";
+
+      const dedupMsgs = (list: ChatMessage[]) => {
+        const seen = new Set<string>();
+        return list.filter((m) => {
+          if (seen.has(m.id)) return false;
+          seen.add(m.id);
+          return true;
+        });
+      };
+
+      try {
+        await api.attachActiveTurnStream(
+          targetRoomId,
+          {
+            onRunStarted: (ev) => {
+              if (attachCtrl.signal.aborted) return;
+              attachedRunId = ev.runId;
+            },
+            onTurnIdle: (idleRoomId, meta) => {
+              clearLiveRoomTurnStatus(idleRoomId);
+              if (
+                !attachCtrl.signal.aborted &&
+                !pendingSeg &&
+                (wasRunningBeforeLoad || meta?.recentlyFinishedAt != null)
+              ) {
+                void loadRoomMessages(targetRoomId).catch(() => {});
+                api
+                  .listRooms()
+                  .then((res) => setRooms(res.rooms))
+                  .catch(() => {});
+              }
+            },
+            onTurnSnapshot: (snap) => {
+              if (attachCtrl.signal.aborted) return;
+              attached = true;
+              attachedRunId = snap.runId;
+              activeTurnRoomIdRef.current = targetRoomId;
+              activeTurnRunIdRef.current = snap.runId;
+              liveRoomRunIdsRef.current[targetRoomId] = snap.runId;
+              activeStreamAbortRef.current = attachCtrl;
+              setStopping(false);
+
+              if (snap.room) {
+                setRooms((prev) =>
+                  prev.some((r) => r.id === snap.room!.id)
+                    ? prev.map((r) => (r.id === snap.room!.id ? snap.room! : r))
+                    : [snap.room!, ...prev],
+                );
+              }
+
+              if (snap.kind === "group_review") {
+                setSending(false);
+                setReviewRunning(true);
+                if (snap.review) {
+                  setLiveReview(snap.review);
+                }
+                return;
+              }
+
+              setReviewRunning(false);
+              setLiveReview(null);
+              setSending(true);
+              setStreamingStartedAt(snap.startedAt || Date.now());
+              setStreamingSteps(snap.steps || []);
+              if (snap.plan && snap.plan.length > 0) {
+                setLiveTaskPlan({
+                  roomId: targetRoomId,
+                  steps: snap.plan,
+                  phase: "running",
+                });
+              }
+              if (snap.interactivePrompt) {
+                setLiveInteractivePrompt({
+                  roomId: targetRoomId,
+                  prompt: snap.interactivePrompt,
+                });
+              }
+              setPendingApprovals(snap.pendingApprovals || []);
+              setStreamingText(snap.text || "");
+              setStreamingPersona(snap.persona || null);
+              if (snap.userText) {
+                setMessages((prev) => {
+                  let lastRealMsg: ChatMessage | undefined;
+                  for (let i = prev.length - 1; i >= 0; i -= 1) {
+                    const item = prev[i];
+                    if (item.role !== "system" && item.meta?.kind !== "client_notice") {
+                      lastRealMsg = item;
+                      break;
+                    }
+                  }
+                  const candidateId = `reattach_temp_${snap.runId}`;
+                  if (
+                    (lastRealMsg &&
+                      lastRealMsg.role === "user" &&
+                      lastRealMsg.content.trim() === snap.userText.trim()) ||
+                    prev.some((m) => m.id === candidateId)
+                  ) {
+                    return prev;
+                  }
+                  tempUserMsgId = candidateId;
+                  return [
+                    ...prev,
+                    {
+                      id: tempUserMsgId,
+                      segmentId: snap.room?.activeSegmentId || "seg_001",
+                      role: "user",
+                      content: snap.userText,
+                      attachments: snap.attachments,
+                      createdAt: new Date(snap.startedAt || Date.now()).toISOString(),
+                      estimatedTokens: 0,
+                      meta: {
+                        kind: "normal",
+                        ...(snap.model ? { model: snap.model } : {}),
+                      },
+                    },
+                  ];
+                });
+              }
+            },
+              onReviewStarted: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setReviewRunning(true);
+                setLiveReview({
+                  reviewId: ev.reviewId,
+                  topic: ev.topicMessage.content,
+                  members: ev.members.map((m) => ({
+                    personaId: m.personaId,
+                    name: m.name,
+                    avatar: m.avatar,
+                    role: m.role,
+                    status: "waiting",
+                    text: "",
+                  })),
+                });
+              },
+              onReviewMemberStart: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        members: prev.members.map((m) =>
+                          m.personaId === ev.personaId ? { ...m, status: "streaming" } : m,
+                        ),
+                      }
+                    : prev,
+                );
+              },
+              onReviewMemberDelta: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        members: prev.members.map((m) =>
+                          m.personaId === ev.personaId
+                            ? { ...m, status: "streaming", text: m.text + ev.text }
+                            : m,
+                        ),
+                      }
+                    : prev,
+                );
+              },
+              onReviewMemberDone: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        members: prev.members.map((m) =>
+                          m.personaId === ev.personaId
+                            ? {
+                                ...m,
+                                status: ev.error ? "error" : "done",
+                                text: ev.message.content,
+                                durationMs: ev.durationMs,
+                                error: ev.error,
+                              }
+                            : m,
+                        ),
+                      }
+                    : prev,
+                );
+              },
+              onReviewAborted: async (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                handledTerminal = true;
+                clearStopFallbackTimer();
+                clearLiveRoomTurnStatus(targetRoomId);
+                setRooms((prev) => prev.map((r) => (r.id === ev.room.id ? ev.room : r)));
+                await loadRoomMessages(targetRoomId).catch(() => {});
+                setLiveReview(null);
+              },
+              onReviewDone: async (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                handledTerminal = true;
+                clearStopFallbackTimer();
+                clearLiveRoomTurnStatus(targetRoomId);
+                setRooms((prev) => prev.map((r) => (r.id === ev.room.id ? ev.room : r)));
+                await loadRoomMessages(targetRoomId).catch(() => {});
+                setLiveReview(null);
+              },
+              onSpeakerResolved: (persona, updatedRoom) => {
+                if (attachCtrl.signal.aborted) return;
+                setStreamingPersona(persona);
+                setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
+                setPersonas((prev) =>
+                  prev.some((p) => p.id === persona.id)
+                    ? prev.map((p) => (p.id === persona.id ? persona : p))
+                    : [...prev, persona],
+                );
+              },
+              onPersonaInitialized: (persona, updatedRoom) => {
+                if (attachCtrl.signal.aborted) return;
+                setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
+                setPersonas((prev) =>
+                  prev.some((p) => p.id === persona.id)
+                    ? prev.map((p) => (p.id === persona.id ? persona : p))
+                    : [...prev, persona],
+                );
+              },
+              onStepUpsert: (step) => {
+                if (attachCtrl.signal.aborted) return;
+                upsertStreamStep(step);
+              },
+              onPlanUpdate: (steps) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveTaskPlan({
+                  roomId: targetRoomId,
+                  steps,
+                  phase: "running",
+                });
+              },
+              onPermissionRequest: (req) => {
+                if (attachCtrl.signal.aborted) return;
+                setPendingApprovals((prev) =>
+                  prev.some((p) => p.requestId === req.requestId) ? prev : [...prev, req],
+                );
+              },
+              onPermissionResolved: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setPendingApprovals((prev) => prev.filter((p) => p.requestId !== ev.requestId));
+              },
+              onDelta: (delta) => {
+                if (attachCtrl.signal.aborted) return;
+                setStreamingText((prev) => prev + delta);
+              },
+              onAborted: async (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                handledTerminal = true;
+                clearStopFallbackTimer();
+                clearLiveRoomTurnStatus(targetRoomId);
+                invalidateRoomMessagesCache(targetRoomId);
+                finalizeLiveTaskPlan(targetRoomId, "stopped");
+                if (ev.room) {
+                  setRooms((prev) => prev.map((r) => (r.id === ev.room!.id ? ev.room! : r)));
+                }
+                if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
+                  setMessages((prev) =>
+                    dedupMsgs([
+                      ...prev.filter((m) => !tempUserMsgId || m.id !== tempUserMsgId),
+                      ev.userMessage!,
+                      ev.assistantMessage!,
+                    ]),
+                  );
+                } else {
+                  await loadRoomMessages(targetRoomId).catch(() => {});
+                  if (ev.restoredUserText && !isSystemSquadDispatchText(ev.restoredUserText)) {
+                    setInputText(ev.restoredUserText);
+                    writeStorage(`${DRAFT_TEXT_PREFIX}${targetRoomId}`, ev.restoredUserText);
+                  }
+                  if (ev.restoredAttachments && ev.restoredAttachments.length > 0) {
+                    setAttachments(ev.restoredAttachments);
+                  }
+                }
+              },
+              onDone: async (res) => {
+                if (attachCtrl.signal.aborted) return;
+                handledTerminal = true;
+                clearStopFallbackTimer();
+                clearLiveRoomTurnStatus(res.room.id);
+                invalidateRoomMessagesCache(res.room.id);
+                finalizeLiveTaskPlan(targetRoomId, "completing", res.plan);
+                setRooms((prev) =>
+                  prev.some((r) => r.id === res.room.id)
+                    ? prev.map((r) => (r.id === res.room.id ? res.room : r))
+                    : [res.room, ...prev],
+                );
+                if (res.room.personas.length > 0) {
+                  setPersonas((prev) => {
+                    const byId = new Map(prev.map((p) => [p.id, p]));
+                    for (const p of res.room.personas) byId.set(p.id, p);
+                    return Array.from(byId.values());
+                  });
+                }
+                setTraces((prev) => [res.trace, ...prev].slice(0, 30));
+                if (res.rollover.triggered) {
+                  const freshSeg = await api.getMessages(targetRoomId);
+                  cacheRoomSegmentWindow(targetRoomId, freshSeg);
+                  setMessages((prev) =>
+                    dedupMsgs([
+                      ...prev.filter((m) => !tempUserMsgId || m.id !== tempUserMsgId),
+                      res.userMessage,
+                      res.assistantMessage,
+                      ...freshSeg.messages,
+                    ]),
+                  );
+                  syncSegmentPaginationState(targetRoomId, freshSeg);
+                } else {
+                  setMessages((prev) =>
+                    dedupMsgs([
+                      ...prev.filter((m) => !tempUserMsgId || m.id !== tempUserMsgId),
+                      res.userMessage,
+                      res.assistantMessage,
+                    ]),
+                  );
+                }
+                api
+                  .listTrails()
+                  .then((t) => setTrails(t.trails))
+                  .catch(() => {});
+              },
+              onError: async (msg) => {
+                if (attachCtrl.signal.aborted) return;
+                handledTerminal = true;
+                clearStopFallbackTimer();
+                clearLiveRoomTurnStatus(targetRoomId);
+                finalizeLiveTaskPlan(targetRoomId, "stopped");
+                setLiveReview(null);
+                await loadRoomMessages(targetRoomId).catch(() => {});
+                appendSystemNotice(
+                  `生成异常：${msg}`,
+                  targetRoomId,
+                  attachedRunId ? `run_err:${attachedRunId}` : undefined,
+                );
+              },
+            },
+            attachCtrl.signal,
+          );
+          if (attached && !handledTerminal && !attachCtrl.signal.aborted) {
+            await loadRoomMessages(targetRoomId).catch(() => {});
+          }
+        } catch {
+          if (attached && !attachCtrl.signal.aborted) {
+            await loadRoomMessages(targetRoomId).catch(() => {});
+          }
+        } finally {
+          if (attached && !attachCtrl.signal.aborted) {
+            clearStopFallbackTimer();
+            if (activeStreamAbortRef.current === attachCtrl) {
+              activeStreamAbortRef.current = null;
+            }
+            if (activeTurnRoomIdRef.current === targetRoomId) {
+              activeTurnRoomIdRef.current = "";
+            }
+            if (!attachedRunId || activeTurnRunIdRef.current === attachedRunId) {
+              activeTurnRunIdRef.current = "";
+            }
+            setSending(false);
+            setReviewRunning(false);
+            setLiveReview(null);
+            setStopping(false);
+            setStreamingText("");
+            setStreamingSteps([]);
+            setPendingApprovals([]);
+            setStreamingPersona(null);
+            setStreamingStartedAt(null);
+            setLiveTaskPlan((prev) =>
+              prev && prev.roomId === targetRoomId && prev.phase === "running"
+                ? { ...prev, phase: "stopped" }
+                : prev,
+            );
+            setBackgroundRunningRoomIds((prev) => prev.filter((id) => id !== targetRoomId));
+          }
+          if (reattachAbortRef.current === attachCtrl) {
+            reattachAbortRef.current = null;
+          }
+        }
+      })();
+  }, [
+    activeRoomNeedsReattach,
+    activeRoomId,
+    draftMode,
+    loadRoomMessages,
+    cacheRoomSegmentWindow,
+    syncSegmentPaginationState,
+    clearStopFallbackTimer,
+    clearLiveRoomTurnStatus,
+    finalizeLiveTaskPlan,
+    appendSystemNotice,
+  ]);
+
+  const upsertStreamStep = (step: ExecutionStep) => {
+    setStreamingSteps((prev) => {
+      const idx = prev.findIndex((s) => s.id === step.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = step;
+        return copy;
+      }
+      return [...prev, step];
+    });
+  };
+
+  const clearForegroundTurnState = useCallback(() => {
+    const streamCtrl = activeStreamAbortRef.current;
+    clearStopFallbackTimer();
+    if (streamCtrl) {
+      detachedStreamsRef.current.add(streamCtrl);
+      activeStreamAbortRef.current = null;
+      streamCtrl.abort();
+    }
+    if (reattachAbortRef.current) {
+      reattachAbortRef.current.abort();
+      reattachAbortRef.current = null;
+    }
+    activeTurnRoomIdRef.current = "";
+    activeTurnRunIdRef.current = "";
+    setSending(false);
+    setReviewRunning(false);
+    setLiveReview(null);
+    setStopping(false);
+    setStreamingText("");
+    setStreamingSteps([]);
+    setPendingApprovals([]);
+    setStreamingPersona(null);
+    setStreamingStartedAt(null);
+    setLiveTaskPlan(null);
+    setLiveInteractivePrompt(null);
+  }, [clearStopFallbackTimer]);
+
+  const detachForegroundTurnToBackground = useCallback(() => {
+    if (!sending && !reviewRunning) return;
+    const runningRoomId = activeTurnRoomIdRef.current || activeRoomIdRef.current;
+    const streamCtrl = activeStreamAbortRef.current;
+
+    if (runningRoomId && (sending || reviewRunning)) {
+      const bgState: LiveRoomTurnStatus =
+        pendingApprovals.length > 0 ? "waiting_approval" : "typing";
+      setLiveRoomTurnStatuses((prev) =>
+        prev[runningRoomId] === bgState ? prev : { ...prev, [runningRoomId]: bgState },
+      );
+      setBackgroundRunningRoomIds((prev) =>
+        prev.includes(runningRoomId) ? prev : [...prev, runningRoomId],
+      );
+    }
+
+    clearStopFallbackTimer();
+    if (streamCtrl) {
+      detachedStreamsRef.current.add(streamCtrl);
+      activeStreamAbortRef.current = null;
+      streamCtrl.abort();
+    }
+    activeTurnRoomIdRef.current = "";
+    activeTurnRunIdRef.current = "";
+    setSending(false);
+    setReviewRunning(false);
+    setLiveReview(null);
+    setStopping(false);
+    setStreamingText("");
+    setStreamingSteps([]);
+    setPendingApprovals([]);
+    setStreamingPersona(null);
+    setStreamingStartedAt(null);
+    setLiveTaskPlan(null);
+  }, [sending, reviewRunning, pendingApprovals.length, clearStopFallbackTimer]);
+
+  const handleStartDraft = (prefillText = "", options?: { skipDetach?: boolean }) => {
+    if (!options?.skipDetach && (sending || reviewRunning)) {
+      detachForegroundTurnToBackground();
+    }
+    userNavigatedDuringBootRef.current = true;
+    pendingSegmentRestoreRef.current = null;
+    setActiveRail("chats");
+    setDraftMode(true);
+    setActiveRoomId("");
+    setMessages([]);
+    setDraftNotices([]);
+    setOldestPrevSegId(null);
+    setHasMoreOlderMessages(false);
+    setOlderCursor(null);
+    setNextSegId(null);
+    setViewingSegmentRoomId(null);
+    setViewingSegmentId(null);
+    setViewingSegmentTopic(undefined);
+    setLiveReview(null);
+    const nextText = prefillText || readStorage(`${DRAFT_TEXT_PREFIX}__draft__`);
+    setInputText(nextText);
+    writeStorage(`${DRAFT_TEXT_PREFIX}__draft__`, nextText);
+    setAttachments([]);
+    handleCloseRightTab(CHAT_INFO_TAB_ID);
+    setShowSummaryBaton(false);
+    setShowSearch(false);
+    setMobileSidebarOpen(false);
+    setRightDrawerExpanded(false);
+  };
+
+  const handleSelectRoom = (roomId: string) => {
+    if (roomId === activeRoomId && !draftMode) {
+      setActiveRail("chats");
+      clearUnreadRoomStatus(roomId);
+      setMobileSidebarOpen(false);
+      return;
+    }
+    if (sending || reviewRunning) {
+      detachForegroundTurnToBackground();
+    }
+    userNavigatedDuringBootRef.current = true;
+    pendingSegmentRestoreRef.current = null;
+    setActiveRail("chats");
+    clearUnreadRoomStatus(roomId);
+    setDraftMode(false);
+    setDraftNotices([]);
+    setViewingSegmentRoomId(null);
+    setOldestPrevSegId(null);
+    setHasMoreOlderMessages(false);
+    setOlderCursor(null);
+    setNextSegId(null);
+    setViewingSegmentId(null);
+    setViewingSegmentTopic(undefined);
+    setActiveRoomId(roomId);
+    setLiveReview(null);
+    setShowSummaryBaton(false);
+    setShowSearch(false);
+    setMobileSidebarOpen(false);
+    setRightDrawerExpanded(false);
+    const nextRoomObj = rooms.find((r) => r.id === roomId);
+    if (nextRoomObj && (nextRoomObj.kind === "group" || nextRoomObj.personas.length > 1)) {
+      setPreferredSquadGroupId(nextRoomObj.id);
+    }
+    setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${roomId}`));
+    setAttachments([]);
+  };
+
+  const activeSquadLiveFlow = useMemo(
+    () => (!draftMode && activeRoomId ? liveSquadFlowsByGroup[activeRoomId] || null : null),
+    [draftMode, activeRoomId, liveSquadFlowsByGroup],
+  );
+
+  const handleStopGeneration = useCallback(() => {
+    const roomIdToAbort =
+      activeTurnRoomIdRef.current || (!draftMode && selectedRoom ? activeRoomId : "");
+    const activeSquadMatch = roomIdToAbort ? getActiveSquadGroupForRoom(roomIdToAbort) : null;
+    const isSquadOnlyRunning = Boolean(activeSquadLiveFlow) || Boolean(activeSquadMatch);
+
+    if (steerInterruptInProgressRef.current) {
+      // User explicitly hit Stop while a mid-flight steer handoff was waiting for Turn 1 settlement:
+      // cancel the pending Turn 2 launch and keep the room cleanly stopped.
+      steerCancelledByStopRef.current = true;
+      setStopping(true);
+      if (activeSquadMatch) {
+        stopSquadFlowByRoom(roomIdToAbort, activeSquadMatch.role);
+      }
+      if (roomIdToAbort) {
+        api.abortRoomTurn(roomIdToAbort).catch(() => {});
+      }
+      return;
+    }
+
+    if ((!sending && !reviewRunning && !isSquadOnlyRunning) || stopping) return;
+
+    // 1. Unified Squad Flow Master/Micro Stop: halts active backend member turn & freezes entire pipeline
+    if (activeSquadMatch) {
+      stopSquadFlowByRoom(roomIdToAbort, activeSquadMatch.role);
+      if (!sending && !reviewRunning) {
+        // Pure group-level squad pipeline stop completes synchronously with 0ms UI feedback
+        setStopping(false);
+        return;
+      }
+    }
+
+    setStopping(true);
+    const runIdToAbort = activeTurnRunIdRef.current;
+    if (roomIdToAbort) {
+      finalizeLiveTaskPlan(roomIdToAbort, "stopped");
+    }
+
+    if (roomIdToAbort || runIdToAbort) {
+      const abortReq = roomIdToAbort
+        ? api.abortRoomTurn(roomIdToAbort)
+        : api.abortRun(runIdToAbort);
+      abortReq.catch(() => {
+        activeStreamAbortRef.current?.abort();
+      });
+      // Safety net: if SSE doesn't close gracefully within 1.5s, force-close client fetch & sync state
+      clearStopFallbackTimer();
+      stopFallbackTimerRef.current = window.setTimeout(() => {
+        activeStreamAbortRef.current?.abort();
+        if (roomIdToAbort) {
+          invalidateRoomMessagesCache(roomIdToAbort);
+          loadRoomMessages(roomIdToAbort).catch(() => {});
+        }
+      }, 1500);
+    } else {
+      activeStreamAbortRef.current?.abort();
+    }
+  }, [
+    sending,
+    reviewRunning,
+    activeSquadLiveFlow,
+    stopping,
+    draftMode,
+    selectedRoom,
+    activeRoomId,
+    clearStopFallbackTimer,
+    invalidateRoomMessagesCache,
+    loadRoomMessages,
+    finalizeLiveTaskPlan,
+  ]);
+
+  // Global Esc shortcut to stop AI thinking/generation immediately
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (!sending && !reviewRunning && !activeSquadLiveFlow) return;
+      if (
+        Boolean(profilePersona) ||
+        showSummaryBaton ||
+        showSettingsWindow ||
+        showSearch ||
+        Boolean(confirmDeleteRoom) ||
+        Boolean(confirmRewind) ||
+        Boolean(confirmDissolveGroup) ||
+        Boolean(confirmBatchDeleteRooms) ||
+        Boolean(confirmBatchCleanContacts)
+      ) {
+        return;
+      }
+      e.preventDefault();
+      handleStopGeneration();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    sending,
+    reviewRunning,
+    activeSquadLiveFlow,
+    profilePersona,
+    showSummaryBaton,
+    showSettingsWindow,
+    showSearch,
+    confirmDeleteRoom,
+    confirmRewind,
+    confirmDissolveGroup,
+    confirmBatchDeleteRooms,
+    confirmBatchCleanContacts,
+    handleStopGeneration,
+  ]);
+
+  const runParallelGroupReview = async (groupRoom: VirtualRoom, topic: string) => {
+    const streamController = new AbortController();
+    const clientRunId = createClientRunId();
+    let currentRunId = clientRunId;
+    activeStreamAbortRef.current = streamController;
+    activeTurnRoomIdRef.current = groupRoom.id;
+    activeTurnRunIdRef.current = clientRunId;
+    liveRoomRunIdsRef.current[groupRoom.id] = clientRunId;
+
+    clearUnreadRoomStatus(groupRoom.id);
+    setLiveRoomTurnStatuses((prev) =>
+      prev[groupRoom.id] === "typing" ? prev : { ...prev, [groupRoom.id]: "typing" },
+    );
+    setBackgroundRunningRoomIds((prev) =>
+      prev.includes(groupRoom.id) ? prev : [...prev, groupRoom.id],
+    );
+
+    setReviewRunning(true);
+    setStopping(false);
+    setInputText("");
+    writeStorage(`${DRAFT_TEXT_PREFIX}${groupRoom.id}`, "");
+    setAttachments([]);
+    setLastRewindByRoom((prev) => {
+      if (!prev[groupRoom.id]) return prev;
+      const copy = { ...prev };
+      delete copy[groupRoom.id];
+      return copy;
+    });
+    setLiveReview({
+      reviewId: `pending_${Date.now()}`,
+      topic,
+      members: groupRoom.personas.map((p) => ({
+        personaId: p.id,
+        name: p.name,
+        avatar: p.avatar,
+        role: p.role,
+        status: "waiting",
+        text: "",
+      })),
+    });
+
+    const isDetached = () => detachedStreamsRef.current.has(streamController);
+
+    try {
+      await api.runGroupReviewStream(
+        groupRoom.id,
+        topic,
+        {
+          onRunStarted: (ev) => {
+            currentRunId = ev.runId;
+            liveRoomRunIdsRef.current[groupRoom.id] = ev.runId;
+            if (!isDetached() && activeStreamAbortRef.current === streamController) {
+              activeTurnRunIdRef.current = ev.runId;
+            }
+          },
+          onStarted: (ev) => {
+            if (isDetached()) return;
+            setLiveReview({
+              reviewId: ev.reviewId,
+              topic,
+              members: ev.members.map((m) => ({
+                personaId: m.personaId,
+                name: m.name,
+                avatar: m.avatar,
+                role: m.role,
+                status: "waiting",
+                text: "",
+              })),
+            });
+          },
+          onMemberStart: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    members: prev.members.map((m) =>
+                      m.personaId === ev.personaId ? { ...m, status: "streaming" } : m,
+                    ),
+                  }
+                : prev,
+            );
+          },
+          onMemberDelta: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    members: prev.members.map((m) =>
+                      m.personaId === ev.personaId
+                        ? { ...m, status: "streaming", text: m.text + ev.text }
+                        : m,
+                    ),
+                  }
+                : prev,
+            );
+          },
+          onMemberDone: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    members: prev.members.map((m) =>
+                      m.personaId === ev.personaId
+                        ? {
+                            ...m,
+                            status: ev.error ? "error" : "done",
+                            text: ev.message.content,
+                            durationMs: ev.durationMs,
+                            error: ev.error,
+                          }
+                        : m,
+                    ),
+                  }
+                : prev,
+            );
+          },
+          onAborted: async (ev) => {
+            if (isDetached()) return;
+            clearStopFallbackTimer();
+            clearLiveRoomTurnStatus(groupRoom.id);
+            setRooms((prev) => prev.map((r) => (r.id === ev.room.id ? ev.room : r)));
+            await loadRoomMessages(groupRoom.id);
+            setLiveReview(null);
+          },
+          onDone: async (ev) => {
+            if (isDetached()) return;
+            clearStopFallbackTimer();
+            clearLiveRoomTurnStatus(groupRoom.id);
+            setRooms((prev) => prev.map((r) => (r.id === ev.room.id ? ev.room : r)));
+            await loadRoomMessages(groupRoom.id);
+            setLiveReview(null);
+          },
+          onError: (msg) => {
+            if (isDetached()) return;
+            clearLiveRoomTurnStatus(groupRoom.id);
+            appendSystemNotice(
+              `群交叉审核失败：${msg}`,
+              groupRoom.id,
+              currentRunId ? `run_err:${currentRunId}` : undefined,
+            );
+            setLiveReview(null);
+          },
+        },
+        undefined,
+        streamController.signal,
+        clientRunId,
+        language,
+      );
+    } catch (err) {
+      if (!streamController.signal.aborted && !isDetached()) {
+        clearLiveRoomTurnStatus(groupRoom.id);
+        appendSystemNotice(
+          `群交叉审核失败：${(err as Error).message}`,
+          groupRoom.id,
+          currentRunId ? `run_err:${currentRunId}` : undefined,
+        );
+        setLiveReview(null);
+      }
+    } finally {
+      if (activeStreamAbortRef.current === streamController) {
+        clearStopFallbackTimer();
+        activeStreamAbortRef.current = null;
+        activeTurnRoomIdRef.current = "";
+        activeTurnRunIdRef.current = "";
+        setReviewRunning(false);
+        setStopping(false);
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    }
+  };
+
+  const handleSend = async (
+    overrideText?: string,
+    overrideAttachments?: ChatAttachment[],
+    overrideRoom?: VirtualRoom,
+  ) => {
+    const text = (overrideText ?? inputText).trim();
+    const outgoingAttachments =
+      overrideAttachments !== undefined
+        ? overrideAttachments.length > 0
+          ? [...overrideAttachments]
+          : undefined
+        : attachments.length > 0
+          ? [...attachments]
+          : undefined;
+    if (!text && !outgoingAttachments) return;
+
+    const targetRoomForTurn =
+      overrideRoom ??
+      selectedRoom ??
+      (activeTurnRoomIdRef.current
+        ? rooms.find((r) => r.id === activeTurnRoomIdRef.current) ?? null
+        : null);
+    const isDraftTurn = overrideRoom ? false : !targetRoomForTurn;
+    const isGroup = Boolean(
+      targetRoomForTurn &&
+        (targetRoomForTurn.kind === "group" || targetRoomForTurn.personas.length > 1),
+    );
+
+    const isMidFlightInterrupt = sending || reviewRunning || Boolean(activeSquadLiveFlow);
+    let steerContinuation = false;
+    let syncedMessagesBeforeSend: ChatMessage[] | null = null;
+    let effectiveTargetRoom: VirtualRoom | null = targetRoomForTurn;
+
+    if (isMidFlightInterrupt) {
+      if (steerInterruptInProgressRef.current) return;
+      if (isDraftTurn || !targetRoomForTurn) {
+        // Draft room has no persisted roomId yet; gently stop before retry
+        handleStopGeneration();
+        return;
+      }
+
+      steerInterruptInProgressRef.current = true;
+      steerCancelledByStopRef.current = false;
+      if (overrideText === undefined) {
+        setInputText("");
+        writeStorage(draftStorageKey, "");
+      }
+      if (overrideAttachments === undefined) {
+        setAttachments([]);
+      }
+      // Always detach any foreground SSE stream (including member re-attached streams)
+      // BEFORE interrupting backend or squad pipeline so stale `onAborted` cannot clobber Turn 2.
+      const oldStreamCtrl = activeStreamAbortRef.current;
+      if (oldStreamCtrl) {
+        detachedStreamsRef.current.add(oldStreamCtrl);
+        oldStreamCtrl.abort();
+        activeStreamAbortRef.current = null;
+      }
+      clearStopFallbackTimer();
+      if (reviewRunning) {
+        setReviewRunning(false);
+        setLiveReview(null);
+      }
+      setStopping(false);
+
+      try {
+        const activeSquadMatch = getActiveSquadGroupForRoom(targetRoomForTurn.id);
+        if (activeSquadMatch || activeSquadLiveFlow) {
+          // Mid-flight append during active Squad pipeline ("断点续传"):
+          // Gracefully pause at current node, preserve completed nodes & sync checkpoint to SQLite!
+          const steerSource: "group" | "member" =
+            activeSquadMatch?.role || (isGroup ? "group" : "member");
+          await pauseSquadFlowForSteer(targetRoomForTurn.id, steerSource, text);
+          steerContinuation = true;
+          try {
+            const freshRoomRes = await api.getRoom(targetRoomForTurn.id);
+            effectiveTargetRoom = freshRoomRes.room;
+            setRooms((prev) =>
+              prev.map((r) => (r.id === freshRoomRes.room.id ? freshRoomRes.room : r)),
+            );
+            const freshSeg = await api.getMessages(targetRoomForTurn.id);
+            syncedMessagesBeforeSend = freshSeg.messages;
+          } catch {
+            // continue with current state
+          }
+        } else {
+          // Mid-flight append during single-agent or parallel review turn:
+          // Await backend abort settlement (preserving Turn 1's user prompt and any partial reply!),
+          // then seamlessly launch Turn 2 as a merged continuation.
+          await api
+            .abortRoomTurn(targetRoomForTurn.id, {
+              reason: "user_append_steer",
+              keepUserMessage: true,
+              wait: true,
+            })
+            .catch(() => {});
+          steerContinuation = true;
+          try {
+            const freshSeg = await api.getMessages(targetRoomForTurn.id);
+            syncedMessagesBeforeSend = freshSeg.messages;
+          } catch {
+            // continue with current messages
+          }
+        }
+      } finally {
+        steerInterruptInProgressRef.current = false;
+      }
+
+      if (steerCancelledByStopRef.current) {
+        steerCancelledByStopRef.current = false;
+        activeTurnRoomIdRef.current = "";
+        activeTurnRunIdRef.current = "";
+        setSending(false);
+        setStopping(false);
+        setStreamingText("");
+        setStreamingSteps([]);
+        setPendingApprovals([]);
+        setStreamingPersona(null);
+        setStreamingStartedAt(null);
+        if (syncedMessagesBeforeSend) {
+          setMessages(syncedMessagesBeforeSend);
+          invalidateRoomMessagesCache(targetRoomForTurn.id);
+        } else {
+          await loadRoomMessages(targetRoomForTurn.id).catch(() => {});
+        }
+        if (overrideText === undefined && text) {
+          setInputText(text);
+          writeStorage(draftStorageKey, text);
+        }
+        if (overrideAttachments === undefined && outgoingAttachments?.length) {
+          setAttachments(outgoingAttachments);
+        }
+        return;
+      }
+    }
+
+    // Natural chat/voice confirmation shortcut: if the last assistant message has an unexecuted
+    // SquadDispatchCard and the user replies with a short confirmation ("开始" / "继续" / "go"),
+    // immediately execute that pending Task Map plan instead of wasting an LLM turn on plain text!
+    if (
+      !isMidFlightInterrupt &&
+      !isDraftTurn &&
+      effectiveTargetRoom &&
+      uiPlugins["squad-board"] &&
+      !outgoingAttachments &&
+      isShortExecuteConfirmation(text)
+    ) {
+      const lastNonSystem = [...messages]
+        .reverse()
+        .find((m) => m.role === "user" || m.role === "assistant");
+      if (lastNonSystem?.role === "assistant") {
+        const parsedPending = extractSquadPlanFromMessage(lastNonSystem.content, language);
+        const pendingRecordKey = `${effectiveTargetRoom.id}:${lastNonSystem.id}`;
+        if (parsedPending.plan && !getSquadDispatchRecord(pendingRecordKey)) {
+          if (overrideText === undefined) {
+            setInputText("");
+            writeStorage(draftStorageKey, "");
+          }
+          try {
+            const recRes = await api.recordRoomMessage(effectiveTargetRoom.id, {
+              role: "user",
+              content: text,
+            });
+            clearLastRewindForRoom(effectiveTargetRoom.id);
+            setRooms(recRes.rooms);
+            invalidateRoomMessagesCache(effectiveTargetRoom.id);
+            await loadRoomMessages(effectiveTargetRoom.id).catch(() => {});
+            await handleExecuteSquadPlan(
+              parsedPending.plan,
+              parsedPending.plan.delegates,
+              pendingRecordKey,
+              parsedPending.plan.removeMembers,
+              recRes.room,
+            );
+            return;
+          } catch {
+            // Fall through to normal send if shortcut fails
+          }
+        }
+      }
+    }
+
+    // Short natural-language breakpoint resume shortcut: when a squad pipeline is paused/halted
+    // in this group and the user simply says "继续 / 接着做 / 继续推进 / resume" (with no new
+    // requirement or attachments), resume directly from the exact breakpoint without re-running
+    // already-completed nodes!
+    if (
+      !isDraftTurn &&
+      effectiveTargetRoom &&
+      isGroup &&
+      !outgoingAttachments?.length
+    ) {
+      const normalizedResumeCmd = text
+        .trim()
+        .replace(/[！!。.,，？?~～\s]+/g, "")
+        .toLowerCase();
+      const isPureBreakpointResumeCmd =
+        /^(继续|接着做|接着干|继续做|继续干|继续推进|继续执行|往下推进|往下做|接着往下推|接着往下做|继续后续|继续后续流程|恢复流程|断点续传|重试|continue|resume|proceed|retry)$/.test(
+          normalizedResumeCmd,
+        );
+      if (isPureBreakpointResumeCmd) {
+        const pausedForResume =
+          pausedSquadRecord?.groupRoomId === effectiveTargetRoom.id
+            ? pausedSquadRecord
+            : getPausedSquadRecordForRoom(effectiveTargetRoom.id);
+        if (pausedForResume?.groupRoomId === effectiveTargetRoom.id) {
+          if (overrideText === undefined) {
+            setInputText("");
+            writeStorage(draftStorageKey, "");
+          }
+          try {
+            const recRes = await api.recordRoomMessage(effectiveTargetRoom.id, {
+              role: "user",
+              content: text,
+            });
+            clearLastRewindForRoom(effectiveTargetRoom.id);
+            setRooms(recRes.rooms);
+            invalidateRoomMessagesCache(effectiveTargetRoom.id);
+            await loadRoomMessages(effectiveTargetRoom.id).catch(() => {});
+            await handleResumeSquadFlow(pausedForResume.key, "with_latest");
+            return;
+          } catch {
+            // Fall through to normal send if shortcut fails
+          }
+        }
+      }
+    }
+
+    // In squad-orchestrated groups (including paused groups!), when user speaks without `@mention`:
+    // 1. Sync appended follow-up into `room.squadState` so backend Lead sees authoritative Task Map.
+    // 2. Route directly to the group's real Lead persona (NEVER conjuring a phantom "群主持人").
+    let explicitLeadPersonaId: string | undefined;
+    if (!isDraftTurn && effectiveTargetRoom && isGroup) {
+      const hasExplicitMention = effectiveTargetRoom.personas.some(
+        (p) => p.name && text.includes(`@${p.name}`),
+      );
+      if (!hasExplicitMention) {
+        const pausedForThisGroup =
+          pausedSquadRecord?.groupRoomId === effectiveTargetRoom.id
+            ? pausedSquadRecord
+            : getPausedSquadRecordForRoom(effectiveTargetRoom.id);
+        const resolvedLead = resolveGroupLeadPersonaClient(
+          effectiveTargetRoom,
+          pausedForThisGroup?.leadPersonaId,
+        );
+        if (resolvedLead && !isAutoConjuredHostPersona(resolvedLead)) {
+          explicitLeadPersonaId = resolvedLead.id;
+        }
+        if (
+          !steerContinuation &&
+          (pausedForThisGroup?.groupRoomId === effectiveTargetRoom.id ||
+            Boolean(effectiveTargetRoom.squadState))
+        ) {
+          const updatedWithFollowUp = await recordSquadFollowUpForGroup(effectiveTargetRoom, text);
+          if (updatedWithFollowUp) {
+            effectiveTargetRoom = updatedWithFollowUp;
+            setRooms((prev) =>
+              prev.map((r) => (r.id === updatedWithFollowUp.id ? updatedWithFollowUp : r)),
+            );
+          }
+          if (pausedForThisGroup?.groupRoomId === effectiveTargetRoom.id) {
+            steerContinuation = true;
+          }
+        }
+      }
+    }
+
+    const disabledContextPlugins: string[] = [];
+    if (!uiPlugins["persona-mention"]) disabledContextPlugins.push("persona-mention-summary");
+    if (!uiPlugins["squad-board"]) disabledContextPlugins.push("squad-dispatch");
+
+    // `@所有人` / `@全体` / `@all` inside a group triggers parallel cross-review directly in the unified stream!
+    // Note: JS `\b` does NOT match after Chinese characters (\W), so we match explicit boundary lookahead.
+    const reviewMentionRe = /@(?:所有人|全体|all)(?=\s|$|[，。！？,.!?:：])/i;
+    if (!isDraftTurn && effectiveTargetRoom && isGroup && reviewMentionRe.test(text)) {
+      const baseTopic = text
+        .replace(/@(?:所有人|全体|all)(?:\s|[，。！？,.!?:：])*/gi, "")
+        .trim();
+      const attSummary = outgoingAttachments
+        ? outgoingAttachments
+            .map((a) =>
+              a.textExcerpt?.trim()
+                ? `[附件 ${a.name}]\n${a.textExcerpt.trim().slice(0, 1200)}`
+                : `[附件 ${a.name}]`,
+            )
+            .join("\n")
+        : "";
+      const cleanedTopic = [baseTopic, attSummary].filter(Boolean).join("\n\n").trim();
+      if (!cleanedTopic) {
+        appendSystemNotice("请在 @所有人 后输入需要大家交叉审核的议题", effectiveTargetRoom.id);
+        return;
+      }
+      await runParallelGroupReview(effectiveTargetRoom, cleanedTopic);
+      return;
+    }
+
+    // If user was viewing an older segment, snap back to active segment cleanly
+    if (
+      !isDraftTurn &&
+      effectiveTargetRoom &&
+      viewingSegmentRoomId === effectiveTargetRoom.id &&
+      viewingSegmentId &&
+      nextSegId &&
+      viewingSegmentId !== effectiveTargetRoom.activeSegmentId
+    ) {
+      await loadRoomMessages(effectiveTargetRoom.id);
+    }
+
+    const streamController = new AbortController();
+    const clientRunId = createClientRunId();
+    let currentRunId = clientRunId;
+    activeStreamAbortRef.current = streamController;
+    activeTurnRoomIdRef.current = targetRoomForTurn?.id || "";
+    activeTurnRunIdRef.current = clientRunId;
+
+    if (targetRoomForTurn?.id) {
+      liveRoomRunIdsRef.current[targetRoomForTurn.id] = clientRunId;
+      clearUnreadRoomStatus(targetRoomForTurn.id);
+      setLiveRoomTurnStatuses((prev) =>
+        prev[targetRoomForTurn.id] === "typing"
+          ? prev
+          : { ...prev, [targetRoomForTurn.id]: "typing" },
+      );
+      setBackgroundRunningRoomIds((prev) =>
+        prev.includes(targetRoomForTurn.id) ? prev : [...prev, targetRoomForTurn.id],
+      );
+    }
+
+    setSending(true);
+    setStopping(false);
+    setStreamingText("");
+    setStreamingSteps([]);
+    setLiveTaskPlan(null);
+    setPendingApprovals([]);
+    setStreamingPersona(null);
+    setStreamingStartedAt(Date.now());
+    if (overrideText === undefined) {
+      setInputText("");
+      writeStorage(draftStorageKey, "");
+    }
+    if (overrideAttachments === undefined) {
+      setAttachments([]);
+    }
+
+    if (targetRoomForTurn) {
+      setLastRewindByRoom((prev) => {
+        if (!prev[targetRoomForTurn.id]) return prev;
+        const copy = { ...prev };
+        delete copy[targetRoomForTurn.id];
+        return copy;
+      });
+    }
+
+    const displayContent = text || (outgoingAttachments ? `发送了 ${outgoingAttachments.length} 个附件` : "");
+    const activeModelLabel = health
+      ? health.llm.mode === "demo" ||
+        ((health.llm.mode === "zengate" || health.llm.mode === "openai-compatible") &&
+          (!health.llm.baseUrl || !health.llm.hasApiKey))
+        ? "demo"
+        : health.llm.model
+      : undefined;
+    const tempId = `temp_${Date.now()}`;
+    const optimisticMsg: ChatMessage = {
+      id: tempId,
+      segmentId: targetRoomForTurn?.activeSegmentId || "seg_001",
+      role: "user",
+      content: displayContent,
+      attachments: outgoingAttachments,
+      createdAt: new Date().toISOString(),
+      estimatedTokens: 0,
+      meta: {
+        kind: "normal",
+        ...(activeModelLabel ? { model: activeModelLabel } : {}),
+      },
+    };
+
+    if (!isDraftTurn && effectiveTargetRoom) {
+      delete pendingRoomNoticesRef.current[effectiveTargetRoom.id];
+      const baseMsgs = syncedMessagesBeforeSend ?? messages;
+      setMessages([...baseMsgs.filter((m) => m.meta?.kind !== "client_notice"), optimisticMsg]);
+    } else {
+      setDraftNotices([]);
+      setMessages([optimisticMsg]);
+    }
+
+    const prevLastMsgId = !isDraftTurn
+      ? (syncedMessagesBeforeSend ?? messages)[(syncedMessagesBeforeSend ?? messages).length - 1]?.id || ""
+      : "";
+
+    let targetRoomId = effectiveTargetRoom?.id || "";
+    let handledTerminalEvent = false;
+    let localStreamedText = "";
+    const pendingAutoExecuteSquadRef: {
+      current: {
+        plan: SquadPlanSpec;
+        recordKey: string;
+        room: VirtualRoom;
+      } | null;
+    } = { current: null };
+
+    const restoreFailedInput = () => {
+      if (!localStreamedText.trim() && text) {
+        setInputText(text);
+        const key = targetRoomId
+          ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
+          : `${DRAFT_TEXT_PREFIX}__draft__`;
+        writeStorage(key, text);
+      }
+      if (!localStreamedText.trim() && outgoingAttachments && outgoingAttachments.length > 0) {
+        setAttachments(outgoingAttachments);
+      }
+    };
+
+    const dedup = (list: ChatMessage[]) => {
+      const seen = new Set<string>();
+      return list.filter((m) => {
+        if (seen.has(m.id)) return false;
+        seen.add(m.id);
+        return true;
+      });
+    };
+
+    const isDetached = () => detachedStreamsRef.current.has(streamController);
+
+    const handlers = {
+      onRunStarted: (ev: { runId: string; roomId: string | null }) => {
+        currentRunId = ev.runId;
+        if (targetRoomId) {
+          liveRoomRunIdsRef.current[targetRoomId] = ev.runId;
+        }
+        if (!isDetached() && activeStreamAbortRef.current === streamController) {
+          activeTurnRunIdRef.current = ev.runId;
+        }
+      },
+      onRoomCreated: (newRoom: VirtualRoom) => {
+        targetRoomId = newRoom.id;
+        liveRoomRunIdsRef.current[newRoom.id] = currentRunId;
+        setRooms((prev) => [newRoom, ...prev.filter((r) => r.id !== newRoom.id)]);
+        setLiveRoomTurnStatuses((prev) => ({ ...prev, [newRoom.id]: "typing" }));
+        setBackgroundRunningRoomIds((prev) =>
+          prev.includes(newRoom.id) ? prev : [...prev, newRoom.id],
+        );
+        if (isDetached()) return;
+        activeTurnRoomIdRef.current = newRoom.id;
+        skipNextLoadRoomIdRef.current = newRoom.id;
+        pendingSegmentRestoreRef.current = null;
+        if (newRoom.personas[0]) {
+          setStreamingPersona(newRoom.personas[0]);
+          setPersonas((prev) =>
+            prev.some((p) => p.id === newRoom.personas[0].id)
+              ? prev
+              : [...prev, newRoom.personas[0]],
+          );
+        }
+        setDraftMode(false);
+        setActiveRoomId(newRoom.id);
+        setLiveTaskPlan((prev) =>
+          prev && !prev.roomId ? { ...prev, roomId: newRoom.id } : prev,
+        );
+      },
+      onSpeakerResolved: (persona: Persona, updatedRoom: VirtualRoom) => {
+        setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
+        setPersonas((prev) =>
+          prev.some((p) => p.id === persona.id)
+            ? prev.map((p) => (p.id === persona.id ? persona : p))
+            : [...prev, persona],
+        );
+        if (isDetached()) return;
+        setStreamingPersona(persona);
+      },
+      onPersonaInitialized: (persona: Persona, updatedRoom: VirtualRoom) => {
+        setRooms((prev) =>
+          prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)),
+        );
+        setPersonas((prev) =>
+          prev.some((p) => p.id === persona.id)
+            ? prev.map((p) => (p.id === persona.id ? persona : p))
+            : [...prev, persona],
+        );
+      },
+      onStepUpsert: (step: ExecutionStep) => {
+        if (isDetached()) return;
+        upsertStreamStep(step);
+      },
+      onPlanUpdate: (steps: TaskPlanStep[]) => {
+        if (isDetached()) return;
+        setLiveTaskPlan({
+          roomId: targetRoomId,
+          steps,
+          phase: "running",
+        });
+      },
+      onPermissionRequest: (req: PendingApprovalRequest) => {
+        if (isDetached()) return;
+        setPendingApprovals((prev) =>
+          prev.some((p) => p.requestId === req.requestId) ? prev : [...prev, req],
+        );
+      },
+      onPermissionResolved: (ev: { requestId: string }) => {
+        if (isDetached()) return;
+        setPendingApprovals((prev) => prev.filter((p) => p.requestId !== ev.requestId));
+      },
+      onDelta: (delta: string) => {
+        localStreamedText += delta;
+        if (isDetached()) return;
+        setStreamingText((prev) => prev + delta);
+      },
+      onAborted: async (ev: {
+        roomId: string;
+        partialSaved: boolean;
+        userMessage?: ChatMessage;
+        assistantMessage?: ChatMessage;
+        restoredUserText?: string;
+        restoredAttachments?: ChatAttachment[];
+        room?: VirtualRoom;
+      }) => {
+        handledTerminalEvent = true;
+        if (targetRoomId) {
+          clearLiveRoomTurnStatus(targetRoomId);
+          invalidateRoomMessagesCache(targetRoomId);
+        }
+        if (ev.room) {
+          setRooms((prev) => prev.map((r) => (r.id === ev.room!.id ? ev.room! : r)));
+        }
+        if (isDetached()) return;
+        clearStopFallbackTimer();
+        finalizeLiveTaskPlan(targetRoomId, "stopped");
+        if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
+          setMessages((prev) =>
+            dedup([
+              ...prev.filter((m) => m.id !== tempId),
+              ev.userMessage!,
+              ev.assistantMessage!,
+            ]),
+          );
+        } else {
+          // Aborted during thinking before any text emitted -> remove optimistic bubble & restore input
+          // only when the server explicitly provides `restoredUserText` (user Stop, not force-abort on delete/clear).
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          const restored = ev.restoredUserText;
+          if (restored && !isSystemSquadDispatchText(restored)) {
+            setInputText(restored);
+            const targetDraftKey = targetRoomId
+              ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
+              : `${DRAFT_TEXT_PREFIX}__draft__`;
+            writeStorage(targetDraftKey, restored);
+          }
+          if (ev.restoredAttachments && ev.restoredAttachments.length > 0) {
+            setAttachments(ev.restoredAttachments);
+          }
+        }
+      },
+      onDone: async (res: {
+        userMessage: ChatMessage;
+        assistantMessage: ChatMessage;
+        rollover: {
+          triggered: boolean;
+          fromSegmentId?: string;
+          toSegmentId?: string;
+          topicSummary?: string;
+        };
+        room: VirtualRoom;
+        plan?: TaskPlanStep[];
+        trace: TurnTrace;
+      }) => {
+        handledTerminalEvent = true;
+        clearLiveRoomTurnStatus(res.room.id);
+        invalidateRoomMessagesCache(res.room.id);
+
+        setRooms((prev) => {
+          const exists = prev.some((r) => r.id === res.room.id);
+          return exists
+            ? prev.map((r) => (r.id === res.room.id ? res.room : r))
+            : [res.room, ...prev];
+        });
+        // Sync any newly conjured group host persona into personas registry state
+        if (res.room.personas.length > 0) {
+          setPersonas((prev) => {
+            const byId = new Map(prev.map((p) => [p.id, p]));
+            for (const p of res.room.personas) {
+              byId.set(p.id, p);
+            }
+            return Array.from(byId.values());
+          });
+        }
+        setTraces((prev) => [res.trace, ...prev].slice(0, 30));
+
+        if (isDetached()) return;
+        clearStopFallbackTimer();
+        finalizeLiveTaskPlan(res.room.id, "completing", res.plan);
+
+        if (res.rollover.triggered && targetRoomId) {
+          const freshSeg = await api.getMessages(targetRoomId);
+          cacheRoomSegmentWindow(targetRoomId, freshSeg);
+          setMessages((prev) =>
+            dedup([
+              ...prev.filter((m) => m.id !== tempId),
+              res.userMessage,
+              res.assistantMessage,
+              ...freshSeg.messages,
+            ]),
+          );
+          syncSegmentPaginationState(targetRoomId, freshSeg);
+        } else {
+          setMessages((prev) =>
+            dedup([
+              ...prev.filter((m) => m.id !== tempId),
+              res.userMessage,
+              res.assistantMessage,
+            ]),
+          );
+        }
+        api
+          .listTrails()
+          .then((t) => setTrails(t.trails))
+          .catch(() => {});
+
+        // If Lead emitted a merge replan with explicit `autoExecute: true` inside an existing group,
+        // schedule seamless auto-execution right after this turn's `finally` releases `sending`.
+        if (uiPlugins["squad-board"] && isGroup && res.assistantMessage?.content) {
+          const parsedAuto = extractSquadPlanFromMessage(res.assistantMessage.content, language);
+          const autoKey = `${res.room.id}:${res.assistantMessage.id}`;
+          if (
+            parsedAuto.plan &&
+            parsedAuto.plan.mode === "merge" &&
+            parsedAuto.plan.autoExecute &&
+            !getSquadDispatchRecord(autoKey)
+          ) {
+            pendingAutoExecuteSquadRef.current = {
+              plan: parsedAuto.plan,
+              recordKey: autoKey,
+              room: res.room,
+            };
+          }
+        }
+      },
+      onError: async (msg: string) => {
+        handledTerminalEvent = true;
+        if (targetRoomId) {
+          clearLiveRoomTurnStatus(targetRoomId);
+          invalidateRoomMessagesCache(targetRoomId);
+        }
+        if (isDetached()) return;
+        clearStopFallbackTimer();
+        finalizeLiveTaskPlan(targetRoomId, "stopped");
+        if (targetRoomId) {
+          try {
+            const latestSeg = await api.getMessages(targetRoomId);
+            cacheRoomSegmentWindow(targetRoomId, latestSeg);
+            const pendingNotices = pendingRoomNoticesRef.current[targetRoomId] || [];
+            setMessages(
+              pendingNotices.length > 0
+                ? [...latestSeg.messages, ...pendingNotices]
+                : latestSeg.messages,
+            );
+            syncSegmentPaginationState(targetRoomId, latestSeg);
+          } catch {
+            setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          }
+        } else {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        }
+        restoreFailedInput();
+        appendSystemNotice(
+          `发送失败：${msg}`,
+          targetRoomId || undefined,
+          currentRunId ? `run_err:${currentRunId}` : undefined,
+        );
+      },
+    };
+
+    try {
+      if (isDraftTurn) {
+        await api.sendDraftMessageStream(displayContent, handlers, {
+          attachments: outgoingAttachments,
+          signal: streamController.signal,
+          locale: language,
+          runId: clientRunId,
+          disabledContextPlugins:
+            disabledContextPlugins.length > 0 ? disabledContextPlugins : undefined,
+        });
+      } else if (effectiveTargetRoom) {
+        await api.sendMessageStream(effectiveTargetRoom.id, displayContent, handlers, {
+          personaId: explicitLeadPersonaId,
+          attachments: outgoingAttachments,
+          autoHostIfUnspecified: isGroup && !explicitLeadPersonaId,
+          steerContinuation,
+          signal: streamController.signal,
+          locale: language,
+          runId: clientRunId,
+          disabledContextPlugins:
+            disabledContextPlugins.length > 0 ? disabledContextPlugins : undefined,
+        });
+      }
+      // If client aborted stream directly before receiving backend terminal event, reconcile cleanly
+      if (!handledTerminalEvent && streamController.signal.aborted) {
+        if (isDetached()) {
+          return;
+        }
+        if (targetRoomId) {
+          clearLiveRoomTurnStatus(targetRoomId);
+          await loadRoomMessages(targetRoomId).catch(() => {});
+        } else {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        }
+        if (!localStreamedText.trim() && text) {
+          setInputText(text);
+          const targetDraftKey = targetRoomId
+            ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
+            : `${DRAFT_TEXT_PREFIX}__draft__`;
+          writeStorage(targetDraftKey, text);
+        }
+      } else if (!handledTerminalEvent && !streamController.signal.aborted) {
+        if (isDetached()) return;
+        if (targetRoomId) clearLiveRoomTurnStatus(targetRoomId);
+        // Unexpected stream EOF (e.g. server hot-restart or transient disconnect) without terminal event
+        if (targetRoomId) {
+          try {
+            const latestSeg = await api.getMessages(targetRoomId);
+            cacheRoomSegmentWindow(targetRoomId, latestSeg);
+            const pendingNotices = pendingRoomNoticesRef.current[targetRoomId] || [];
+            setMessages(
+              pendingNotices.length > 0
+                ? [...latestSeg.messages, ...pendingNotices]
+                : latestSeg.messages,
+            );
+            syncSegmentPaginationState(targetRoomId, latestSeg);
+            const lastMsg = latestSeg.messages[latestSeg.messages.length - 1];
+            const gotNewAssistantReply =
+              lastMsg?.role === "assistant" && lastMsg.id !== prevLastMsgId;
+            if (!gotNewAssistantReply) {
+              restoreFailedInput();
+              appendSystemNotice(
+                "连接意外中断，未收到完整回复；已同步最新记录，可直接重试",
+                targetRoomId,
+              );
+            }
+          } catch {
+            setMessages((prev) => prev.filter((m) => m.id !== tempId));
+            restoreFailedInput();
+            appendSystemNotice("与后端连接意外中断，刚才的消息已退回输入框", targetRoomId);
+          }
+        } else {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          restoreFailedInput();
+          appendSystemNotice("连接意外中断，未收到回复，内容已退回输入框");
+        }
+      }
+    } catch (err) {
+      if (!streamController.signal.aborted && !isDetached()) {
+        if (targetRoomId) clearLiveRoomTurnStatus(targetRoomId);
+        if (targetRoomId) {
+          try {
+            const latestSeg = await api.getMessages(targetRoomId);
+            cacheRoomSegmentWindow(targetRoomId, latestSeg);
+            const pendingNotices = pendingRoomNoticesRef.current[targetRoomId] || [];
+            setMessages(
+              pendingNotices.length > 0
+                ? [...latestSeg.messages, ...pendingNotices]
+                : latestSeg.messages,
+            );
+            syncSegmentPaginationState(targetRoomId, latestSeg);
+            const lastMsg = latestSeg.messages[latestSeg.messages.length - 1];
+            if (lastMsg?.role === "assistant" && lastMsg.id !== prevLastMsgId) {
+              return;
+            }
+          } catch {
+            setMessages((prev) => prev.filter((m) => m.id !== tempId));
+          }
+        } else {
+          setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        }
+        restoreFailedInput();
+        appendSystemNotice(
+          `发送失败：${(err as Error).message}`,
+          targetRoomId || undefined,
+          currentRunId ? `run_err:${currentRunId}` : undefined,
+        );
+      }
+    } finally {
+      if (activeStreamAbortRef.current === streamController) {
+        clearStopFallbackTimer();
+        activeStreamAbortRef.current = null;
+        activeTurnRoomIdRef.current = "";
+        activeTurnRunIdRef.current = "";
+        setSending(false);
+        setStopping(false);
+        setStreamingText("");
+        setStreamingSteps([]);
+        setPendingApprovals([]);
+        setStreamingPersona(null);
+        setStreamingStartedAt(null);
+        setLiveTaskPlan((prev) =>
+          prev && (!prev.roomId || prev.roomId === targetRoomId) && prev.phase === "running"
+            ? { ...prev, phase: "stopped" }
+            : prev,
+        );
+        requestAnimationFrame(() => composerRef.current?.focus());
+        if (pendingAutoExecuteSquadRef.current) {
+          const toRun = pendingAutoExecuteSquadRef.current;
+          pendingAutoExecuteSquadRef.current = null;
+          window.setTimeout(() => {
+            void handleExecuteSquadPlan(
+              toRun.plan,
+              toRun.plan.delegates,
+              toRun.recordKey,
+              toRun.plan.removeMembers,
+              toRun.room,
+            );
+          }, 0);
+        }
+      }
+    }
+  };
+
+  // ==================== AI Conversation Control: Rewind / Undo / Continue / Regenerate ====================
+
+  const handleRequestRewindToMessage = (msg: ChatMessage, mode: "after" | "before") => {
+    if (!selectedRoom || sending || reviewRunning || Boolean(activeSquadLiveFlow)) return;
+    setConfirmRewind({ room: selectedRoom, msg, mode });
+  };
+
+  const handleConfirmRewind = async () => {
+    if (!confirmRewind || rewinding) return;
+    if (sending || reviewRunning || Boolean(activeSquadLiveFlow)) return;
+    const { room, msg, mode } = confirmRewind;
+    const roomId = room.id;
+    setRewinding(true);
+    try {
+      const res = await api.rewindToMessage(roomId, msg.id, mode);
+      invalidateRoomMessagesCache(roomId);
+      cacheRoomSegmentWindow(roomId, res.segment);
+      setRooms(res.rooms);
+      if (!draftModeRef.current && activeRoomIdRef.current === roomId) {
+        setMessages(res.segment.messages);
+        syncSegmentPaginationState(roomId, res.segment);
+      }
+
+      if (
+        mode === "before" &&
+        res.rewind.restoredInputText !== undefined &&
+        !draftModeRef.current &&
+        activeRoomIdRef.current === roomId
+      ) {
+        setInputText(res.rewind.restoredInputText);
+        writeStorage(`${DRAFT_TEXT_PREFIX}${roomId}`, res.rewind.restoredInputText);
+        setAttachments(res.rewind.restoredAttachments || []);
+      }
+      setConfirmRewind(null);
+      requestAnimationFrame(() => composerRef.current?.focus());
+    } catch (err) {
+      setConfirmRewind(null);
+      appendSystemNotice(`恢复历史节点失败：${(err as Error).message}`, roomId);
+    } finally {
+      setRewinding(false);
+    }
+  };
+
+  const handleContinueAborted = async (msg: ChatMessage) => {
+    if (!selectedRoom || sending || reviewRunning || Boolean(activeSquadLiveFlow)) return;
+    const isGroupRoom = selectedRoom.kind === "group" || selectedRoom.personas.length > 1;
+    const continueBase =
+      language === "en"
+        ? "Please continue directly from where you stopped without repeating what was already output."
+        : "请接着你刚才停止的位置继续说完，不要重复已经输出过的内容。";
+    if (isGroupRoom && msg.personaName) {
+      const lead = resolveGroupLeadPersonaClient(selectedRoom);
+      const isSpecificNonLead =
+        msg.personaId &&
+        (!lead || lead.id !== msg.personaId) &&
+        !msg.personaId.startsWith("persona_host_");
+      if (isSpecificNonLead) {
+        await handleSend(`@${msg.personaName} ${continueBase}`);
+        return;
+      }
+    }
+    await handleSend(continueBase);
+  };
+
+  // ==================== WeChat Actions ====================
+
+  const handleTogglePin = async (room: VirtualRoom) => {
+    try {
+      const res = await api.updateRoom(room.id, { pinned: !room.pinned });
+      setRooms(res.rooms);
+    } catch (err) {
+      appendSystemNotice(`操作失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleConfirmDeleteRoom = async () => {
+    if (!confirmDeleteRoom || deletingRoom) return;
+    const target = confirmDeleteRoom;
+    setDeletingRoom(true);
+    setDeleteRoomError(null);
+    try {
+      const res = await api.clearRoomChat(target.id);
+      setConfirmDeleteRoom(null);
+      setDeleteRoomError(null);
+      setRooms(res.rooms);
+      setPersonas(res.personas);
+      invalidateRoomMessagesCache(target.id);
+      clearLastRewindForRoom(target.id);
+      clearUnreadRoomStatus(target.id);
+      clearLiveRoomTurnStatus(target.id);
+      delete liveRoomRunIdsRef.current[target.id];
+      delete pendingRoomNoticesRef.current[target.id];
+      writeStorage(`${DRAFT_TEXT_PREFIX}${target.id}`, "");
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (currentActiveRoomId === target.id || activeTurnRoomIdRef.current === target.id) {
+        clearForegroundTurnState();
+      }
+      if (currentActiveRoomId === target.id) {
+        const next = pickFirstVisibleRoom(res.rooms, target.id);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
+          setAttachments([]);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+    } catch (err) {
+      setDeleteRoomError(
+        language === "en"
+          ? `Failed to delete chat: ${(err as Error).message}`
+          : `删除失败：${(err as Error).message}`,
+      );
+    } finally {
+      setDeletingRoom(false);
+    }
+  };
+
+  const handleConfirmBatchDeleteRooms = async () => {
+    if (!confirmBatchDeleteRooms || batchDeletingRooms) return;
+    const { rooms: targets, onDone } = confirmBatchDeleteRooms;
+    if (targets.length === 0) {
+      setConfirmBatchDeleteRooms(null);
+      return;
+    }
+    setBatchDeletingRooms(true);
+    try {
+      let latestRooms: VirtualRoom[] = rooms;
+      const deletedIds = new Set<string>();
+      for (const target of targets) {
+        try {
+          const res = await api.deleteRoom(target.id);
+          latestRooms = res.rooms;
+          deletedIds.add(target.id);
+        } catch {
+          // continue deleting remaining selected items cleanly
+        }
+      }
+      setRooms(latestRooms);
+      for (const rid of deletedIds) {
+        invalidateRoomMessagesCache(rid);
+        clearLastRewindForRoom(rid);
+        clearUnreadRoomStatus(rid);
+        clearLiveRoomTurnStatus(rid);
+        delete liveRoomRunIdsRef.current[rid];
+        delete pendingRoomNoticesRef.current[rid];
+        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+      }
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (deletedIds.has(currentActiveRoomId) || deletedIds.has(activeTurnRoomIdRef.current)) {
+        clearForegroundTurnState();
+      }
+      if (deletedIds.has(currentActiveRoomId)) {
+        const next = pickFirstVisibleRoom(latestRooms, currentActiveRoomId);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
+          setAttachments([]);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+      setConfirmBatchDeleteRooms(null);
+      onDone?.();
+    } finally {
+      setBatchDeletingRooms(false);
+    }
+  };
+
+  const handleConfirmBatchCleanContacts = async () => {
+    if (!confirmBatchCleanContacts || batchCleaningContacts) return;
+    const { rooms: targetRooms, personas: targetPersonas, onDone } = confirmBatchCleanContacts;
+    if (targetRooms.length === 0 && targetPersonas.length === 0) {
+      setConfirmBatchCleanContacts(null);
+      return;
+    }
+    setBatchCleaningContacts(true);
+    try {
+      let latestRooms: VirtualRoom[] = rooms;
+      let latestPersonas: Persona[] = personas;
+      const removedRoomIds = new Set<string>();
+      const removedPersonaIds = new Set<string>();
+
+      for (const persona of targetPersonas) {
+        try {
+          const res = await api.unfollowPersona(persona.id);
+          const remainingIds = new Set(res.rooms.map((r) => r.id));
+          for (const r of latestRooms) {
+            if (
+              !remainingIds.has(r.id) ||
+              (r.kind !== "group" &&
+                (r.primaryPersonaId === persona.id || r.personas[0]?.id === persona.id))
+            ) {
+              removedRoomIds.add(r.id);
+            }
+          }
+          latestRooms = res.rooms;
+          latestPersonas = res.personas;
+          removedPersonaIds.add(persona.id);
+        } catch {
+          // continue cleaning remaining items
+        }
+      }
+
+      for (const group of targetRooms) {
+        try {
+          const res = await api.deleteRoom(group.id);
+          latestRooms = res.rooms;
+          removedRoomIds.add(group.id);
+        } catch {
+          // continue cleaning remaining items
+        }
+      }
+
+      setRooms(latestRooms);
+      setPersonas(latestPersonas);
+      if (
+        (selectedContact?.kind === "persona" && removedPersonaIds.has(selectedContact.id)) ||
+        (selectedContact?.kind === "room" && removedRoomIds.has(selectedContact.id))
+      ) {
+        setSelectedContact(null);
+      }
+      for (const rid of removedRoomIds) {
+        invalidateRoomMessagesCache(rid);
+        clearLastRewindForRoom(rid);
+        clearUnreadRoomStatus(rid);
+        clearLiveRoomTurnStatus(rid);
+        delete liveRoomRunIdsRef.current[rid];
+        delete pendingRoomNoticesRef.current[rid];
+        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+      }
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (
+        removedRoomIds.has(currentActiveRoomId) ||
+        removedRoomIds.has(activeTurnRoomIdRef.current)
+      ) {
+        clearForegroundTurnState();
+      }
+      if (removedRoomIds.has(currentActiveRoomId)) {
+        const next = pickFirstVisibleRoom(latestRooms, currentActiveRoomId);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
+          setAttachments([]);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+      setConfirmBatchCleanContacts(null);
+      onDone?.();
+    } finally {
+      setBatchCleaningContacts(false);
+    }
+  };
+
+  const handleUnfollowPersona = async (persona: Persona) => {
+    try {
+      const res = await api.unfollowPersona(persona.id);
+      const remainingIds = new Set(res.rooms.map((r) => r.id));
+      const removedRoomIds = new Set<string>();
+      for (const r of rooms) {
+        if (
+          !remainingIds.has(r.id) ||
+          (r.kind !== "group" &&
+            (r.primaryPersonaId === persona.id || r.personas[0]?.id === persona.id))
+        ) {
+          removedRoomIds.add(r.id);
+        }
+      }
+
+      setRooms(res.rooms);
+      setPersonas(res.personas);
+      if (selectedContact?.kind === "persona" && selectedContact.id === persona.id) {
+        setSelectedContact(null);
+      }
+      for (const rid of removedRoomIds) {
+        invalidateRoomMessagesCache(rid);
+        clearLastRewindForRoom(rid);
+        clearUnreadRoomStatus(rid);
+        clearLiveRoomTurnStatus(rid);
+        delete liveRoomRunIdsRef.current[rid];
+        delete pendingRoomNoticesRef.current[rid];
+        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+      }
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (
+        removedRoomIds.has(currentActiveRoomId) ||
+        removedRoomIds.has(activeTurnRoomIdRef.current)
+      ) {
+        clearForegroundTurnState();
+      }
+      if (removedRoomIds.has(currentActiveRoomId)) {
+        const next = pickFirstVisibleRoom(res.rooms, currentActiveRoomId);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
+          setAttachments([]);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+    } catch (err) {
+      const msg =
+        language === "en"
+          ? `Failed to unfollow: ${(err as Error).message}`
+          : `取消关注失败：${(err as Error).message}`;
+      if (activeRailRef.current === "contacts") {
+        throw new Error(msg);
+      }
+      appendSystemNotice(msg);
+    }
+  };
+
+  const handleDissolveGroup = async (group: VirtualRoom) => {
+    try {
+      const res = await api.dissolveGroup(group.id);
+      setRooms(res.rooms);
+      setPersonas(res.personas);
+      invalidateRoomMessagesCache(group.id);
+      clearLastRewindForRoom(group.id);
+      clearUnreadRoomStatus(group.id);
+      clearLiveRoomTurnStatus(group.id);
+      delete liveRoomRunIdsRef.current[group.id];
+      delete pendingRoomNoticesRef.current[group.id];
+      writeStorage(`${DRAFT_TEXT_PREFIX}${group.id}`, "");
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (currentActiveRoomId === group.id || activeTurnRoomIdRef.current === group.id) {
+        clearForegroundTurnState();
+      }
+      if (currentActiveRoomId === group.id) {
+        const next = pickFirstVisibleRoom(res.rooms);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
+          setAttachments([]);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+    } catch (err) {
+      appendSystemNotice(`解散失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleAddPersonaToChat = async (targetRoom: VirtualRoom, personaId: string) => {
+    try {
+      const res = await api.addOrMergeMember(targetRoom.id, personaId);
+      setRooms(res.rooms);
+      if (res.alreadyMember) {
+        return;
+      }
+      if (res.createdNewGroup) {
+        if ((sending || reviewRunning) && res.room.id !== activeRoomId) {
+          detachForegroundTurnToBackground();
+        }
+        clearUnreadRoomStatus(res.room.id);
+        setDraftMode(false);
+        setDraftNotices([]);
+        setActiveRoomId(res.room.id);
+        setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${res.room.id}`));
+        setAttachments([]);
+      }
+    } catch (err) {
+      appendSystemNotice(`操作失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleBatchAddPersonasToChat = async (targetRoom: VirtualRoom, personaIds: string[]) => {
+    const unique = Array.from(new Set(personaIds.filter(Boolean)));
+    if (unique.length === 0) return;
+    if (unique.length === 1) {
+      await handleAddPersonaToChat(targetRoom, unique[0]);
+      return;
+    }
+    try {
+      if (targetRoom.kind !== "group") {
+        const memberIds = Array.from(
+          new Set([...targetRoom.personas.map((p) => p.id), ...unique]),
+        );
+        const created = await api.createGroup({ personaIds: memberIds });
+        setRooms(created.rooms);
+        if ((sending || reviewRunning) && created.room.id !== activeRoomId) {
+          detachForegroundTurnToBackground();
+        }
+        clearUnreadRoomStatus(created.room.id);
+        setDraftMode(false);
+        setDraftNotices([]);
+        setActiveRoomId(created.room.id);
+        setInputText(readStorage(`${DRAFT_TEXT_PREFIX}${created.room.id}`));
+        setAttachments([]);
+      } else {
+        let latestRooms = rooms;
+        for (const pid of unique) {
+          const res = await api.addOrMergeMember(targetRoom.id, pid);
+          latestRooms = res.rooms;
+        }
+        setRooms(latestRooms);
+      }
+    } catch (err) {
+      appendSystemNotice(`操作失败：${(err as Error).message}`);
+    }
+  };
+
+  // Keep unified Chat Info & Task Map tab titles/subtitles synced with active room & language
+  useEffect(() => {
+    setRightPaneTabs((prev) => {
+      let changed = false;
+      const next = prev.map((tab) => {
+        if (tab.id === CHAT_INFO_TAB_ID) {
+          const fresh = createChatInfoTab(selectedRoom, language);
+          if (tab.title !== fresh.title || tab.subtitle !== fresh.subtitle) {
+            changed = true;
+            return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
+          }
+        } else if (tab.id === SQUAD_BOARD_TAB_ID) {
+          const fresh = createSquadBoardTab(selectedRoom, language);
+          if (tab.title !== fresh.title || tab.subtitle !== fresh.subtitle) {
+            changed = true;
+            return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
+          }
+        }
+        return tab;
+      });
+      return changed ? next : prev;
+    });
+  }, [selectedRoom, language]);
+
+  const handleOpenChatInfo = useCallback(() => {
+    const tab = createChatInfoTab(selectedRoom, language);
+    setRightPaneTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tab.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+        return copy;
+      }
+      return [...prev, tab];
+    });
+    setActiveRightTabId(tab.id);
+    setRightPaneOpen(true);
+  }, [selectedRoom, language]);
+
+  const handleToggleChatInfo = useCallback(() => {
+    if (isChatInfoOpen) {
+      handleCloseRightTab(CHAT_INFO_TAB_ID);
+      return;
+    }
+    handleOpenChatInfo();
+  }, [isChatInfoOpen, handleCloseRightTab, handleOpenChatInfo]);
+
+  const handleOpenSquadBoard = useCallback(
+    (targetGroupId?: string) => {
+      if (!uiPlugins["squad-board"]) return;
+      if (!targetGroupId && isSquadBoardOpen) {
+        handleCloseRightTab(SQUAD_BOARD_TAB_ID);
+        return;
+      }
+      if (targetGroupId && targetGroupId !== activeRoomId) {
+        setActiveRail("chats");
+        setDraftMode(false);
+        setActiveRoomId(targetGroupId);
+      }
+      const refRoom =
+        (targetGroupId ? rooms.find((r) => r.id === targetGroupId) : null) || selectedRoom;
+      const tab = createSquadBoardTab(refRoom, language);
+      setRightPaneTabs((prev) => {
+        const idx = prev.findIndex((t) => t.id === tab.id);
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+          return copy;
+        }
+        return [...prev, tab];
+      });
+      setActiveRightTabId(tab.id);
+      setRightPaneOpen(true);
+    },
+    [uiPlugins, isSquadBoardOpen, handleCloseRightTab, activeRoomId, rooms, selectedRoom, language],
+  );
+
+  const handleExecuteSquadPlan = async (
+    plan: SquadPlanSpec,
+    selectedDelegates: SquadDelegateSpec[],
+    recordKey: string,
+    selectedRemovals?: SquadRemoveSpec[],
+    overrideSourceRoom?: VirtualRoom,
+  ) => {
+    const srcRoom = overrideSourceRoom ?? selectedRoom;
+    if (!srcRoom) return;
+    // Find the user's original message right before the Lead's proposal message AND capture
+    // earlier 1-on-1 context excerpts so promoting a 1v1 chat to a group never feels truncated.
+    const proposalMsgId = recordKey.includes(":") ? recordKey.split(":").slice(1).join(":") : "";
+    let sourceTimeline = messages;
+    if (srcRoom.kind !== "group" && hasMoreOlderMessages) {
+      try {
+        const wider = await api.getMessages(srcRoom.id, undefined, { limit: 100 });
+        if (wider.messages.length >= messages.length) {
+          sourceTimeline = wider.messages;
+        }
+      } catch {
+        // Fallback cleanly to currently loaded messages
+      }
+    }
+
+    let originalUserMessage: string | undefined;
+    let originalUserIdx = -1;
+    if (proposalMsgId) {
+      const idx = sourceTimeline.findIndex((m) => m.id === proposalMsgId);
+      const searchEnd = idx > 0 ? idx - 1 : sourceTimeline.length - 1;
+      for (let i = searchEnd; i >= 0; i -= 1) {
+        if (sourceTimeline[i].role === "user" && sourceTimeline[i].content.trim()) {
+          originalUserMessage = sourceTimeline[i].content.trim();
+          originalUserIdx = i;
+          break;
+        }
+      }
+    }
+    if (!originalUserMessage) {
+      for (let i = sourceTimeline.length - 1; i >= 0; i -= 1) {
+        if (sourceTimeline[i].role === "user" && sourceTimeline[i].content.trim()) {
+          originalUserMessage = sourceTimeline[i].content.trim();
+          originalUserIdx = i;
+          break;
+        }
+      }
+    }
+
+    const priorDirectExcerpts: GroupOriginExcerpt[] = [];
+    if (srcRoom.kind !== "group" && originalUserIdx > 0) {
+      const stripSquadFence = (raw: string) =>
+        raw.replace(/```tedcub-squad[\s\S]*?```/g, "").trim();
+      const rawPrior = sourceTimeline
+        .slice(0, originalUserIdx)
+        .filter((m) => (m.role === "user" || m.role === "assistant") && m.content.trim())
+        .map((m): GroupOriginExcerpt | null => {
+          const cleaned = m.role === "assistant" ? stripSquadFence(m.content) : m.content.trim();
+          if (!cleaned) return null;
+          return {
+            role: m.role as "user" | "assistant",
+            speakerName:
+              m.role === "user"
+                ? language === "en"
+                  ? "Me"
+                  : "我"
+                : m.personaName || srcRoom.personas[0]?.name || srcRoom.name,
+            content: cleaned.length > 800 ? `${cleaned.slice(0, 800)}…` : cleaned,
+            createdAt: m.createdAt,
+          };
+        })
+        .filter((item): item is GroupOriginExcerpt => Boolean(item));
+
+      if (rawPrior.length <= 12) {
+        priorDirectExcerpts.push(...rawPrior);
+      } else {
+        // Always preserve the very first 2 messages (initial prompt + reply) + most recent 10 turns
+        priorDirectExcerpts.push(...rawPrior.slice(0, 2), ...rawPrior.slice(-10));
+      }
+    }
+
+    const hadEarlierDirectHistory =
+      srcRoom.kind !== "group" &&
+      sourceTimeline.filter((m) => m.role === "user" && Boolean(m.content.trim())).length > 1;
+
+    try {
+      await executeShallowSquadDispatch({
+        recordKey,
+        sourceRoom: srcRoom,
+        originalUserMessage,
+        hadEarlierDirectHistory,
+        priorDirectExcerpts,
+        plan,
+        selectedDelegates,
+        selectedRemovals,
+        existingPersonas: personas,
+        callbacks: {
+          locale: language,
+          onRoomsAndPersonasUpdated: (nextRooms, nextPersonas) => {
+            setRooms(nextRooms);
+            setPersonas(nextPersonas);
+          },
+          onFocusGroup: (groupRoom) => {
+            clearLastRewindForRoom(srcRoom.id);
+            clearLastRewindForRoom(groupRoom.id);
+            setActiveRail("chats");
+            setDraftMode(false);
+            setDraftNotices([]);
+            if (groupRoom.id !== activeRoomIdRef.current) {
+              setViewingSegmentRoomId(null);
+              setOldestPrevSegId(null);
+              setHasMoreOlderMessages(false);
+              setOlderCursor(null);
+              setNextSegId(null);
+              setViewingSegmentId(null);
+              setViewingSegmentTopic(undefined);
+              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${groupRoom.id}`));
+              setAttachments([]);
+            }
+            setPreferredSquadGroupId(groupRoom.id);
+            setActiveRoomId(groupRoom.id);
+            // Open the Task Map tab automatically when a squad actually starts running
+            if (selectedDelegates.length > 0 && uiPlugins["squad-board"]) {
+              const tab = createSquadBoardTab(groupRoom, language);
+              setRightPaneTabs((prev) => {
+                const idx = prev.findIndex((t) => t.id === tab.id);
+                if (idx >= 0) {
+                  const copy = [...prev];
+                  copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+                  return copy;
+                }
+                return [...prev, tab];
+              });
+              setActiveRightTabId(tab.id);
+              setRightPaneOpen(true);
+            }
+          },
+          onGroupMessagesUpdated: async (groupRoomId) => {
+            invalidateRoomMessagesCache(groupRoomId);
+            const isActiveForegroundTurn =
+              activeTurnRoomIdRef.current === groupRoomId &&
+              Boolean(activeStreamAbortRef.current);
+            if (
+              !draftModeRef.current &&
+              activeRoomIdRef.current === groupRoomId &&
+              !steerInterruptInProgressRef.current &&
+              !isActiveForegroundTurn
+            ) {
+              await loadRoomMessages(groupRoomId).catch(() => {});
+            }
+          },
+          onSystemNotice: (msg, roomId) => {
+            appendSystemNotice(msg, roomId);
+          },
+        },
+      });
+    } catch (err) {
+      appendSystemNotice(
+        language === "en"
+          ? `Team dispatch failed: ${(err as Error).message}`
+          : `群聊分派失败：${(err as Error).message}`,
+        srcRoom.id,
+      );
+    }
+  };
+
+  const handleResumeSquadFlow = useCallback(
+    async (recordKey: string, mode: "with_latest" | "skip_current") => {
+      try {
+        await resumeSquadFlow({
+          recordKey,
+          mode,
+          allRooms: rooms,
+          existingPersonas: personas,
+          callbacks: {
+            locale: language,
+            onRoomsAndPersonasUpdated: (nextRooms, nextPersonas) => {
+              setRooms(nextRooms);
+              setPersonas(nextPersonas);
+            },
+            onFocusGroup: (groupRoom) => {
+              setActiveRail("chats");
+              setDraftMode(false);
+              setDraftNotices([]);
+              setActiveRoomId(groupRoom.id);
+            },
+            onGroupMessagesUpdated: async (groupRoomId) => {
+              invalidateRoomMessagesCache(groupRoomId);
+              const isActiveForegroundTurn =
+                activeTurnRoomIdRef.current === groupRoomId &&
+                Boolean(activeStreamAbortRef.current);
+              if (
+                !draftModeRef.current &&
+                activeRoomIdRef.current === groupRoomId &&
+                !steerInterruptInProgressRef.current &&
+                !isActiveForegroundTurn
+              ) {
+                await loadRoomMessages(groupRoomId).catch(() => {});
+              }
+            },
+            onSystemNotice: (msg, roomId) => {
+              appendSystemNotice(msg, roomId);
+            },
+          },
+        });
+      } catch (err) {
+        appendSystemNotice(
+          language === "en"
+            ? `Failed to resume flow: ${(err as Error).message}`
+            : `恢复群流程失败：${(err as Error).message}`,
+        );
+      }
+    },
+    [rooms, personas, language, invalidateRoomMessagesCache, loadRoomMessages, appendSystemNotice],
+  );
+
+  const handleAbandonSquadFlow = useCallback(
+    (groupRoomId: string) => {
+      abandonSquadFlow(groupRoomId, language);
+      setPausedSquadRecord(null);
+    },
+    [language],
+  );
+
+  const handleCreateAndAddPersona = async (
+    targetRoom: VirtualRoom,
+    payload: { name: string; bio: string; avatar: string },
+  ) => {
+    try {
+      const created = await api.createPersona({
+        name: payload.name,
+        avatar: payload.avatar,
+        role: payload.bio ? payload.bio.slice(0, 18) : "协作搭档",
+        bio: payload.bio,
+        systemPrompt: payload.bio
+          ? `你是「${payload.name}」。${payload.bio}`
+          : `你是「${payload.name}」，直接、清晰地参与对话协作。`,
+        inContacts: false,
+      });
+      setPersonas((prev) => [...prev, created.persona]);
+      await handleAddPersonaToChat(targetRoom, created.persona.id);
+    } catch (err) {
+      appendSystemNotice(`创建失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleRemoveGroupMember = async (roomId: string, personaId: string) => {
+    try {
+      const res = await api.removeGroupMember(roomId, personaId);
+      setRooms(res.rooms);
+    } catch (err) {
+      appendSystemNotice((err as Error).message, roomId);
+    }
+  };
+
+  const handleUpdateGroupMeta = async (
+    roomId: string,
+    payload: { name?: string; sharedBrief?: string },
+  ) => {
+    try {
+      const res = await api.updateRoom(roomId, payload);
+      setRooms(res.rooms);
+    } catch (err) {
+      appendSystemNotice(`更新失败：${(err as Error).message}`, roomId);
+    }
+  };
+
+  const handleOpenPersonaDirectMessage = async (
+    persona: Persona,
+    options?: { observeOnly?: boolean; groupRoomId?: string },
+  ) => {
+    const contextGroupId =
+      options?.groupRoomId ||
+      (selectedRoom && (selectedRoom.kind === "group" || selectedRoom.personas.length > 1)
+        ? selectedRoom.id
+        : undefined);
+    const isTempGroupPersona =
+      persona.inContacts !== true &&
+      (persona.id.startsWith("persona_host_") ||
+        (persona.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+    const effectiveObserveOnly = Boolean(
+      options?.observeOnly || (isTempGroupPersona && Boolean(contextGroupId)),
+    );
+    if (contextGroupId) {
+      setPreferredSquadGroupId(contextGroupId);
+    }
+
+    // If already in this persona's direct chat (and not archived), simply focus composer
+    if (
+      selectedRoom &&
+      !selectedRoom.archived &&
+      selectedRoom.kind !== "group" &&
+      (selectedRoom.primaryPersonaId === persona.id || selectedRoom.personas[0]?.id === persona.id)
+    ) {
+      setActiveRail("chats");
+      setDraftMode(false);
+      requestAnimationFrame(() => composerRef.current?.focus());
+      return;
+    }
+    try {
+      const res = await api.openDirectChat(persona.id, {
+        observeOnly: effectiveObserveOnly,
+        groupRoomId: contextGroupId,
+      });
+      // If the persona's direct chat was hidden ("不显示"), automatically restore it when messaging!
+      if (res.room.archived) {
+        const unhidden = await api.updateRoom(res.room.id, { archived: false });
+        setRooms(unhidden.rooms);
+      } else {
+        setRooms(res.rooms);
+      }
+      setPersonas(res.personas);
+      if ((sending || reviewRunning) && res.room.id !== activeRoomId) {
+        detachForegroundTurnToBackground();
+      }
+      setActiveRail("chats");
+      clearUnreadRoomStatus(res.room.id);
+      setDraftMode(false);
+      setDraftNotices([]);
+      setViewingSegmentRoomId(null);
+      setOldestPrevSegId(null);
+      setHasMoreOlderMessages(false);
+      setOlderCursor(null);
+      setNextSegId(null);
+      setViewingSegmentId(null);
+      setViewingSegmentTopic(undefined);
+      setActiveRoomId(res.room.id);
+      setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${res.room.id}`));
+      setAttachments([]);
+      if (!effectiveObserveOnly) {
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
+    } catch (err) {
+      const msg =
+        language === "en"
+          ? `Failed to open direct chat: ${(err as Error).message}`
+          : `打开私聊失败：${(err as Error).message}`;
+      if (activeRailRef.current === "contacts" || Boolean(profilePersona)) {
+        throw new Error(msg);
+      }
+      appendSystemNotice(msg);
+    }
+  };
+
+  const handleOpenContactRoom = async (room: VirtualRoom) => {
+    try {
+      if (room.archived) {
+        const res = await api.updateRoom(room.id, { archived: false });
+        setRooms(res.rooms);
+      }
+      if ((sending || reviewRunning) && room.id !== activeRoomId) {
+        detachForegroundTurnToBackground();
+      }
+      setActiveRail("chats");
+      clearUnreadRoomStatus(room.id);
+      setDraftMode(false);
+      setDraftNotices([]);
+      setViewingSegmentRoomId(null);
+      setOldestPrevSegId(null);
+      setHasMoreOlderMessages(false);
+      setOlderCursor(null);
+      setNextSegId(null);
+      setViewingSegmentId(null);
+      setViewingSegmentTopic(undefined);
+      if (room.kind === "group" || room.personas.length > 1) {
+        setPreferredSquadGroupId(room.id);
+      }
+      setActiveRoomId(room.id);
+      setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${room.id}`));
+      setAttachments([]);
+    } catch (err) {
+      const msg =
+        language === "en"
+          ? `Failed to open chat: ${(err as Error).message}`
+          : `打开会话失败：${(err as Error).message}`;
+      if (activeRailRef.current === "contacts") {
+        throw new Error(msg);
+      }
+      appendSystemNotice(msg);
+    }
+  };
+
+  const handleCreateContactPersona = async (payload: {
+    name: string;
+    bio: string;
+    avatar: string;
+  }) => {
+    try {
+      const isEn = language === "en";
+      const created = await api.createPersona({
+        name: payload.name,
+        avatar: payload.avatar,
+        role: payload.bio ? payload.bio.slice(0, 24) : isEn ? "AI Partner" : "协作搭档",
+        bio: payload.bio,
+        systemPrompt: isEn
+          ? payload.bio
+            ? `You are ${payload.name}. ${payload.bio} Communicate directly, naturally, and concisely in English.`
+            : `You are ${payload.name}. Communicate directly, naturally, and concisely in English.`
+          : payload.bio
+            ? `你是「${payload.name}」。${payload.bio}`
+            : `你是「${payload.name}」，直接、清晰地参与对话协作。`,
+        inContacts: true,
+      });
+      setPersonas((prev) => [...prev, created.persona]);
+      setSelectedContact({ kind: "persona", id: created.persona.id });
+    } catch (err) {
+      const msg =
+        language === "en"
+          ? `Failed to create partner: ${(err as Error).message}`
+          : `创建失败：${(err as Error).message}`;
+      throw new Error(msg);
+    }
+  };
+
+  const handleSavePersonaProfile = async (
+    personaId: string,
+    payload: { name: string; avatar: string; bio: string; role?: string },
+  ) => {
+    try {
+      const res = await api.updatePersona(personaId, payload);
+      setRooms(res.rooms);
+      const list = await api.listPersonas();
+      setPersonas(list.personas);
+      setProfilePersona((prev) => (prev && prev.id === res.persona.id ? res.persona : prev));
+    } catch (err) {
+      throw new Error(`保存失败：${(err as Error).message}`);
+    }
+  };
+
+  const handleTogglePersonaContacts = async (persona: Persona, nextInContacts: boolean) => {
+    try {
+      const res = await api.setPersonaInContacts(persona.id, nextInContacts);
+      setRooms(res.rooms);
+      setPersonas(res.personas);
+      setProfilePersona((prev) => (prev && prev.id === res.persona.id ? res.persona : prev));
+    } catch (err) {
+      throw new Error(
+        language === "en"
+          ? `Failed to update Contacts: ${(err as Error).message}`
+          : `更新通讯录失败：${(err as Error).message}`,
+      );
+    }
+  };
+
+  const handleOpenOriginRoom = (sourceRoomId: string, leadPersonaId?: string) => {
+    const existing = rooms.find((r) => r.id === sourceRoomId && !r.archived);
+    if (existing) {
+      void handleOpenContactRoom(existing);
+      return;
+    }
+    const leadPersona = leadPersonaId ? personas.find((p) => p.id === leadPersonaId) : null;
+    if (leadPersona) {
+      void handleOpenPersonaDirectMessage(leadPersona);
+      return;
+    }
+    const archivedRoom = rooms.find((r) => r.id === sourceRoomId);
+    if (archivedRoom) {
+      void handleOpenContactRoom(archivedRoom);
+    }
+  };
+
+  // Seamless 50-item keyset lazy loading & segment navigation (no 24h day cutoff)
+  const handleLoadOlderSegment = useCallback(async () => {
+    if (!selectedRoom || loadingOlderMessages) return;
+    const reqRoomId = selectedRoom.id;
+    if (olderCursor) {
+      setLoadingOlderMessages(true);
+      try {
+        const older = await api.getMessages(reqRoomId, undefined, {
+          beforeTs: olderCursor.beforeTs,
+          beforeId: olderCursor.beforeId ?? undefined,
+          limit: 50,
+        });
+        if (draftModeRef.current || activeRoomIdRef.current !== reqRoomId) return;
+        setMessages((prev) => {
+          const seen = new Set(prev.map((m) => m.id));
+          const uniqueOlder = older.messages.filter((m) => !seen.has(m.id));
+          return [...uniqueOlder, ...prev];
+        });
+        setHasMoreOlderMessages(Boolean(older.hasMoreOlder));
+        setOlderCursor(
+          older.hasMoreOlder && older.nextBeforeTs != null
+            ? { beforeTs: older.nextBeforeTs, beforeId: older.nextBeforeId ?? null }
+            : null,
+        );
+        setOldestPrevSegId(older.previousSegmentId);
+      } finally {
+        setLoadingOlderMessages(false);
+      }
+      return;
+    }
+    if (!oldestPrevSegId) return;
+    setLoadingOlderMessages(true);
+    try {
+      const older = await api.getMessages(reqRoomId, oldestPrevSegId);
+      if (draftModeRef.current || activeRoomIdRef.current !== reqRoomId) return;
+      setMessages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const uniqueOlder = older.messages.filter((m) => !seen.has(m.id));
+        return [...uniqueOlder, ...prev];
+      });
+      setOldestPrevSegId(older.previousSegmentId);
+      setHasMoreOlderMessages(Boolean(older.previousSegmentId));
+    } finally {
+      setLoadingOlderMessages(false);
+    }
+  }, [selectedRoom, loadingOlderMessages, olderCursor, oldestPrevSegId]);
+
+  const handleLoadNextSegment = async () => {
+    if (!selectedRoom || !nextSegId) return;
+    if (nextSegId === selectedRoom.activeSegmentId) {
+      await loadRoomMessages(selectedRoom.id);
+      return;
+    }
+    await loadRoomMessages(selectedRoom.id, nextSegId);
+  };
+
+  const handleBackToLatestSegment = async () => {
+    if (!selectedRoom) return;
+    await loadRoomMessages(selectedRoom.id);
+  };
+
+  const handleJumpToSegment = async (
+    segmentId: string,
+    topicSummary?: string,
+    messageId?: string,
+  ) => {
+    if (!selectedRoom) return;
+    if (segmentId === selectedRoom.activeSegmentId) {
+      // Prefer continuous multi-segment active window; only switch to single-segment load
+      // if the targeted message is older than the latest 50-item window.
+      const loaded = await loadRoomMessages(selectedRoom.id);
+      if (messageId && loaded && !loaded.messages.some((m) => m.id === messageId)) {
+        await loadRoomMessages(selectedRoom.id, segmentId, topicSummary);
+      }
+    } else {
+      await loadRoomMessages(selectedRoom.id, segmentId, topicSummary);
+    }
+    if (messageId) {
+      flashHighlightMessage(messageId);
+    }
+  };
+
+  const handleJumpToSearchMessage = async (
+    roomId: string,
+    segmentId: string,
+    messageId: string,
+  ) => {
+    const alreadyInRoom = roomId === activeRoomId && !draftMode;
+    if (alreadyInRoom) {
+      setActiveRail("chats");
+      clearUnreadRoomStatus(roomId);
+      setMobileSidebarOpen(false);
+      if (!messages.some((m) => m.id === messageId)) {
+        const curRoom = rooms.find((r) => r.id === roomId);
+        if (curRoom && segmentId === curRoom.activeSegmentId) {
+          const loaded = await loadRoomMessages(roomId);
+          if (loaded && !loaded.messages.some((m) => m.id === messageId)) {
+            await loadRoomMessages(roomId, segmentId);
+          }
+        } else {
+          await loadRoomMessages(roomId, segmentId);
+        }
+      }
+      flashHighlightMessage(messageId);
+      return;
+    }
+    handleSelectRoom(roomId);
+    pendingSegmentRestoreRef.current = { roomId, segmentId, messageId };
+    flashHighlightMessage(messageId);
+  };
+
+  const handleForceRollover = async () => {
+    if (!selectedRoom) return;
+    const roomId = selectedRoom.id;
+    try {
+      const res = await api.forceRollover(roomId);
+      invalidateRoomMessagesCache(roomId);
+      cacheRoomSegmentWindow(roomId, res.segment);
+      setRooms((prev) => prev.map((r) => (r.id === res.room.id ? res.room : r)));
+      setMessages((prev) => {
+        const seen = new Set<string>();
+        return [...prev, ...res.segment.messages].filter((m) => {
+          if (seen.has(m.id)) return false;
+          seen.add(m.id);
+          return true;
+        });
+      });
+      syncSegmentPaginationState(roomId, res.segment);
+    } catch (err) {
+      const msg = `切段失败：${(err as Error).message}`;
+      if (showSettingsWindow) {
+        throw new Error(msg);
+      }
+      appendSystemNotice(msg, roomId);
+    }
+  };
+
+  const roomArtifactSuggestions = useMemo<SuggestedArtifactItem[]>(() => {
+    const seen = new Set<string>();
+    const list: SuggestedArtifactItem[] = [];
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const arts = extractArtifactsFromMessage(messages[i]);
+      for (const art of arts) {
+        if (!seen.has(art.path)) {
+          seen.add(art.path);
+          list.push({ path: art.path, label: art.label });
+          if (list.length >= 6) return list;
+        }
+      }
+    }
+    if (selectedRoom) {
+      for (const asset of [...selectedRoom.assets].reverse()) {
+        if (asset.kind === "file" && !seen.has(asset.location)) {
+          seen.add(asset.location);
+          list.push({ path: asset.location, label: asset.label });
+          if (list.length >= 6) return list;
+        }
+      }
+    }
+    // Same-source cross-room recent file fallback from backend room.assets (newest first)
+    const sortedRooms = [...rooms].sort(
+      (a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""),
+    );
+    for (const r of sortedRooms) {
+      if (selectedRoom && r.id === selectedRoom.id) continue;
+      for (const asset of [...(r.assets || [])].reverse()) {
+        if (asset.kind === "file" && !seen.has(asset.location)) {
+          seen.add(asset.location);
+          list.push({ path: asset.location, label: asset.label });
+          if (list.length >= 6) return list;
+        }
+      }
+    }
+    return list;
+  }, [messages, selectedRoom, rooms]);
+
+  const rightPaneQuickPanels = useMemo<RightPaneQuickPanelItem[]>(() => {
+    const items: RightPaneQuickPanelItem[] = [];
+    const isEn = language === "en";
+    if (selectedRoom) {
+      const isGroup = selectedRoom.kind === "group" || selectedRoom.personas.length > 1;
+      items.push({
+        pluginId: CHAT_INFO_PLUGIN_ID,
+        title: isEn ? (isGroup ? "Group Info" : "Chat Details") : isGroup ? "聊天信息" : "聊天详情",
+        subtitle: isEn ? "Members & chat settings" : "成员管理与会话设置",
+      });
+    }
+    if (uiPlugins["squad-board"] && selectedRoom) {
+      items.push({
+        pluginId: SQUAD_BOARD_PLUGIN_ID,
+        title: isEn ? "Task Map" : "任务脑图",
+        subtitle: isEn ? "Main task & member progress" : "主任务与成员分工进度",
+      });
+    }
+    return items;
+  }, [selectedRoom, uiPlugins, language]);
+
+  const handleToggleArtifactDrawer = useCallback(() => {
+    if (rightPaneOpen) {
+      handleCollapseRightPane();
+      return;
+    }
+    setRightPaneOpen(true);
+  }, [rightPaneOpen, handleCollapseRightPane]);
+
+  // Global shortcuts: Cmd+\ or Cmd+Shift+\ toggles between Left Sidebar and Right Pane
+  useEffect(() => {
+    const onLayoutKeyDown = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
+      if (e.key === "\\" && canToggleRightPane) {
+        e.preventDefault();
+        handleToggleArtifactDrawer();
+      }
+    };
+    window.addEventListener("keydown", onLayoutKeyDown);
+    return () => window.removeEventListener("keydown", onLayoutKeyDown);
+  }, [canToggleRightPane, handleToggleArtifactDrawer]);
+
+  const handleLeftDividerResizeStart = useCallback(() => {
+    dragStartWidthRef.current = effectiveLeftWidth;
+    setResizingPanel("left");
+  }, [effectiveLeftWidth]);
+
+  const handleLeftDividerResize = useCallback(
+    (delta: number) => {
+      setLeftSidebarWidth(clampLeftWidth(dragStartWidthRef.current + delta));
+    },
+    [clampLeftWidth],
+  );
+
+  const handleRightDividerResizeStart = useCallback(() => {
+    dragStartWidthRef.current = effectiveRightWidth;
+    setResizingPanel("right");
+  }, [effectiveRightWidth]);
+
+  const handleRightDividerResize = useCallback(
+    (delta: number) => {
+      setRightDrawerWidth(clampRightWidth(dragStartWidthRef.current + delta));
+    },
+    [clampRightWidth],
+  );
+
+  const handleDividerResizeEnd = useCallback(() => {
+    setResizingPanel(null);
+  }, []);
+
+  // When observing a hidden temporary group spoke room (not shown in the outer left sidebar),
+  // expose a crisp `← 返回群聊` jump target in the ChatStage header so the user is never stranded
+  // even when the right pane is collapsed.
+  const observeReturnGroup = useMemo<{ id: string; name: string } | null>(() => {
+    if (draftMode || !selectedRoom || selectedRoom.kind === "group" || selectedRoom.personas.length > 1) {
+      return null;
+    }
+    const activeGroups = rooms.filter(
+      (r) => !r.archived && (r.kind === "group" || r.personas.length > 1),
+    );
+    if (activeGroups.length === 0) return null;
+    const primary =
+      selectedRoom.personas.find((p) => p.id === selectedRoom.primaryPersonaId) ||
+      selectedRoom.personas[0];
+    if (!primary) return null;
+
+    const isHiddenChild =
+      Boolean(selectedRoom.parentGroupId) &&
+      activeGroups.some((g) => g.id === selectedRoom.parentGroupId);
+    const isHiddenTempSpoke =
+      primary.inContacts !== true &&
+      (isEphemeralSquadPersona(primary) || isAutoConjuredHostPersona(primary)) &&
+      (activeGroups.some((g) => g.personas.some((p) => p.id === primary.id)) ||
+        !selectedRoom.userInitiatedDirect);
+
+    if (!isHiddenChild && !isHiddenTempSpoke) {
+      return null;
+    }
+    const containsPrimary = (g: VirtualRoom) => g.personas.some((p) => p.id === primary.id);
+    if (preferredSquadGroupId) {
+      const preferred = activeGroups.find(
+        (g) => g.id === preferredSquadGroupId && containsPrimary(g),
+      );
+      if (preferred) return { id: preferred.id, name: preferred.name };
+    }
+    const latestRec = findLatestSquadRecordForRoom(selectedRoom.id);
+    if (latestRec?.groupRoomId) {
+      const recGroup = activeGroups.find((g) => g.id === latestRec.groupRoomId);
+      if (recGroup) return { id: recGroup.id, name: recGroup.name };
+    }
+    const matching = activeGroups
+      .filter(containsPrimary)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    if (matching.length > 0) {
+      return { id: matching[0].id, name: matching[0].name };
+    }
+    if (selectedRoom.parentGroupId) {
+      const parent = activeGroups.find((g) => g.id === selectedRoom.parentGroupId);
+      if (parent) return { id: parent.id, name: parent.name };
+    }
+    return null;
+  }, [draftMode, selectedRoom, rooms, preferredSquadGroupId]);
+
+  const activeInteractivePrompt = useMemo(() => {
+    if (draftMode || !selectedRoom || nextSegId || reviewRunning) {
+      return null;
+    }
+    if (sending || activeSquadLiveFlow) {
+      if (
+        activeSquadLiveFlow?.interactivePrompt &&
+        !dismissedPromptIds[activeSquadLiveFlow.interactivePrompt.id]
+      ) {
+        return activeSquadLiveFlow.interactivePrompt;
+      }
+      if (
+        liveInteractivePrompt &&
+        liveInteractivePrompt.roomId === selectedRoom.id &&
+        !dismissedPromptIds[liveInteractivePrompt.prompt.id]
+      ) {
+        return liveInteractivePrompt.prompt;
+      }
+      return null;
+    }
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      const m = messages[i];
+      if (m.role === "system") continue;
+      if (m.role === "assistant" && m.meta?.interactivePrompt) {
+        const prompt = m.meta.interactivePrompt;
+        if (!dismissedPromptIds[prompt.id]) {
+          return prompt;
+        }
+        break;
+      }
+      // Latest non-system message has no LLM-emitted prompt -> fall through to squad breakpoint check
+      break;
+    }
+    if (
+      liveInteractivePrompt &&
+      liveInteractivePrompt.roomId === selectedRoom.id &&
+      !dismissedPromptIds[liveInteractivePrompt.prompt.id]
+    ) {
+      return liveInteractivePrompt.prompt;
+    }
+
+    // Chat-native squad breakpoint confirmation: reuse Tedcub's existing bottom InteractivePromptTray
+    // instead of adding redundant top or sidebar banners!
+    if (pausedSquadRecord && (pausedSquadRecord.phase === "paused" || pausedSquadRecord.phase === "error")) {
+      const bpId = `squad_bp:${pausedSquadRecord.key}:${pausedSquadRecord.updatedAt}`;
+      if (dismissedPromptIds[bpId]) return null;
+      const isEn = language === "en";
+      const isErrorHalt = pausedSquadRecord.phase === "error";
+      const pausedIdx = pausedSquadRecord.pausedAtIndex ?? 0;
+      const pausedMember = pausedIdx >= 0 ? pausedSquadRecord.members[pausedIdx] : undefined;
+      const isGroupRoom = selectedRoom.kind === "group" || selectedRoom.personas.length > 1;
+      const isInMemberChat =
+        !isGroupRoom &&
+        Boolean(pausedMember?.subRoomId && pausedMember.subRoomId === selectedRoom.id);
+      const canSkip = pausedIdx >= 0 && pausedIdx < pausedSquadRecord.members.length;
+      const doneCount = pausedSquadRecord.members.filter((m) => m.status === "done").length;
+      const totalCount = pausedSquadRecord.members.length;
+      const memberLabel = pausedMember?.personaName || (isEn ? "next member" : "下一位成员");
+      const errDetail = pausedMember?.error || pausedMember?.statusReason;
+
+      const questionText = isInMemberChat
+        ? isEn
+          ? `Team flow paused at ${memberLabel}. Sync your latest result here and continue the rest of the team?`
+          : `群协作已在「${memberLabel}」处暂停，是否带当前最新结果继续推进后续成员？`
+        : pausedIdx === -1
+          ? isEn
+            ? `All members finished (${doneCount}/${totalCount}). Let the Lead wrap up and summarize now?`
+            : `全部成员已完成（${doneCount}/${totalCount}），是否立即由主控汇总收尾？`
+          : isErrorHalt
+            ? isEn
+              ? `${memberLabel} halted${errDetail ? ` (${errDetail})` : ""}. How would you like to proceed?`
+              : `「${memberLabel}」执行中断${errDetail ? `（${errDetail}）` : ""}，接下来怎么处理？`
+            : isEn
+              ? `${doneCount}/${totalCount} done. Continue automatically with ${memberLabel}?`
+              : `已完成 ${doneCount}/${totalCount}，是否继续由「${memberLabel}」接棒推进？`;
+
+      const options: InteractivePromptPayload["questions"][number]["options"] = [
+        {
+          id: "resume",
+          label: isErrorHalt
+            ? isEn
+              ? `Retry ${memberLabel} & continue`
+              : `重试「${memberLabel}」并继续`
+            : isInMemberChat
+              ? isEn
+                ? "Sync latest & continue flow"
+                : "带新结果继续后续流程"
+              : pausedIdx === -1
+                ? isEn
+                  ? "Yes, run Lead wrap-up"
+                  : "是，由主控汇总收尾"
+                : isEn
+                  ? `Yes, continue with ${memberLabel}`
+                  : `是，继续由「${memberLabel}」接棒`,
+          description: isEn
+            ? "Resumes from exact breakpoint without re-running completed steps"
+            : "从当前断点无损续跑，不重跑已完成成员",
+          recommended: true,
+        },
+      ];
+
+      if (canSkip) {
+        options.push({
+          id: "skip",
+          label: isEn ? `Skip ${memberLabel}` : `跳过「${memberLabel}」直接下一棒`,
+          description: isEn
+            ? "Mark this step skipped and hand off to the next member"
+            : "跳过当前节点，交给后续成员继续",
+        });
+      }
+
+      options.push({
+        id: "abandon",
+        label: isEn ? "No, stay in normal chat" : "先到这里，转回普通聊天",
+        description: isEn
+          ? "End this auto-pipeline cleanly; you can chat normally anytime"
+          : "结束本轮自动流水线，直接在下方正常对话即可",
+      });
+
+      const promptPayload: InteractivePromptPayload = {
+        id: bpId,
+        source: "harness-pi",
+        title: isErrorHalt
+          ? isEn
+            ? "Pipeline Halted"
+            : "流程异常停机"
+          : isEn
+            ? `Progress ${doneCount}/${totalCount}`
+            : `进度 ${doneCount}/${totalCount} · 断点确认`,
+        questions: [
+          {
+            id: "squad_bp_action",
+            kind: options.length === 2 ? "confirm" : "single",
+            question: questionText,
+            options,
+            allowCustom: false,
+          },
+        ],
+      };
+      return promptPayload;
+    }
+    return null;
+  }, [
+    draftMode,
+    selectedRoom,
+    nextSegId,
+    sending,
+    activeSquadLiveFlow,
+    reviewRunning,
+    messages,
+    dismissedPromptIds,
+    liveInteractivePrompt,
+    pausedSquadRecord,
+    language,
+  ]);
+
+  const handleSubmitInteractivePrompt = useCallback(
+    async (
+      formattedReply: string,
+      detail?: { promptId: string; selectedOptionIds: string[]; customText?: string },
+    ) => {
+      if (detail?.promptId?.startsWith("squad_bp:") && pausedSquadRecord) {
+        const picked = detail.selectedOptionIds[0];
+        if (picked === "resume") {
+          await handleResumeSquadFlow(pausedSquadRecord.key, "with_latest");
+          return;
+        }
+        if (picked === "skip") {
+          await handleResumeSquadFlow(pausedSquadRecord.key, "skip_current");
+          return;
+        }
+        if (picked === "abandon" && pausedSquadRecord.groupRoomId) {
+          await handleAbandonSquadFlow(pausedSquadRecord.groupRoomId);
+          return;
+        }
+      }
+      if (!formattedReply.trim()) return;
+      // Do NOT add prompt.id to dismissedPromptIds here: handleSend synchronously sets
+      // sending=true (hiding the tray immediately), and once sent the new user message
+      // supersedes the prompt naturally. If sending fails/aborts or the user later rewinds
+      // back to this message, the drawer cleanly reappears instead of being permanently suppressed.
+      await handleSend(formattedReply, []);
+    },
+    [handleSend, pausedSquadRecord, handleResumeSquadFlow, handleAbandonSquadFlow],
+  );
+
+  const handleDismissInteractivePrompt = useCallback(() => {
+    if (!activeInteractivePrompt) return;
+    const promptId = activeInteractivePrompt.id;
+    setDismissedPromptIds((prev) => {
+      if (prev[promptId]) return prev;
+      const next = { ...prev, [promptId]: true };
+      saveDismissedPromptIds(next);
+      return next;
+    });
+  }, [activeInteractivePrompt]);
+
+  // Project running/waiting_approval child sub-room statuses onto their parent group
+  // so Sidebar & Attention Tray ALWAYS reflect active background agents immediately after reload!
+  const projectedLiveRoomTurnStatuses = useMemo(() => {
+    const merged: Record<string, LiveRoomTurnStatus> = { ...liveRoomTurnStatuses };
+    for (const room of rooms) {
+      if (room.kind === "direct" && room.parentGroupId) {
+        const childState =
+          liveRoomTurnStatuses[room.id] ||
+          (backgroundRunningRoomIds.includes(room.id) ? "typing" : undefined);
+        if (childState) {
+          if (childState === "waiting_approval" || !merged[room.parentGroupId]) {
+            merged[room.parentGroupId] = childState;
+          }
+        }
+      }
+    }
+    for (const [squadGroupId, flow] of Object.entries(liveSquadFlowsByGroup)) {
+      const subState = flow.activeBackendRoomId
+        ? liveRoomTurnStatuses[flow.activeBackendRoomId]
+        : undefined;
+      merged[squadGroupId] = subState === "waiting_approval" ? "waiting_approval" : "typing";
+    }
+    return merged;
+  }, [liveRoomTurnStatuses, backgroundRunningRoomIds, rooms, liveSquadFlowsByGroup]);
+
+  const typingRoomIds = useMemo(() => {
+    const ids = new Set<string>(backgroundRunningRoomIds);
+    for (const [rid, state] of Object.entries(projectedLiveRoomTurnStatuses)) {
+      if (state === "typing") ids.add(rid);
+    }
+    for (const squadGroupId of Object.keys(liveSquadFlowsByGroup)) {
+      ids.add(squadGroupId);
+    }
+    if (sending || reviewRunning) {
+      const current = activeTurnRoomIdRef.current || activeRoomId;
+      if (current) ids.add(current);
+    }
+    return Array.from(ids);
+  }, [
+    backgroundRunningRoomIds,
+    projectedLiveRoomTurnStatuses,
+    liveSquadFlowsByGroup,
+    sending,
+    reviewRunning,
+    activeRoomId,
+  ]);
+
+  const roomStatusMap = useMemo(
+    () =>
+      buildRoomActivityStatusMap(
+        projectedLiveRoomTurnStatuses,
+        unreadRoomStatuses,
+        typingRoomIds,
+      ),
+    [projectedLiveRoomTurnStatuses, unreadRoomStatuses, typingRoomIds],
+  );
+
+  const attentionRooms = useMemo(() => {
+    const existingGroupIds = new Set(
+      rooms.filter((r) => r.kind === "group" && !r.archived).map((r) => r.id),
+    );
+    return rooms
+      .filter((room) => {
+        if (room.archived) return false;
+        const isHiddenSubRoom =
+          room.kind === "direct" &&
+          Boolean(room.parentGroupId) &&
+          existingGroupIds.has(room.parentGroupId!);
+        const st = roomStatusMap[room.id];
+        if (isHiddenSubRoom) {
+          return st === "waiting_approval";
+        }
+        return st === "awaiting_reply" || st === "waiting_approval" || st === "error";
+      })
+      .sort((a, b) => {
+        const aPin = a.pinned ? 1 : 0;
+        const bPin = b.pinned ? 1 : 0;
+        if (aPin !== bPin) return bPin - aPin;
+        return b.updatedAt.localeCompare(a.updatedAt);
+      });
+  }, [rooms, roomStatusMap]);
+
+  const attentionCount = attentionRooms.length;
+
+  // Stable callbacks so React.memo on ActivityRail / Sidebar / ContactsSidebar / RightPaneHost skips
+  // redundant re-renders during 60Hz AI streaming updates.
+  const latestUiActionsRef = useRef({
+    isPreviewOpen,
+    activeRail,
+    attentionRooms,
+    activeRoomId,
+    selectedRoomId: selectedRoom?.id,
+    handleCollapseRightPane,
+    handleSelectRoom,
+    handleStartDraft,
+    handleJumpToSearchMessage,
+    handleOpenChatInfo,
+    handleOpenSquadBoard,
+    openSettingsWindow,
+  });
+  latestUiActionsRef.current = {
+    isPreviewOpen,
+    activeRail,
+    attentionRooms,
+    activeRoomId,
+    selectedRoomId: selectedRoom?.id,
+    handleCollapseRightPane,
+    handleSelectRoom,
+    handleStartDraft,
+    handleJumpToSearchMessage,
+    handleOpenChatInfo,
+    handleOpenSquadBoard,
+    openSettingsWindow,
+  };
+
+  const handleSelectRailStable = useCallback((nextRail: RailSectionId) => {
+    const cur = latestUiActionsRef.current;
+    if (cur.isPreviewOpen) {
+      cur.handleCollapseRightPane();
+      setActiveRail(nextRail);
+      return;
+    }
+    if (nextRail === "chats" && cur.activeRail === "chats" && cur.attentionRooms.length > 0) {
+      const nextUnread =
+        cur.attentionRooms.find((r) => r.id !== cur.activeRoomId) || cur.attentionRooms[0];
+      if (nextUnread) {
+        cur.handleSelectRoom(nextUnread.id);
+      }
+    }
+    setActiveRail(nextRail);
+  }, []);
+
+  const handleOpenGeneralSettingsStable = useCallback(() => {
+    latestUiActionsRef.current.openSettingsWindow("general");
+  }, []);
+
+  const handleStartDraftStable = useCallback(() => {
+    latestUiActionsRef.current.handleStartDraft();
+  }, []);
+
+  const handleSelectRoomStable = useCallback((roomId: string) => {
+    latestUiActionsRef.current.handleSelectRoom(roomId);
+  }, []);
+
+  const handleSelectMessageHitStable = useCallback(
+    (roomId: string, segmentId: string, messageId: string) => {
+      void latestUiActionsRef.current.handleJumpToSearchMessage(roomId, segmentId, messageId);
+    },
+    [],
+  );
+
+  const handleRequestDeleteRoomStable = useCallback((r: VirtualRoom) => {
+    setConfirmDeleteRoom(r);
+  }, []);
+
+  const handleRequestBatchDeleteRoomsStable = useCallback(
+    (targets: VirtualRoom[], onDone?: () => void) => {
+      if (targets.length === 0) return;
+      setConfirmBatchDeleteRooms({ rooms: targets, onDone });
+    },
+    [],
+  );
+
+  const handleRequestBatchCleanContactsStable = useCallback(
+    (payload: { rooms: VirtualRoom[]; personas: Persona[] }, onDone?: () => void) => {
+      if (payload.rooms.length === 0 && payload.personas.length === 0) return;
+      setConfirmBatchCleanContacts({ ...payload, onDone });
+    },
+    [],
+  );
+
+  const handleSelectContactStable = useCallback((ref: SelectedContactRef) => {
+    setSelectedContact(ref);
+  }, []);
+
+  const handleSelectRightTabStable = useCallback((tabId: string) => {
+    setActiveRightTabId(tabId);
+  }, []);
+
+  const handleOpenRightPluginTabStable = useCallback((pluginId: string) => {
+    const cur = latestUiActionsRef.current;
+    if (pluginId === CHAT_INFO_PLUGIN_ID) {
+      cur.handleOpenChatInfo();
+    } else if (pluginId === SQUAD_BOARD_PLUGIN_ID) {
+      cur.handleOpenSquadBoard(cur.selectedRoomId);
+    }
+  }, []);
+
+  const handleToggleRightExpandStable = useCallback(() => {
+    setRightDrawerExpanded((prev) => !prev);
+  }, []);
+
+  // Pure-GPU 3-Layer Coordinate Geometry (ALL layers anchored `left: 0`, moved strictly via `translate3d`):
+  const desktopLeftW = hasDesktopLeft ? effectiveLeftWidth : 0;
+  const centerWidthForLeft = Math.max(240, effectiveCardWidth - desktopLeftW);
+  const centerWidthForRight =
+    viewportWidth < 680
+      ? effectiveCardWidth
+      : Math.max(240, effectiveCardWidth - effectiveRightWidth);
+
+  const isVisualLeftOpen = hasDesktopLeft && visualPaneMode === "left";
+  const isVisualRightOpen = visualPaneMode === "right" || visualPaneMode === "expanded";
+  const isVisualRightExpanded = visualPaneMode === "expanded";
+  const shouldAnimatePanes = isPaneAnimating && !resizingPanel;
+  const paneAnimClass = shouldAnimatePanes ? "tedcub-pane-layer--animating" : "";
+  const isAsymmetricWidths = hasDesktopLeft && effectiveLeftWidth !== effectiveRightWidth;
+
+  // Layer 1: Left Sidebar (`width = L`, GPU translate 0 <-> -L)
+  const leftLayerX = isVisualLeftOpen ? 0 : -effectiveLeftWidth;
+  const isLeftIdleHidden = !isVisualLeftOpen && !isPaneAnimating;
+  const leftSlotStyle: React.CSSProperties = {
+    width: `${effectiveLeftWidth}px`,
+    transform: `translate3d(${leftLayerX}px, 0, 0)`,
+    zIndex: 12,
+  };
+
+  // Layer 2: Center Stage (NEVER changes width during GPU slide; moves strictly via translate3d!)
+  const centerSlotWidth =
+    centerWidthMode === "left" ? centerWidthForLeft : centerWidthForRight;
+  const centerLayerX =
+    visualPaneMode === "left"
+      ? desktopLeftW
+      : visualPaneMode === "expanded"
+        ? -centerWidthForRight
+        : 0;
+  const isCenterIdleHidden = isVisualRightExpanded && !isPaneAnimating;
+  const centerSlotStyle: React.CSSProperties = {
+    width: `${centerSlotWidth}px`,
+    transform: `translate3d(${centerLayerX}px, 0, 0)`,
+    opacity: isVisualRightExpanded ? 0.35 : 1,
+    zIndex: 5,
+  };
+
+  // Layer 3: Right Pane (GPU translate W <-> C_right <-> 0; Fullscreen pins top-right buttons via inverse transform!)
+  const rightLayerWidth = rightFullWidth ? effectiveCardWidth : effectiveRightWidth;
+  const rightLayerX =
+    visualPaneMode === "left"
+      ? effectiveCardWidth
+      : visualPaneMode === "expanded"
+        ? 0
+        : centerWidthForRight;
+  const rightHeaderOffsetPx =
+    rightFullWidth && visualPaneMode === "right" ? -centerWidthForRight : 0;
+  const isRightIdleHidden = !isVisualRightOpen && !isPaneAnimating;
+  const rightSlotStyle: React.CSSProperties = {
+    width: `${rightLayerWidth}px`,
+    transform: `translate3d(${rightLayerX}px, 0, 0)`,
+    zIndex: 16,
+  };
+
+  return (
+    <>
+      {/* Transparent full-viewport capture layer while resizing so iframes never steal pointer events */}
+      {resizingPanel && (
+        <div
+          aria-hidden="true"
+          className="fixed inset-0 z-50 cursor-col-resize select-none"
+        />
+      )}
+
+      <div className="tedcub-frosted-base relative flex h-dvh w-full max-w-full overflow-hidden text-slate-900">
+        {/* WeChat-aligned Leftmost Vertical Activity Rail (76px, directly on native Apple frosted baseplate) */}
+        <div className="hidden h-full shrink-0 md:flex">
+          <ActivityRail
+            activeRail={activeRail}
+            typingCount={typingRoomIds.length}
+            attentionCount={attentionCount}
+            health={health}
+            onSelectRail={handleSelectRailStable}
+            onOpenSettings={handleOpenGeneralSettingsStable}
+          />
+        </div>
+
+        {/* Mobile Responsive Sidebar Overlay */}
+        {mobileSidebarOpen && (
+          <div className="fixed inset-0 z-40 flex md:hidden">
+            <div
+              onClick={() => setMobileSidebarOpen(false)}
+              className="fixed inset-0 bg-slate-900/32"
+            />
+            <div className="relative z-10 h-full shadow-2xl">
+              <Sidebar
+                rooms={rooms}
+                activeRoomId={activeRoomId}
+                typingRoomIds={typingRoomIds}
+                roomStatusMap={roomStatusMap}
+                draftMode={draftMode}
+                health={health}
+                showBrandAndSettings
+                onStartDraft={() => handleStartDraft()}
+                onSelectRoom={handleSelectRoom}
+                onSelectMessageHit={(roomId, segmentId, messageId) =>
+                  void handleJumpToSearchMessage(roomId, segmentId, messageId)
+                }
+                onTogglePin={handleTogglePin}
+                onRequestDeleteRoom={(r) => setConfirmDeleteRoom(r)}
+                onRequestBatchDeleteRooms={handleRequestBatchDeleteRoomsStable}
+                onOpenSettings={() => {
+                  setMobileSidebarOpen(false);
+                  openSettingsWindow("general");
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Outer Frosted Bezel Frame holding ONE Unified Floating Rounded White Card (Pure-GPU 3-Layer Sliding Blocks) */}
+        <main className="flex h-full min-w-0 flex-1 p-0 md:py-2 md:pr-2 md:pl-0">
+          <div
+            ref={unifiedCardRef}
+            className="tedcub-unified-card relative h-full min-w-0 flex-1 overflow-hidden"
+          >
+            {/* Layer 1: Left Column (pure GPU translate3d, 0 internal reflow) */}
+            {hasDesktopLeft && (
+              <div
+                style={leftSlotStyle}
+                aria-hidden={!isVisualLeftOpen}
+                className={`tedcub-pane-layer tedcub-pane-layer--isolated hidden md:block ${paneAnimClass} ${
+                  isLeftIdleHidden
+                    ? "tedcub-pane-layer--idle-hidden"
+                    : !isVisualLeftOpen
+                      ? "tedcub-pane-layer--offscreen"
+                      : ""
+                }`}
+              >
+                <div className="h-full w-full overflow-hidden">
+                  <div className={activeRail === "contacts" ? "h-full" : "hidden"}>
+                    <ContactsSidebar
+                      personas={personas}
+                      rooms={rooms}
+                      selectedContact={selectedContact}
+                      width={effectiveLeftWidth}
+                      hideRightBorder
+                      onSelectContact={handleSelectContactStable}
+                      onCreatePersona={handleCreateContactPersona}
+                      onRequestBatchCleanContacts={handleRequestBatchCleanContactsStable}
+                    />
+                  </div>
+                  <div className={activeRail === "chats" ? "h-full" : "hidden"}>
+                    <Sidebar
+                      rooms={rooms}
+                      activeRoomId={activeRoomId}
+                      typingRoomIds={typingRoomIds}
+                      roomStatusMap={roomStatusMap}
+                      draftMode={draftMode}
+                      health={health}
+                      width={effectiveLeftWidth}
+                      hideRightBorder
+                      onStartDraft={handleStartDraftStable}
+                      onSelectRoom={handleSelectRoomStable}
+                      onSelectMessageHit={handleSelectMessageHitStable}
+                      onTogglePin={handleTogglePin}
+                      onRequestDeleteRoom={handleRequestDeleteRoomStable}
+                      onRequestBatchDeleteRooms={handleRequestBatchDeleteRoomsStable}
+                      onOpenSettings={handleOpenGeneralSettingsStable}
+                    />
+                  </div>
+                </div>
+                <ResizableDivider
+                  direction="left"
+                  edge="right"
+                  hidden={!isVisualLeftOpen}
+                  onResizeStart={handleLeftDividerResizeStart}
+                  onResize={handleLeftDividerResize}
+                  onResizeEnd={handleDividerResizeEnd}
+                  onDoubleClick={() => setLeftSidebarWidth(clampLeftWidth(LAYOUT_LIMITS.LEFT_DEFAULT))}
+                  ariaLabel="拖动调整左侧栏宽度，双击恢复默认"
+                />
+              </div>
+            )}
+
+            {/* Layer 2: Center Column (pure GPU translate3d, 0 mid-animation reflow) */}
+            <div
+              style={centerSlotStyle}
+              aria-hidden={isVisualRightExpanded}
+              className={`tedcub-pane-layer tedcub-pane-layer--center flex min-w-0 flex-col overflow-hidden bg-white ${paneAnimClass} ${
+                isCenterIdleHidden
+                  ? "tedcub-pane-layer--idle-hidden"
+                  : isVisualRightExpanded
+                    ? "tedcub-pane-layer--offscreen"
+                    : ""
+              }`}
+            >
+              {activeRail === "contacts" && (
+                <ContactDetailStage
+                  selectedContact={selectedContact}
+                  personas={personas}
+                  rooms={rooms}
+                  onSelectContact={(ref) => setSelectedContact(ref)}
+                  onMessagePersona={handleOpenPersonaDirectMessage}
+                  onOpenRoom={handleOpenContactRoom}
+                  onUnfollowPersona={handleUnfollowPersona}
+                  onTogglePersonaContacts={handleTogglePersonaContacts}
+                  onDeleteGroupRoom={(r) => setConfirmDeleteRoom(r)}
+                  onSavePersonaProfile={handleSavePersonaProfile}
+                  leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
+                  onExpandLeftSidebar={handleCollapseRightPane}
+                  rightPaneOpen={isPreviewOpen}
+                  onToggleRightPane={canToggleRightPane ? handleToggleArtifactDrawer : undefined}
+                />
+              )}
+              <div
+                className={
+                  activeRail === "chats"
+                    ? "flex h-full min-w-0 flex-1 flex-col overflow-hidden"
+                    : "hidden"
+                }
+              >
+                {!draftMode && !selectedRoom && booting ? (
+                  <div className="flex h-full flex-1 items-center justify-center bg-white" />
+                ) : draftMode || !selectedRoom ? (
+                  <DraftStage
+                    inputText={inputText}
+                    attachments={attachments}
+                    sending={sending}
+                    stopping={stopping}
+                    hub={hub}
+                    health={health}
+                    rooms={rooms}
+                    enableMentions={uiPlugins["persona-mention"]}
+                    leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
+                    onExpandLeftSidebar={handleCollapseRightPane}
+                    rightPaneOpen={isPreviewOpen}
+                    onToggleRightPane={handleToggleArtifactDrawer}
+                    onOpenArtifact={handleOpenArtifact}
+                    onInputChange={handleInputChange}
+                    onAttachmentsChange={setAttachments}
+                    onSend={(override) => void handleSend(override)}
+                    onStop={handleStopGeneration}
+                    onSelectModel={handleQuickSelectModel}
+                    onOpenModelSettings={() => openSettingsWindow("model")}
+                    onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+                    notices={draftNotices}
+                    onNotice={(msg) => appendSystemNotice(msg)}
+                    onRefreshHealth={async () => {
+                      await refreshAll();
+                    }}
+                  />
+                ) : (
+                  <ChatStage
+                    room={selectedRoom}
+                    layoutWidthPx={centerSlotWidth}
+                    messages={messages}
+                    oldestPrevSegId={
+                      viewingSegmentRoomId === selectedRoom.id ? oldestPrevSegId : null
+                    }
+                    hasMoreOlder={
+                      viewingSegmentRoomId === selectedRoom.id ? hasMoreOlderMessages : false
+                    }
+                    loadingOlder={loadingOlderMessages}
+                    nextSegId={viewingSegmentRoomId === selectedRoom.id ? nextSegId : null}
+                    viewingSegmentId={
+                      viewingSegmentRoomId === selectedRoom.id ? viewingSegmentId : null
+                    }
+                    viewingSegmentTopic={
+                      viewingSegmentRoomId === selectedRoom.id ? viewingSegmentTopic : undefined
+                    }
+                    hub={hub}
+                    health={health}
+                    inputText={inputText}
+                    attachments={attachments}
+                    sending={sending || Boolean(activeSquadLiveFlow)}
+                    stopping={stopping}
+                    streamingText={activeSquadLiveFlow ? activeSquadLiveFlow.liveText : streamingText}
+                    streamingSteps={activeSquadLiveFlow ? activeSquadLiveFlow.steps : streamingSteps}
+                    taskPlan={
+                      activeSquadLiveFlow
+                        ? activeSquadLiveFlow.plan && activeSquadLiveFlow.plan.length > 0
+                          ? {
+                              roomId: selectedRoom.id,
+                              steps: activeSquadLiveFlow.plan,
+                              phase: "running" as const,
+                            }
+                          : null
+                        : liveTaskPlan &&
+                            (!liveTaskPlan.roomId || liveTaskPlan.roomId === selectedRoom.id)
+                          ? liveTaskPlan
+                          : null
+                    }
+                    onDismissTaskPlan={() => setLiveTaskPlan(null)}
+                    interactivePrompt={activeInteractivePrompt}
+                    onSubmitInteractivePrompt={handleSubmitInteractivePrompt}
+                    onDismissInteractivePrompt={handleDismissInteractivePrompt}
+                    pendingApprovals={
+                      activeSquadLiveFlow?.pendingApprovals &&
+                      activeSquadLiveFlow.pendingApprovals.length > 0
+                        ? [
+                            ...pendingApprovals,
+                            ...activeSquadLiveFlow.pendingApprovals.filter(
+                              (sa) => !pendingApprovals.some((pa) => pa.requestId === sa.requestId),
+                            ),
+                          ]
+                        : pendingApprovals
+                    }
+                    streamingPersona={
+                      activeSquadLiveFlow ? activeSquadLiveFlow.speaker : streamingPersona
+                    }
+                    streamingBadgeText={activeSquadLiveFlow ? activeSquadLiveFlow.badgeText : null}
+                    streamingStartedAt={
+                      activeSquadLiveFlow ? activeSquadLiveFlow.startedAt : streamingStartedAt
+                    }
+                    allPersonas={personas}
+                    allRooms={rooms}
+                    reviewRunning={reviewRunning}
+                    liveReview={liveReview}
+                    composerRef={composerRef}
+                    artifactDrawerOpen={isPreviewOpen}
+                    onToggleArtifactDrawer={handleToggleArtifactDrawer}
+                    enableMentions={uiPlugins["persona-mention"]}
+                    enableSquadPlugin={uiPlugins["squad-board"]}
+                    squadBoardOpen={isSquadBoardOpen}
+                    onOpenSquadBoard={uiPlugins["squad-board"] ? handleOpenSquadBoard : undefined}
+                    onExecuteSquadPlan={uiPlugins["squad-board"] ? handleExecuteSquadPlan : undefined}
+                    onOpenArtifact={handleOpenArtifact}
+                    onSelectModel={handleQuickSelectModel}
+                    onOpenModelSettings={() => openSettingsWindow("model")}
+                    onInputChange={handleInputChange}
+                    onAttachmentsChange={setAttachments}
+                    onSend={() => void handleSend()}
+                    onStop={handleStopGeneration}
+                    onResolveApproval={handleResolveApproval}
+                    onRewindToMessage={handleRequestRewindToMessage}
+                    onContinueAborted={(msg) => void handleContinueAborted(msg)}
+                    onLoadOlderSegment={handleLoadOlderSegment}
+                    onLoadNextSegment={handleLoadNextSegment}
+                    onBackToLatestSegment={handleBackToLatestSegment}
+                    chatInfoOpen={isChatInfoOpen}
+                    onOpenInfoSheet={handleToggleChatInfo}
+                    onOpenPersonaProfile={(p) => setProfilePersona(p)}
+                    highlightedMessageId={highlightedMessageId}
+                    onOpenOriginRoom={handleOpenOriginRoom}
+                    returnToGroup={observeReturnGroup}
+                    onReturnToGroup={(groupId) => handleSelectRoom(groupId)}
+                    onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+                    leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
+                    onExpandLeftSidebar={handleCollapseRightPane}
+                    onNotice={(msg) => appendSystemNotice(msg, selectedRoom.id)}
+                  />
+                )}
+              </div>
+            </div>
+
+            {/* Layer 3: Right Column (pure GPU translate3d + inverse-transform fullscreen expansion) */}
+            {rightPaneMounted && (
+              <div
+                style={rightSlotStyle}
+                aria-hidden={!isVisualRightOpen}
+                className={`tedcub-pane-layer tedcub-pane-layer--isolated ${paneAnimClass} ${
+                  shouldAnimatePanes && (isAsymmetricWidths || rightFullWidth)
+                    ? "tedcub-pane-layer--elevated"
+                    : ""
+                } ${
+                  isRightIdleHidden
+                    ? "tedcub-pane-layer--idle-hidden"
+                    : !isVisualRightOpen
+                      ? "tedcub-pane-layer--offscreen"
+                      : ""
+                }`}
+              >
+                <ResizableDivider
+                  direction="right"
+                  edge="left"
+                  hidden={!isVisualRightOpen || isVisualRightExpanded}
+                  onResizeStart={handleRightDividerResizeStart}
+                  onResize={handleRightDividerResize}
+                  onResizeEnd={handleDividerResizeEnd}
+                  onDoubleClick={() => setRightDrawerWidth(clampRightWidth(LAYOUT_LIMITS.RIGHT_DEFAULT))}
+                  ariaLabel="拖动调整右侧栏目宽度，双击恢复默认"
+                />
+                <div className="h-full w-full overflow-hidden">
+                  <RightPaneHost
+                    tabs={rightPaneTabs}
+                    activeTabId={activeRightTabId}
+                    recentItems={rightPaneRecent}
+                    roomSuggestions={roomArtifactSuggestions}
+                    quickPanels={rightPaneQuickPanels}
+                    expanded={isRightExpanded}
+                    hibernateHeavyContent={rightPaneBodyHibernated && !isPreviewOpen}
+                    headerRightOffsetPx={rightHeaderOffsetPx}
+                    headerRightAnimate={shouldAnimatePanes && rightFullWidth}
+                    onSelectTab={handleSelectRightTabStable}
+                    onCloseTab={handleCloseRightTab}
+                    onOpenArtifact={handleOpenArtifact}
+                    onOpenPluginTab={handleOpenRightPluginTabStable}
+                    renderPluginTab={(tab) => {
+                      if (tab.pluginId === CHAT_INFO_PLUGIN_ID) {
+                        return (
+                          <ChatInfoSheet
+                            room={selectedRoom}
+                            allPersonas={personas}
+                            onClose={() => handleCloseRightTab(CHAT_INFO_TAB_ID)}
+                            onOpenPersonaProfile={(p) => setProfilePersona(p)}
+                            onAddPersonaToChat={handleAddPersonaToChat}
+                            onBatchAddPersonasToChat={handleBatchAddPersonasToChat}
+                            onCreateAndAddPersona={handleCreateAndAddPersona}
+                            onRemoveGroupMember={handleRemoveGroupMember}
+                            onUpdateGroupMeta={handleUpdateGroupMeta}
+                            onTogglePin={handleTogglePin}
+                            onTogglePersonaContacts={handleTogglePersonaContacts}
+                            onRequestDeleteRoom={(r) => setConfirmDeleteRoom(r)}
+                            onDissolveGroup={(g) => setConfirmDissolveGroup(g)}
+                            onOpenSearch={() => setShowSearch(true)}
+                            onOpenSummaryBaton={() => setShowSummaryBaton(true)}
+                            onTriggerGroupReview={() => {
+                              setInputText((prev) =>
+                                prev.startsWith("@所有人") ? prev : `@所有人 ${prev}`,
+                              );
+                              requestAnimationFrame(() => composerRef.current?.focus());
+                            }}
+                          />
+                        );
+                      }
+                      if (tab.pluginId === SQUAD_BOARD_PLUGIN_ID && uiPlugins["squad-board"]) {
+                        return (
+                          <SquadBoardTab
+                            activeRoom={selectedRoom}
+                            allRooms={rooms}
+                            liveRoomTurnStatuses={liveRoomTurnStatuses}
+                            liveSquadFlow={
+                              activeSquadLiveFlow ||
+                              (preferredSquadGroupId
+                                ? liveSquadFlowsByGroup[preferredSquadGroupId] || null
+                                : null)
+                            }
+                            preferredGroupRoomId={preferredSquadGroupId}
+                            onJumpToDirectPersona={(p, opts) =>
+                              void handleOpenPersonaDirectMessage(p, opts)
+                            }
+                            onOpenGroupRoom={(groupId) => handleSelectRoom(groupId)}
+                          />
+                        );
+                      }
+                      return null;
+                    }}
+                    onRemoveRecent={handleRemoveRightRecent}
+                    onToggleExpand={handleToggleRightExpandStable}
+                    onToggleRightPane={handleToggleArtifactDrawer}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        </main>
+      </div>
+
+      {/* WeChat-style Minimal Persona Profile Card */}
+      <PersonaProfileModal
+        open={Boolean(profilePersona)}
+        persona={profilePersona}
+        onOpenChange={(v) => {
+          if (!v) setProfilePersona(null);
+        }}
+        onSendMessage={handleOpenPersonaDirectMessage}
+        onSaveProfile={handleSavePersonaProfile}
+        onToggleContacts={handleTogglePersonaContacts}
+      />
+
+      {/* Plain-text Summary / Baton Dialog */}
+      <SummaryBatonDialog
+        open={showSummaryBaton}
+        room={selectedRoom}
+        onOpenChange={setShowSummaryBaton}
+        onStartNewChatWithBaton={(plainText) => {
+          handleStartDraft(plainText);
+        }}
+      />
+
+      {/* Unified Two-Column Secondary Settings Window */}
+      <SettingsWindow
+        open={showSettingsWindow}
+        activeTab={settingsTab}
+        subTabs={settingsSubTabs}
+        onTabChange={(next) => {
+          setSettingsTab(next);
+          handleLoadSettingsTabData(next);
+        }}
+        onSubTabChange={(key, value) => {
+          setSettingsSubTabs((prev) => ({ ...prev, [key]: value }));
+        }}
+        onOpenChange={setShowSettingsWindow}
+        health={health}
+        room={selectedRoom}
+        hub={hub}
+        trails={trails}
+        traces={traces}
+        pluginStates={uiPlugins}
+        onTogglePlugin={handleToggleUiPlugin}
+        onSaveLlmAndContext={async (payload) => {
+          const { context, ...llmPayload } = payload;
+          const res = await api.updateLlmConfig(llmPayload);
+          const ctxRes = context ? await api.updateContextConfig(context) : null;
+          if (ctxRes?.hub) {
+            setHub(ctxRes.hub);
+          }
+          setHealth((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  llm: res.llm,
+                  providers: res.providers ?? prev.providers,
+                  kernelConfig: ctxRes?.context ?? prev.kernelConfig,
+                }
+              : prev,
+          );
+        }}
+        onAuthPolicyUpdated={() => {
+          void refreshSopStatus();
+        }}
+        onRestoredFromTrash={(updatedRooms, restoredRoom, updatedPersonas) => {
+          if ((sending || reviewRunning) && restoredRoom.id !== activeRoomId) {
+            detachForegroundTurnToBackground();
+          }
+          setRooms(updatedRooms);
+          if (updatedPersonas) setPersonas(updatedPersonas);
+          clearUnreadRoomStatus(restoredRoom.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          setActiveRail("chats");
+          setActiveRoomId(restoredRoom.id);
+          setInputText(readStorage(`${DRAFT_TEXT_PREFIX}${restoredRoom.id}`));
+          setAttachments([]);
+          void loadRoomMessages(restoredRoom.id);
+        }}
+        activeChatCount={
+          rooms.filter((r) => !r.archived && (!r.parentGroupId || r.kind === "group")).length
+        }
+        onAllChatsCleared={(updatedRooms, updatedPersonas) => {
+          if (sending || reviewRunning) {
+            detachForegroundTurnToBackground();
+          }
+          roomMessagesCacheRef.current.clear();
+          setRooms(updatedRooms);
+          setPersonas(updatedPersonas);
+          setUnreadRoomStatuses({});
+          setMessages([]);
+          setInputText("");
+          setAttachments([]);
+          handleStartDraft("", { skipDetach: true });
+        }}
+        onRefreshAll={async () => {
+          await refreshAll();
+        }}
+        onForceRollover={handleForceRollover}
+        onClearTraces={async () => {
+          await api.clearTraces();
+          setTraces([]);
+        }}
+        onTrailAdded={(nextTrails) => {
+          setTrails(nextTrails);
+        }}
+        onSynced={() => {
+          // SopInspectorDrawer renders quiet inline feedback directly inside SettingsWindow
+        }}
+        onLoadTabData={handleLoadSettingsTabData}
+      />
+
+      {/* History Search & Segment Bookmarks Dialog (Accessed via `...` -> 查找聊天记录) */}
+      <HistorySearchDialog
+        open={showSearch}
+        onOpenChange={setShowSearch}
+        roomId={selectedRoom?.id || ""}
+        roomLabel={selectedRoom?.name}
+        onJumpToSegment={handleJumpToSegment}
+      />
+
+      {/* Delete Chat Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmDeleteRoom)}
+        onOpenChange={(v) => {
+          if (!v && !deletingRoom) {
+            setConfirmDeleteRoom(null);
+            setDeleteRoomError(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {language === "en"
+                  ? `Delete chat with "${confirmDeleteRoom?.name}"?`
+                  : `删除与「${confirmDeleteRoom?.name}」的聊天？`}
+              </Dialog.Title>
+            </div>
+            <p className="mb-5 text-xs leading-relaxed text-slate-600">
+              {confirmDeleteRoom?.kind === "group"
+                ? language === "en"
+                  ? "This group chat will be moved to Trash in Settings → Archives & Trash and can be restored anytime."
+                  : "该群聊将移入「设置 → 聊天存档与恢复」回收站，随时可一键恢复。"
+                : language === "en"
+                  ? "This chat will be removed from your Chats list and its screen context reset to blank. The partner stays in Contacts, and full history remains recoverable in Settings → Archives & Trash."
+                  : "聊天将从左侧列表消失，再次找 Ta 发消息时将以空白上下文重新开聊；该搭档仍保留在通讯录中，全部历史记录也安全保存在「设置 → 聊天存档与恢复」回收站，随时可恢复。"}
+            </p>
+            {deleteRoomError && (
+              <p role="status" className="mb-4 text-[11.5px] leading-relaxed text-slate-500">
+                {deleteRoomError}
+              </p>
+            )}
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={deletingRoom}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {language === "en" ? "Cancel" : "取消"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={deletingRoom}
+                onClick={() => void handleConfirmDeleteRoom()}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {language === "en" ? "Delete Chat" : "确认删除"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Rewind / Restore Checkpoint Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmRewind)}
+        onOpenChange={(v) => {
+          if (!v && !rewinding) {
+            setConfirmRewind(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-slate-800">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
+                <RotateCcw className="h-4 w-4" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {confirmRewind?.mode === "before"
+                  ? language === "en"
+                    ? "Rewind & re-edit this message?"
+                    : "确认撤回并重新编辑？"
+                  : language === "en"
+                    ? "Restore conversation to this point?"
+                    : "确认恢复到此历史节点？"}
+              </Dialog.Title>
+            </div>
+            <p className="mb-3 text-xs leading-relaxed text-slate-600">
+              {confirmRewind?.mode === "before"
+                ? language === "en"
+                  ? "This message and all later replies will be withdrawn, its content will be placed back into the input box, and AI context will sync to this point."
+                  : "该消息及之后的回复将被撤回，原内容会退回底部输入框方便重新修改，AI 上下文也会同步回退到此节点。"
+                : language === "en"
+                  ? "All messages after this reply will be withdrawn, and AI context will sync to this checkpoint so you can continue from here."
+                  : "此条回复之后的对话内容将被撤回，AI 上下文会同步回退到这一步，方便你从这里重新往下聊。"}
+            </p>
+            {confirmRewind?.msg.content && (
+              <div className="mb-4 max-h-20 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
+                <span className="line-clamp-3 break-words">{confirmRewind.msg.content}</span>
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={rewinding}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {language === "en" ? "Cancel" : "取消"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={rewinding}
+                onClick={() => void handleConfirmRewind()}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {rewinding
+                  ? language === "en"
+                    ? "Rewinding…"
+                    : "正在回退…"
+                  : confirmRewind?.mode === "before"
+                    ? language === "en"
+                      ? "Rewind & Edit"
+                      : "确认撤回"
+                    : language === "en"
+                      ? "Restore Here"
+                      : "确认恢复"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Dissolve Group Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmDissolveGroup)}
+        onOpenChange={(v) => {
+          if (!v && !dissolvingGroup) {
+            setConfirmDissolveGroup(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {language === "en"
+                  ? `Dissolve group "${confirmDissolveGroup?.name}"?`
+                  : `解散群聊「${confirmDissolveGroup?.name}」？`}
+              </Dialog.Title>
+            </div>
+            <p className="mb-5 text-xs leading-relaxed text-slate-600">
+              {language === "en"
+                ? "The group chat and any active workflow in it will end. Saved contacts remain in your Contacts list, while temporary group roles will be cleaned up."
+                : "解散后该群聊及其自动协作流程将终止；已加入通讯录的常驻搭档会继续保留，临时拉入的群成员会自动收起清理。"}
+            </p>
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={dissolvingGroup}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {language === "en" ? "Cancel" : "取消"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={dissolvingGroup}
+                onClick={async () => {
+                  if (!confirmDissolveGroup || dissolvingGroup) return;
+                  const target = confirmDissolveGroup;
+                  setDissolvingGroup(true);
+                  try {
+                    await handleDissolveGroup(target);
+                    setConfirmDissolveGroup(null);
+                  } finally {
+                    setDissolvingGroup(false);
+                  }
+                }}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {dissolvingGroup
+                  ? language === "en"
+                    ? "Dissolving…"
+                    : "正在解散…"
+                  : language === "en"
+                    ? "Dissolve Group"
+                    : "确认解散"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Batch Delete Chats Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmBatchDeleteRooms)}
+        onOpenChange={(v) => {
+          if (!v && !batchDeletingRooms) {
+            setConfirmBatchDeleteRooms(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {language === "en"
+                  ? `Delete ${confirmBatchDeleteRooms?.rooms.length || 0} selected chats?`
+                  : `批量删除选中的 ${confirmBatchDeleteRooms?.rooms.length || 0} 个聊天？`}
+              </Dialog.Title>
+            </div>
+            <p className="mb-3 text-xs leading-relaxed text-slate-600">
+              {language === "en"
+                ? "These chats will be removed from your sidebar and safely moved to Settings → Archives & Trash, where they can be restored anytime."
+                : "这些聊天将从左侧列表移除，并安全移入「设置 → 聊天存档与恢复」回收站，随时可一键恢复。"}
+            </p>
+            {confirmBatchDeleteRooms && confirmBatchDeleteRooms.rooms.length > 0 && (
+              <div className="mb-4 max-h-24 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
+                {confirmBatchDeleteRooms.rooms
+                  .slice(0, 5)
+                  .map((r) => r.name)
+                  .join("、")}
+                {confirmBatchDeleteRooms.rooms.length > 5
+                  ? language === "en"
+                    ? ` and ${confirmBatchDeleteRooms.rooms.length - 5} more`
+                    : ` 等共 ${confirmBatchDeleteRooms.rooms.length} 项`
+                  : ""}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={batchDeletingRooms}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {language === "en" ? "Cancel" : "取消"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={batchDeletingRooms}
+                onClick={() => void handleConfirmBatchDeleteRooms()}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {batchDeletingRooms
+                  ? language === "en"
+                    ? "Deleting…"
+                    : "正在删除…"
+                  : language === "en"
+                    ? "Confirm Delete"
+                    : "确认删除"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Batch Clean Contacts & Groups Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmBatchCleanContacts)}
+        onOpenChange={(v) => {
+          if (!v && !batchCleaningContacts) {
+            setConfirmBatchCleanContacts(null);
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {(() => {
+                  const pCount = confirmBatchCleanContacts?.personas.length || 0;
+                  const gCount = confirmBatchCleanContacts?.rooms.length || 0;
+                  if (language === "en") {
+                    if (pCount > 0 && gCount > 0) {
+                      return `Clean up ${pCount} contacts & ${gCount} groups?`;
+                    }
+                    if (pCount > 0) return `Remove ${pCount} contact${pCount > 1 ? "s" : ""}?`;
+                    return `Delete ${gCount} group${gCount > 1 ? "s" : ""}?`;
+                  }
+                  if (pCount > 0 && gCount > 0) {
+                    return `批量清理 ${pCount} 位搭档与 ${gCount} 个群聊？`;
+                  }
+                  if (pCount > 0) return `移出选中的 ${pCount} 位常驻搭档？`;
+                  return `删除选中的 ${gCount} 个群聊？`;
+                })()}
+              </Dialog.Title>
+            </div>
+            <p className="mb-3 text-xs leading-relaxed text-slate-600">
+              {language === "en"
+                ? "Selected partners will be unfollowed from Contacts, and selected groups will be moved to Trash in Settings → Archives & Trash."
+                : "选中的常驻搭档将移出通讯录，选中的群聊将移入「设置 → 聊天存档与恢复」回收站，历史数据均安全保留。"}
+            </p>
+            {confirmBatchCleanContacts && (
+              <div className="mb-4 max-h-24 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
+                {[
+                  ...confirmBatchCleanContacts.rooms.map((r) => r.name),
+                  ...confirmBatchCleanContacts.personas.map((p) => p.name),
+                ]
+                  .slice(0, 5)
+                  .join("、")}
+                {confirmBatchCleanContacts.rooms.length +
+                  confirmBatchCleanContacts.personas.length >
+                5
+                  ? language === "en"
+                    ? ` and ${confirmBatchCleanContacts.rooms.length + confirmBatchCleanContacts.personas.length - 5} more`
+                    : ` 等共 ${confirmBatchCleanContacts.rooms.length + confirmBatchCleanContacts.personas.length} 项`
+                  : ""}
+              </div>
+            )}
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  disabled={batchCleaningContacts}
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                >
+                  {language === "en" ? "Cancel" : "取消"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                disabled={batchCleaningContacts}
+                onClick={() => void handleConfirmBatchCleanContacts()}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+              >
+                {batchCleaningContacts
+                  ? language === "en"
+                    ? "Cleaning…"
+                    : "正在清理…"
+                  : language === "en"
+                    ? "Confirm"
+                    : "确认清理"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </>
+  );
+}

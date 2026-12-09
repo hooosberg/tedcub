@@ -1,0 +1,2559 @@
+import crypto from "node:crypto";
+import { execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { serve } from "@hono/node-server";
+import dotenv from "dotenv";
+import { Hono, type Context } from "hono";
+import { cors } from "hono/cors";
+import { streamSSE } from "hono/streaming";
+import {
+  normalizeAppLocale,
+  SopKernel,
+  type ChatAttachment,
+  type TrailSign,
+} from "@chat-sop/sop-kernel";
+import type {
+  ApprovalDecision,
+  HarnessAuthPolicy,
+  PermissionProfilePreset,
+} from "@chat-sop/harness-auth";
+import {
+  ChatSopEngine,
+  detectInstalledExternalClis,
+  getPiCapabilitiesSnapshot,
+  handleTedcubMcpRequest,
+  processGuard,
+  type EngineMode,
+} from "@chat-sop/harness-pi";
+import { isExternalCliMode } from "@chat-sop/provider-plugins";
+import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
+import { SquadPipelineRunner } from "./squad-runner.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const prototypeRoot = path.resolve(__dirname, "../../..");
+
+function readAppVersionMeta(): {
+  name: string;
+  version: string;
+  build: string;
+  displayVersion: string;
+} {
+  let version = "0.0.1";
+  let build = "001";
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
+      version?: string;
+      tedcubBuild?: string;
+    };
+    if (raw.version && typeof raw.version === "string") version = raw.version.trim();
+    if (raw.tedcubBuild && typeof raw.tedcubBuild === "string") build = raw.tedcubBuild.trim();
+  } catch {
+    // fallback to defaults
+  }
+  return {
+    name: "Tedcub",
+    version,
+    build,
+    displayVersion: `v${version} (${build})`,
+  };
+}
+
+dotenv.config({ path: path.join(prototypeRoot, ".env") });
+
+const appVersionMeta = readAppVersionMeta();
+const defaultDataDir = process.env.TEDCUB_DATA_DIR?.trim()
+  ? path.resolve(process.env.TEDCUB_DATA_DIR.trim())
+  : path.resolve(prototypeRoot, "../data");
+
+const port = Number(process.env.PORT || 3789);
+const softLimit = Number(process.env.ROLLOVER_SOFT_TOKEN_LIMIT || 12000);
+const windowTurns = Number(process.env.ROLLOVER_WINDOW_TURNS || 6);
+const sopHubDir = process.env.SOP_HUB_DIR?.trim() || null;
+const sopCoreDir = process.env.SOP_CORE_DIR?.trim() || null;
+
+const kernel = new SopKernel({
+  dataDir: defaultDataDir,
+  rolloverSoftTokenLimit: Number.isFinite(softLimit) && softLimit > 0 ? softLimit : 12000,
+  rolloverWindowTurns: Number.isFinite(windowTurns) && windowTurns > 0 ? windowTurns : 6,
+  sopHubDir,
+  sopCoreDir,
+});
+
+const llmConfigFilePath = path.join(defaultDataDir, "tedcub-llm-config.json");
+
+interface PersistedLlmConfig {
+  mode?: EngineMode;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  updatedAt?: string;
+}
+
+function normalizeEngineMode(raw: unknown): EngineMode {
+  if (
+    raw === "gemini-cli" ||
+    raw === "claude-cli" ||
+    raw === "codex-cli" ||
+    raw === "opencode-cli" ||
+    raw === "zengate" ||
+    raw === "openai-compatible" ||
+    raw === "demo"
+  ) {
+    return raw;
+  }
+  return "demo";
+}
+
+function loadPersistedLlmConfig(): PersistedLlmConfig | null {
+  try {
+    if (!fs.existsSync(llmConfigFilePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(llmConfigFilePath, "utf8")) as PersistedLlmConfig;
+    if (!raw || typeof raw !== "object") return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedLlmConfig(patch: PersistedLlmConfig): void {
+  try {
+    fs.mkdirSync(path.dirname(llmConfigFilePath), { recursive: true });
+    const prev = loadPersistedLlmConfig() || {};
+    const next: PersistedLlmConfig = {
+      ...prev,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    fs.writeFileSync(llmConfigFilePath, `${JSON.stringify(next, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+  } catch (err) {
+    console.warn("[Config] failed to persist tedcub-llm-config.json:", err);
+  }
+}
+
+const persistedLlm = loadPersistedLlmConfig();
+const initialLlmMode =
+  (persistedLlm?.mode as EngineMode | undefined) ||
+  (process.env.LLM_MODE as EngineMode | undefined);
+const initialLlmBaseUrl = persistedLlm?.baseUrl || process.env.LLM_BASE_URL || "";
+const initialLlmApiKey = persistedLlm?.apiKey || process.env.LLM_API_KEY || "";
+const initialLlmModel =
+  persistedLlm?.model || process.env.LLM_MODEL || "deepseek-v4.1-flash-free";
+
+const engine = new ChatSopEngine(kernel, {
+  mode: initialLlmMode,
+  baseUrl: initialLlmBaseUrl,
+  apiKey: initialLlmApiKey,
+  model: initialLlmModel,
+});
+
+// Auto-connect ZenGate local gateway only when explicitly set to zengate or unconfigured on first launch
+const hasExplicitCustomEndpoint =
+  initialLlmMode === "openai-compatible" && Boolean(initialLlmBaseUrl);
+if (
+  initialLlmMode !== "demo" &&
+  !isExternalCliMode(initialLlmMode) &&
+  !hasExplicitCustomEndpoint &&
+  !initialLlmApiKey
+) {
+  engine
+    .connectZenGate(initialLlmModel || undefined)
+    .then((ok) => {
+      if (ok) {
+        const cfg = engine.getLlmPublicConfig();
+        console.log(
+          `ZenGate connected (${cfg.baseUrl}) -> model: ${cfg.model} (${cfg.availableModels.length} models)`,
+        );
+      } else {
+        console.log("ZenGate not detected; running in offline Demo mode");
+      }
+    })
+    .catch((err) => {
+      console.warn("ZenGate connect warning:", err);
+    });
+}
+
+const app = new Hono();
+const activeTurnHub = new ActiveTurnHub();
+const squadRunner = new SquadPipelineRunner({ kernel, engine, activeTurnHub });
+const mcpAuthToken = crypto.randomBytes(20).toString("hex");
+app.use("/api/*", cors());
+
+/**
+ * Immediately terminates all background execution (turn controller, pending approvals,
+ * active SSE turn hub state, and isolated child process group) for a room that is being
+ * deleted, cleared, hidden, dissolved, or unfollowed.
+ */
+function terminateRoomBackgroundWork(
+  roomId: string,
+  reason: string,
+  options?: { force?: boolean; clearSessionGrants?: boolean },
+) {
+  const shouldAbandonSquad =
+    reason === "room_cleared" ||
+    reason === "room_deleted" ||
+    reason === "group_dissolved" ||
+    reason === "room_archived";
+  if (shouldAbandonSquad) {
+    void squadRunner.abandonFlow(roomId).catch(() => {});
+  } else {
+    void squadRunner.stopFlowByRoom(roomId, "group", { reason }).catch(() => {});
+  }
+  const execRes = engine.terminateRoomExecution(roomId, reason, options);
+  const hubAborted = activeTurnHub.forceAbortRoom(roomId);
+  if (
+    execRes.abortedController ||
+    execRes.terminatedExecutions > 0 ||
+    execRes.disposedDaemons > 0 ||
+    execRes.cancelledApprovals > 0 ||
+    hubAborted
+  ) {
+    console.log(
+      `[ProcessGuard] terminated room=${roomId} reason=${reason} execs=${execRes.terminatedExecutions} daemons=${execRes.disposedDaemons} approvals=${execRes.cancelledApprovals} pids=[${execRes.killedPids.join(",")}]`,
+    );
+  }
+  return { ...execRes, hubAborted };
+}
+
+/**
+ * Authoritative whitelist safeguard: compares every tracked active turn, approval, and
+ * Tedcub-owned child process against the visible non-archived rooms in SopKernel.
+ * Any background task belonging to a room the user can no longer see is killed immediately.
+ */
+function reconcileAllWithWhitelist(reason = "whitelist_reconcile") {
+  const whitelist = engine.getVisibleRoomWhitelist();
+  const engineRes = engine.reconcileActiveRoomsWithWhitelist(reason);
+  const reapedHubRoomIds = activeTurnHub.reconcileWhitelist(whitelist);
+  const totalReaped =
+    engineRes.reapedCount +
+    engineRes.abortedControllers.length +
+    engineRes.cancelledApprovals +
+    reapedHubRoomIds.length;
+  if (totalReaped > 0) {
+    console.log(
+      `[ProcessGuard:Reaper] reason=${reason} reapedExecs=${engineRes.reapedCount} controllers=${engineRes.abortedControllers.length} hubRuns=${reapedHubRoomIds.length} approvals=${engineRes.cancelledApprovals} pids=[${engineRes.killedPids.join(",")}]`,
+    );
+  }
+  return {
+    ...engineRes,
+    reapedHubRoomIds,
+    whitelistCount: whitelist.size,
+  };
+}
+
+const stopPeriodicWhitelistReaper = (() => {
+  const intervalMs = Math.max(
+    1_000,
+    Number(process.env.PROCESS_WHITELIST_REAPER_MS || 5_000) || 5_000,
+  );
+  const timer = setInterval(() => {
+    try {
+      reconcileAllWithWhitelist("periodic_whitelist_reaper");
+    } catch (err) {
+      console.warn("[ProcessGuard:Reaper] sweep warning:", err);
+    }
+  }, intervalMs);
+  timer.unref();
+  return () => clearInterval(timer);
+})();
+
+/**
+ * Streams a server-owned ActiveTurnRun to a browser SSE subscriber.
+ * Disconnecting/refreshing the browser tab ONLY unsubscribes this HTTP stream
+ * and NEVER kills the underlying AI turn; only explicit POST /abort cancels it.
+ */
+function streamAttachedRunResponse(
+  c: Context,
+  run: ActiveTurnRun,
+  options?: { emitSnapshotFirst?: boolean; kickoff?: () => void },
+) {
+  c.header("Content-Type", "text/event-stream; charset=utf-8");
+  c.header("Cache-Control", "no-cache, no-transform");
+  c.header("Connection", "keep-alive");
+  c.header("X-Accel-Buffering", "no");
+  c.header("X-Tedcub-Run-Id", run.runId);
+
+  return streamSSE(c, async (stream) => {
+    let writeChain = Promise.resolve();
+    let closed = false;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    let unsubscribe: (() => void) | null = null;
+    const closeSubscriber = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      resolveDone();
+    };
+
+    const enqueue = (fn: () => Promise<unknown>) => {
+      writeChain = writeChain
+        .then(async () => {
+          if (!closed) await fn();
+        })
+        .catch(() => {
+          closeSubscriber();
+        });
+    };
+
+    stream.onAbort(closeSubscriber);
+    const reqSignal = c.req.raw.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        closeSubscriber();
+      } else {
+        reqSignal.addEventListener("abort", closeSubscriber, { once: true });
+      }
+    }
+
+    enqueue(() => stream.write(": connected\n\n"));
+    enqueue(() =>
+      stream.writeSSE({
+        event: "run_started",
+        data: JSON.stringify({
+          type: "run_started",
+          runId: run.runId,
+          roomId: run.roomId,
+          kind: run.kind,
+        }),
+      }),
+    );
+
+    const heartbeat = setInterval(() => {
+      enqueue(() => stream.write(": ping\n\n"));
+    }, 10_000);
+
+    try {
+      if (!closed) {
+        if (options?.emitSnapshotFirst) {
+          const snap = activeTurnHub.getSnapshot(run);
+          enqueue(() =>
+            stream.writeSSE({
+              event: "turn_snapshot",
+              data: JSON.stringify(snap),
+            }),
+          );
+        }
+
+        if (run.status !== "running") {
+          if (run.terminalEvent) {
+            const term = run.terminalEvent;
+            enqueue(() =>
+              stream.writeSSE({
+                event: term.type,
+                data: JSON.stringify(term),
+              }),
+            );
+          }
+          resolveDone();
+        } else {
+          unsubscribe = activeTurnHub.subscribe(run, (ev) => {
+            enqueue(() =>
+              stream.writeSSE({
+                event: ev.type,
+                data: JSON.stringify(ev),
+              }),
+            );
+            if (
+              ev.type === "done" ||
+              ev.type === "aborted" ||
+              ev.type === "error" ||
+              ev.type === "review_done" ||
+              ev.type === "review_aborted"
+            ) {
+              unsubscribe?.();
+              unsubscribe = null;
+              resolveDone();
+            }
+          });
+          options?.kickoff?.();
+        }
+
+        await donePromise;
+      }
+    } finally {
+      clearInterval(heartbeat);
+      unsubscribe?.();
+      unsubscribe = null;
+      if (reqSignal) {
+        reqSignal.removeEventListener("abort", closeSubscriber);
+      }
+      await writeChain;
+      closed = true;
+    }
+  });
+}
+
+// ==================== Health & Upstream SOP Core ====================
+
+app.get("/api/health", (c) => {
+  const hub = kernel.getHubSnapshot();
+  const sopCore = kernel.getUpstreamCoreStatus();
+  const authPolicy = engine.authManager.getPolicy();
+  return c.json({
+    ok: true,
+    app: appVersionMeta,
+    kernelConfig: kernel.getContextConfig(),
+    llm: engine.getLlmPublicConfig(),
+    providers: engine.listProviderPlugins(),
+    detectedClis: detectInstalledExternalClis(),
+    auth: {
+      preset: authPolicy.preset,
+      sandboxMode: authPolicy.sandboxMode,
+      approvalPolicy: authPolicy.approvalPolicy,
+      allowedDirectoriesCount: authPolicy.allowedDirectories.length,
+      pendingCount: engine.authManager.listPending().length,
+    },
+    sopCore,
+    hub: {
+      connected: hub.connected,
+      hubName: hub.hubName,
+      workspaceVersion: hub.workspaceVersion,
+      nodeCount: hub.nodes.length,
+      trailCount: hub.trails.length,
+      mountsCount: hub.mounts.length,
+      runsCount: hub.runsCount,
+    },
+  });
+});
+
+app.get("/api/hub", (c) => {
+  return c.json({ hub: kernel.getHubSnapshot(), sopCore: kernel.getUpstreamCoreStatus() });
+});
+
+app.get("/api/sop/status", (c) => {
+  return c.json({
+    sopCore: kernel.getUpstreamCoreStatus(),
+    hub: kernel.getHubSnapshot(),
+  });
+});
+
+app.post("/api/sop/sync", async (c) => {
+  let source: "local" | "upstream" = "local";
+  try {
+    const body = await c.req.json();
+    if (body?.source === "upstream") source = "upstream";
+  } catch {
+    // default local
+  }
+  const result = await kernel.syncUpstreamCore(source);
+  return c.json(result, result.ok ? 200 : 500);
+});
+
+app.post("/api/sop/activate", async (c) => {
+  const body = await c.req.json();
+  const query = String(body?.query || "*").trim();
+  const locale = body?.locale ? normalizeAppLocale(body.locale) : undefined;
+  const res = await kernel.activateSopForQuery(query, locale);
+  return c.json(res);
+});
+
+app.get("/api/sop/check-update", async (c) => {
+  const result = await kernel.checkUpstreamCoreUpdate();
+  return c.json(result, result.ok ? 200 : 502);
+});
+
+app.get("/api/sop/validate", (c) => {
+  const result = kernel.validateSopHubGraph();
+  return c.json(result);
+});
+
+app.post("/api/sop/backprop", async (c) => {
+  const body = await c.req.json();
+  const unitRef = String(body?.unitRef || "").trim();
+  const title = String(body?.title || "").trim();
+  const note = String(body?.note || "").trim();
+  const result = kernel.backpropFieldNote(unitRef, title, note);
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+// ==================== Personas (Global First-Class Registry) ====================
+
+app.get("/api/personas", (c) => {
+  return c.json({ personas: kernel.listPersonas() });
+});
+
+app.post("/api/personas", async (c) => {
+  const body = await c.req.json();
+  const persona = kernel.createPersona({
+    name: String(body.name || ""),
+    role: body.role ? String(body.role) : undefined,
+    bio: body.bio ? String(body.bio) : undefined,
+    systemPrompt: body.systemPrompt ? String(body.systemPrompt) : undefined,
+    avatar: body.avatar ? String(body.avatar) : undefined,
+    accentColor: body.accentColor ? String(body.accentColor) : undefined,
+    inContacts: typeof body.inContacts === "boolean" ? body.inContacts : undefined,
+  });
+  return c.json({ persona }, 201);
+});
+
+app.patch("/api/personas/:id", async (c) => {
+  const personaId = c.req.param("id");
+  const body = await c.req.json();
+  try {
+    const { persona, updatedRooms } = kernel.updatePersona(personaId, {
+      name: typeof body.name === "string" ? body.name : undefined,
+      avatar: typeof body.avatar === "string" ? body.avatar : undefined,
+      role: typeof body.role === "string" ? body.role : undefined,
+      bio: typeof body.bio === "string" ? body.bio : undefined,
+      systemPrompt: typeof body.systemPrompt === "string" ? body.systemPrompt : undefined,
+      accentColor: typeof body.accentColor === "string" ? body.accentColor : undefined,
+      inContacts: typeof body.inContacts === "boolean" ? body.inContacts : undefined,
+    });
+    return c.json({ persona, updatedRooms, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/personas/:id/contacts", async (c) => {
+  const personaId = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+  const inContacts = typeof body.inContacts === "boolean" ? body.inContacts : true;
+  try {
+    const res = kernel.setPersonaInContacts(personaId, inContacts);
+    return c.json(res);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/personas/:id/open-direct", async (c) => {
+  const personaId = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    observeOnly?: boolean;
+    groupRoomId?: string;
+  };
+  try {
+    const res = kernel.openDirectChatForPersona(personaId, {
+      observeOnly: Boolean(body?.observeOnly),
+      groupRoomId: typeof body?.groupRoomId === "string" ? body.groupRoomId : undefined,
+    });
+    return c.json({ ...res, personas: kernel.listPersonas() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/personas/:id/unfollow", (c) => {
+  const personaId = c.req.param("id");
+  const affectedDirectRooms = kernel
+    .listRooms()
+    .filter((r) => r.kind === "direct" && (r.primaryPersonaId === personaId || r.personas.some((p) => p.id === personaId)))
+    .map((r) => r.id);
+  const res = kernel.unfollowPersona(personaId);
+  if (!res.unfollowed) {
+    return c.json({ error: "Persona not found" }, 404);
+  }
+  for (const rid of affectedDirectRooms) {
+    terminateRoomBackgroundWork(rid, "persona_unfollowed", {
+      force: true,
+      clearSessionGrants: true,
+    });
+  }
+  reconcileAllWithWhitelist("persona_unfollowed");
+  return c.json(res);
+});
+
+// ==================== Uploads (Images & Files) ====================
+
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const TEXT_MIME_PREFIXES = ["text/", "application/json", "application/xml", "application/javascript", "application/typescript"];
+const TEXT_EXTS = new Set([
+  ".txt", ".md", ".markdown", ".json", ".yaml", ".yml", ".toml", ".csv",
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".go", ".rs",
+  ".html", ".css", ".sql", ".sh", ".xml", ".log", ".ini", ".env",
+]);
+
+function inferContentType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  const map: Record<string, string> = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".pdf": "application/pdf",
+    ".json": "application/json; charset=utf-8",
+    ".txt": "text/plain; charset=utf-8",
+    ".md": "text/markdown; charset=utf-8",
+    ".csv": "text/csv; charset=utf-8",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+const SAFE_INLINE_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+
+app.post("/api/uploads", async (c) => {
+  let body: Record<string, unknown>;
+  try {
+    body = (await c.req.json()) as Record<string, unknown>;
+  } catch {
+    return c.json({ error: "Invalid JSON upload payload" }, 400);
+  }
+  const name = String(body.name || "attachment").trim();
+  const mimeType = String(body.mimeType || "application/octet-stream").trim();
+  const base64Data = String(body.base64Data || "").trim();
+  if (!base64Data) {
+    return c.json({ error: "base64Data is required" }, 400);
+  }
+  if (base64Data.length > Math.ceil(MAX_UPLOAD_BYTES * 1.45)) {
+    return c.json({ error: "单个文件不能超过 10MB" }, 413);
+  }
+
+  const cleaned = base64Data.includes(",") ? base64Data.split(",").pop() || "" : base64Data;
+  const buffer = Buffer.from(cleaned, "base64");
+  if (buffer.length === 0) {
+    return c.json({ error: "Empty upload payload" }, 400);
+  }
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    return c.json({ error: "单个文件不能超过 10MB" }, 413);
+  }
+
+  const isImage = mimeType.startsWith("image/") && mimeType !== "image/svg+xml";
+  const ext = path.extname(name).toLowerCase();
+  const isTextLike =
+    !isImage &&
+    (TEXT_MIME_PREFIXES.some((p) => mimeType.startsWith(p)) || TEXT_EXTS.has(ext));
+  const textExcerpt = isTextLike ? buffer.toString("utf8").slice(0, 4000) : undefined;
+
+  const attachment = kernel.saveUpload({
+    name,
+    mimeType,
+    buffer,
+    kind: isImage ? "image" : "file",
+    textExcerpt,
+  });
+  return c.json({ attachment }, 201);
+});
+
+app.get("/api/uploads/:name", (c) => {
+  const storageName = c.req.param("name");
+  const fullPath = kernel.resolveUploadPath(storageName);
+  if (!fullPath) {
+    return c.json({ error: "Attachment not found" }, 404);
+  }
+  const buf = fs.readFileSync(fullPath);
+  const ext = path.extname(fullPath).toLowerCase();
+  const safeInline = SAFE_INLINE_IMAGE_EXTS.has(ext);
+  c.header("Content-Type", safeInline ? inferContentType(fullPath) : "application/octet-stream");
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("Content-Security-Policy", "default-src 'none'; sandbox");
+  if (!safeInline) {
+    const downloadName = path.basename(fullPath).replace(/["\r\n]/g, "_");
+    c.header("Content-Disposition", `attachment; filename="${downloadName}"`);
+  }
+  c.header("Cache-Control", "public, max-age=31536000, immutable");
+  return c.body(buf);
+});
+
+// ==================== Pi Layer Capabilities (Read-Only Surface) & Safe Artifact Preview ====================
+
+const ARTIFACT_MIME_MAP: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".ico": "image/x-icon",
+  ".avif": "image/avif",
+  ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
+  ".mp4": "video/mp4",
+  ".m4v": "video/mp4",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".ogv": "video/ogg",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".ogg": "audio/ogg",
+  ".flac": "audio/flac",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".xls": "application/vnd.ms-excel",
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".md": "text/markdown; charset=utf-8",
+  ".markdown": "text/markdown; charset=utf-8",
+  ".mdx": "text/markdown; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".jsonl": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".tsv": "text/tab-separated-values; charset=utf-8",
+  ".txt": "text/plain; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".srt": "text/plain; charset=utf-8",
+  ".vtt": "text/vtt; charset=utf-8",
+  ".ass": "text/plain; charset=utf-8",
+  ".ssa": "text/plain; charset=utf-8",
+  ".lrc": "text/plain; charset=utf-8",
+  ".sub": "text/plain; charset=utf-8",
+};
+
+const PREVIEW_CODE_EXTS = new Set([
+  ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".py", ".rb", ".swift", ".go", ".rs",
+  ".java", ".kt", ".c", ".cpp", ".h", ".hpp", ".cs", ".php", ".sh", ".zsh", ".bash", ".sql", ".css",
+  ".scss", ".less", ".xml", ".plist", ".yaml", ".yml", ".toml", ".ini", ".conf", ".diff", ".patch",
+  ".vue", ".svelte", ".astro",
+]);
+
+const PREVIEW_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".avif"]);
+const PREVIEW_VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".m4v", ".ogv"]);
+const PREVIEW_AUDIO_EXTS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
+const PREVIEW_SPREADSHEET_EXTS = new Set([".xlsx", ".xls", ".csv", ".tsv"]);
+
+function isSensitiveSecretPath(absPath: string): boolean {
+  const norm = absPath.toLowerCase();
+  const base = path.basename(norm);
+  if (
+    norm.includes("/.ssh/") ||
+    norm.includes("/.gnupg/") ||
+    norm.includes("/.aws/") ||
+    norm.includes("/library/keychains/")
+  ) {
+    return true;
+  }
+  if (base === ".env" || base.startsWith(".env.") || base.endsWith(".pem") || base.endsWith(".p12")) {
+    return true;
+  }
+  return false;
+}
+
+function isUnderDir(target: string, dir: string): boolean {
+  const rel = path.relative(path.resolve(dir), path.resolve(target));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveSafeArtifactPath(rawInput: string): { ok: true; absPath: string } | { ok: false; error: string; status: 400 | 403 | 404 } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { ok: false, error: "path 不能为空", status: 400 };
+  }
+
+  // Support /api/uploads/<storageName> URLs seamlessly
+  const uploadMatch = trimmed.match(/\/api\/uploads\/([^/?#]+)$/);
+  let candidate = "";
+  if (uploadMatch) {
+    const resolvedUpload = kernel.resolveUploadPath(decodeURIComponent(uploadMatch[1]));
+    if (!resolvedUpload) {
+      return { ok: false, error: "上传附件不存在", status: 404 };
+    }
+    candidate = resolvedUpload;
+  } else if (trimmed === "~" || trimmed.startsWith("~/")) {
+    candidate = path.resolve(os.homedir(), trimmed.slice(2));
+  } else if (path.isAbsolute(trimmed)) {
+    candidate = path.resolve(trimmed);
+  } else {
+    const bases = [
+      kernel.getConfig().sopHubDir,
+      prototypeRoot,
+      defaultDataDir,
+    ].filter((b): b is string => Boolean(b));
+    candidate = path.resolve(bases[0] || prototypeRoot, trimmed);
+    for (const b of bases) {
+      const p = path.resolve(b, trimmed);
+      if (fs.existsSync(p)) {
+        candidate = p;
+        break;
+      }
+    }
+  }
+
+  if (isSensitiveSecretPath(candidate)) {
+    return { ok: false, error: "安全策略禁止预览密钥/凭证类敏感文件", status: 403 };
+  }
+
+  if (!fs.existsSync(candidate)) {
+    return { ok: false, error: `文件不存在：${candidate}`, status: 404 };
+  }
+
+  const realPath = fs.realpathSync(candidate);
+  if (isSensitiveSecretPath(realPath)) {
+    return { ok: false, error: "安全策略禁止预览密钥/凭证类敏感文件", status: 403 };
+  }
+
+  const policy = engine.authManager.getPolicy();
+  const allowedRoots = [
+    os.homedir(),
+    defaultDataDir,
+    prototypeRoot,
+    os.tmpdir(),
+    "/tmp",
+    "/private/tmp",
+    ...(kernel.getConfig().sopHubDir ? [kernel.getConfig().sopHubDir!] : []),
+    ...policy.allowedDirectories,
+  ];
+  const inAllowedRoot = allowedRoots.some((root) => isUnderDir(realPath, root));
+  if (!inAllowedRoot && policy.preset !== "full-auto") {
+    return {
+      ok: false,
+      error: "文件不在可预览目录范围内",
+      status: 403,
+    };
+  }
+
+  return { ok: true, absPath: realPath };
+}
+
+function classifyPreviewKind(
+  ext: string,
+):
+  | "markdown"
+  | "html"
+  | "image"
+  | "svg"
+  | "pdf"
+  | "video"
+  | "audio"
+  | "docx"
+  | "spreadsheet"
+  | "json"
+  | "code"
+  | "text"
+  | "unsupported" {
+  if (ext === ".md" || ext === ".markdown" || ext === ".mdx") return "markdown";
+  if (ext === ".html" || ext === ".htm") return "html";
+  if (PREVIEW_IMAGE_EXTS.has(ext)) return "image";
+  if (ext === ".svg") return "svg";
+  if (ext === ".pdf") return "pdf";
+  if (PREVIEW_VIDEO_EXTS.has(ext)) return "video";
+  if (PREVIEW_AUDIO_EXTS.has(ext)) return "audio";
+  if (ext === ".docx") return "docx";
+  if (PREVIEW_SPREADSHEET_EXTS.has(ext)) return "spreadsheet";
+  if (ext === ".json" || ext === ".jsonl") return "json";
+  if (PREVIEW_CODE_EXTS.has(ext)) return "code";
+  if ([".txt", ".log", ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".sub"].includes(ext)) return "text";
+  return "unsupported";
+}
+
+app.get("/api/pi/capabilities", (c) => {
+  const snapshot = getPiCapabilitiesSnapshot({
+    sopHubDir: kernel.getConfig().sopHubDir || undefined,
+  });
+  const llmPub = engine.getLlmPublicConfig();
+  return c.json({
+    capabilities: snapshot,
+    engineMode: llmPub.mode,
+    model: llmPub.model,
+  });
+});
+
+app.get("/api/artifacts/meta", (c) => {
+  const rawPath = c.req.query("path") || "";
+  const resolved = resolveSafeArtifactPath(rawPath);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.error }, resolved.status);
+  }
+  const absPath = resolved.absPath;
+  const stat = fs.statSync(absPath);
+  const isDirectory = stat.isDirectory();
+  const ext = isDirectory ? "" : path.extname(absPath).toLowerCase();
+  const previewKind = isDirectory ? "unsupported" : classifyPreviewKind(ext);
+  const mimeType = isDirectory ? "inode/directory" : ARTIFACT_MIME_MAP[ext] || "application/octet-stream";
+
+  let textContent: string | undefined;
+  let truncated = false;
+  const MAX_TEXT_PREVIEW_BYTES = 512 * 1024;
+  if (
+    !isDirectory &&
+    ["markdown", "html", "json", "code", "text"].includes(previewKind)
+  ) {
+    const buf = fs.readFileSync(absPath);
+    if (buf.length > MAX_TEXT_PREVIEW_BYTES) {
+      textContent = buf.subarray(0, MAX_TEXT_PREVIEW_BYTES).toString("utf8");
+      truncated = true;
+    } else {
+      textContent = buf.toString("utf8");
+    }
+  }
+
+  return c.json({
+    artifact: {
+      name: path.basename(absPath),
+      path: absPath,
+      dirPath: isDirectory ? absPath : path.dirname(absPath),
+      ext,
+      isDirectory,
+      size: stat.size,
+      mtime: stat.mtime.toISOString(),
+      mimeType,
+      previewKind,
+      textContent,
+      truncated,
+      rawUrl: `/api/artifacts/raw?path=${encodeURIComponent(absPath)}`,
+    },
+  });
+});
+
+app.get("/api/artifacts/raw", (c) => {
+  const rawPath = c.req.query("path") || "";
+  const resolved = resolveSafeArtifactPath(rawPath);
+  if (!resolved.ok) {
+    return c.json({ error: resolved.error }, resolved.status);
+  }
+  const absPath = resolved.absPath;
+  const stat = fs.statSync(absPath);
+  if (stat.isDirectory()) {
+    return c.json({ error: "Cannot stream a directory" }, 400);
+  }
+  const ext = path.extname(absPath).toLowerCase();
+  const isMedia = PREVIEW_VIDEO_EXTS.has(ext) || PREVIEW_AUDIO_EXTS.has(ext);
+  const maxBytes = isMedia ? 512 * 1024 * 1024 : 50 * 1024 * 1024;
+  if (stat.size > maxBytes) {
+    return c.json({ error: "文件体积超出内置预览上限" }, 413);
+  }
+  const mime = ARTIFACT_MIME_MAP[ext] || "application/octet-stream";
+
+  // Support HTTP Byte-Range requests so WKWebView / Safari <video> & <audio> players stream and scrub smoothly
+  const rangeHeader = c.req.header("range");
+  if (rangeHeader && stat.size > 0) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (match) {
+      const start = match[1] ? Number.parseInt(match[1], 10) : 0;
+      const requestedEnd = match[2] ? Number.parseInt(match[2], 10) : Math.min(stat.size - 1, start + 4 * 1024 * 1024 - 1);
+      const end = Math.min(stat.size - 1, requestedEnd);
+      if (!Number.isNaN(start) && !Number.isNaN(end) && start <= end && start < stat.size) {
+        const chunkLen = end - start + 1;
+        const chunk = Buffer.allocUnsafe(chunkLen);
+        const fd = fs.openSync(absPath, "r");
+        try {
+          fs.readSync(fd, chunk, 0, chunkLen, start);
+        } finally {
+          fs.closeSync(fd);
+        }
+        return new Response(chunk, {
+          status: 206,
+          headers: {
+            "Content-Type": mime,
+            "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": String(chunkLen),
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+    }
+  }
+
+  const buf = fs.readFileSync(absPath);
+  c.header("Content-Type", mime);
+  c.header("Accept-Ranges", "bytes");
+  c.header("Content-Length", String(buf.length));
+  c.header("X-Content-Type-Options", "nosniff");
+  c.header("Cache-Control", "no-store");
+  if (ext === ".html" || ext === ".htm") {
+    c.header("Content-Security-Policy", "sandbox allow-scripts allow-forms");
+  }
+  return c.body(buf);
+});
+
+app.post("/api/artifacts/reveal", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { path?: string };
+  let rawPath = String(body.path || "").trim();
+  if (!rawPath) return c.json({ error: "path is required" }, 400);
+
+  if (rawPath.startsWith("file://")) {
+    try {
+      rawPath = decodeURIComponent(rawPath.replace(/^file:\/\//, ""));
+    } catch {
+      rawPath = rawPath.replace(/^file:\/\//, "");
+    }
+  }
+
+  let target = rawPath;
+  const uploadMatch = target.match(/\/api\/uploads\/([^/?#]+)$/);
+  if (uploadMatch) {
+    const resolvedUpload = kernel.resolveUploadPath(decodeURIComponent(uploadMatch[1]));
+    if (!resolvedUpload) {
+      return c.json({ error: `上传附件不存在：${rawPath}` }, 404);
+    }
+    target = resolvedUpload;
+  } else if (target === "~" || target.startsWith("~/")) {
+    target = path.resolve(os.homedir(), target.slice(2));
+  } else if (path.isAbsolute(target)) {
+    target = path.resolve(target);
+  } else {
+    const bases = [
+      kernel.getConfig().sopHubDir,
+      prototypeRoot,
+      defaultDataDir,
+    ].filter((b): b is string => Boolean(b));
+    let matched = path.resolve(bases[0] || prototypeRoot, target);
+    for (const b of bases) {
+      const candidate = path.resolve(b, target);
+      if (fs.existsSync(candidate)) {
+        matched = candidate;
+        break;
+      }
+    }
+    target = matched;
+  }
+
+  let revealTarget = target;
+  let openedParentFallback = false;
+  if (!fs.existsSync(revealTarget)) {
+    openedParentFallback = true;
+    const rootDir = path.parse(target).root;
+    let cursor = path.dirname(target);
+    let found = "";
+    while (cursor && cursor !== rootDir) {
+      if (fs.existsSync(cursor)) {
+        found = cursor;
+        break;
+      }
+      const next = path.dirname(cursor);
+      if (next === cursor) break;
+      cursor = next;
+    }
+    if (!found) {
+      return c.json({ error: `路径不存在：${target}` }, 404);
+    }
+    revealTarget = found;
+  }
+
+  try {
+    revealTarget = fs.realpathSync(revealTarget);
+  } catch {
+    // keep resolved path if realpath fails
+  }
+
+  const isDir = fs.statSync(revealTarget).isDirectory();
+  const cmd =
+    process.platform === "darwin"
+      ? { bin: "open", args: isDir ? [revealTarget] : ["-R", revealTarget] }
+      : process.platform === "win32"
+        ? { bin: "explorer", args: isDir ? [revealTarget] : [`/select,${revealTarget}`] }
+        : { bin: "xdg-open", args: [isDir ? revealTarget : path.dirname(revealTarget)] };
+
+  const execError = await new Promise<Error | null>((resolve) => {
+    execFile(cmd.bin, cmd.args, (err) => resolve(err || null));
+  });
+  if (execError) {
+    return c.json({ error: `无法打开文件夹：${execError.message}` }, 500);
+  }
+  return c.json({ ok: true, revealedPath: revealTarget, openedParentFallback });
+});
+
+// ==================== Archive DB (`chat.db`) & Timestamped Dataset ====================
+
+app.get("/api/archive/stats", (c) => {
+  return c.json({ stats: kernel.getArchiveStats() });
+});
+
+app.get("/api/archive/deleted", (c) => {
+  const beforeTsRaw = c.req.query("beforeTs");
+  const limitRaw = Number(c.req.query("limit") || 50);
+  const beforeTs = beforeTsRaw !== undefined && beforeTsRaw !== "" ? Number(beforeTsRaw) : undefined;
+  const page = kernel.listRecoverableTrashPaged({
+    beforeTs: beforeTs !== undefined && Number.isFinite(beforeTs) ? beforeTs : undefined,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+  });
+  return c.json(page);
+});
+
+app.post("/api/archive/rooms/:id/restore", (c) => {
+  const roomId = c.req.param("id");
+  const res = kernel.restoreRoom(roomId);
+  if (!res.room) return c.json({ error: "Deleted room not found" }, 404);
+  const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
+  return c.json({
+    ...res,
+    ...trashPage,
+    stats: kernel.getArchiveStats(),
+  });
+});
+
+app.delete("/api/archive/rooms/:id", (c) => {
+  const roomId = c.req.param("id");
+  terminateRoomBackgroundWork(roomId, "room_purged", { force: true, clearSessionGrants: true });
+  const res = kernel.purgeRoom(roomId);
+  if (!res.purged) return c.json({ error: "Room not found" }, 404);
+  const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
+  return c.json({
+    purged: res.purged,
+    ...trashPage,
+    stats: kernel.getArchiveStats(),
+  });
+});
+
+app.post("/api/archive/trash/purge-batch", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const purgeAll = Boolean(body?.purgeAll);
+  const rawIds = Array.isArray(body?.roomIds)
+    ? body.roomIds.filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0)
+    : [];
+
+  let purgedCount = 0;
+  if (purgeAll) {
+    // Drain all recoverable trash pages cleanly (handles >50 items without client pagination limits)
+    let guard = 0;
+    while (guard < 200) {
+      guard += 1;
+      const page = kernel.listRecoverableTrashPaged({ limit: 200 });
+      if (!page.deletedRooms.length) break;
+      let progressed = false;
+      for (const item of page.deletedRooms) {
+        terminateRoomBackgroundWork(item.id, "room_purged", {
+          force: true,
+          clearSessionGrants: true,
+        });
+        const res = kernel.purgeRoom(item.id);
+        if (res.purged) {
+          purgedCount += 1;
+          progressed = true;
+        }
+      }
+      if (!progressed) break;
+    }
+  } else {
+    for (const roomId of rawIds) {
+      terminateRoomBackgroundWork(roomId, "room_purged", {
+        force: true,
+        clearSessionGrants: true,
+      });
+      const res = kernel.purgeRoom(roomId);
+      if (res.purged) purgedCount += 1;
+    }
+  }
+
+  const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
+  return c.json({
+    purgedCount,
+    ...trashPage,
+    stats: kernel.getArchiveStats(),
+  });
+});
+
+app.post("/api/archive/clear-all-chats", (c) => {
+  let clearedCount = 0;
+
+  // 1. Clear active group chats first so packed temporary squad sub-rooms are safely unlinked/archived
+  const activeGroups = kernel.listRooms().filter((r) => r.kind === "group" && !r.archived);
+  for (const room of activeGroups) {
+    terminateRoomBackgroundWork(room.id, "room_cleared", {
+      force: true,
+      clearSessionGrants: true,
+    });
+    const res = kernel.clearRoomChat(room.id);
+    if (res.cleared) clearedCount += 1;
+  }
+
+  // 2. Clear remaining active direct chats (preserves saved Contacts & moves history to Trash)
+  const activeDirects = kernel.listRooms().filter((r) => r.kind === "direct" && !r.archived);
+  for (const room of activeDirects) {
+    terminateRoomBackgroundWork(room.id, "room_cleared", {
+      force: true,
+      clearSessionGrants: true,
+    });
+    const res = kernel.clearRoomChat(room.id);
+    if (res.cleared) clearedCount += 1;
+  }
+
+  const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
+  return c.json({
+    clearedCount,
+    rooms: kernel.listRooms(),
+    personas: kernel.listPersonas(),
+    ...trashPage,
+    stats: kernel.getArchiveStats(),
+  });
+});
+
+app.get("/api/archive/export", (c) => {
+  const snapshot = kernel.exportChatArchive();
+  c.header("Content-Disposition", `attachment; filename="chat-archive-${new Date().toISOString().slice(0, 10)}.json"`);
+  return c.json(snapshot);
+});
+
+app.get("/api/dataset/query", (c) => {
+  const query = c.req.query("q") || undefined;
+  const roomId = c.req.query("roomId") || undefined;
+  const since = c.req.query("since") || undefined;
+  const until = c.req.query("until") || undefined;
+  const beforeTsRaw = c.req.query("beforeTs");
+  const beforeId = c.req.query("beforeId") || undefined;
+  const windowHoursRaw = c.req.query("windowHours");
+  const limitRaw = Number(c.req.query("limit") || 50);
+  const incRaw = c.req.query("includeDeleted");
+  const includeDeleted = incRaw === undefined ? true : incRaw !== "0" && incRaw !== "false";
+
+  const beforeTs = beforeTsRaw !== undefined && beforeTsRaw !== "" ? Number(beforeTsRaw) : undefined;
+  const windowHours =
+    windowHoursRaw !== undefined && windowHoursRaw !== "" ? Number(windowHoursRaw) : 24;
+
+  const page = kernel.queryChatDatasetPaged({
+    query,
+    roomId,
+    since,
+    until,
+    beforeTs: beforeTs !== undefined && Number.isFinite(beforeTs) ? beforeTs : undefined,
+    beforeId,
+    windowHours: Number.isFinite(windowHours) ? windowHours : 24,
+    limit: Number.isFinite(limitRaw) ? limitRaw : 50,
+    includeDeleted,
+  });
+  return c.json({ ...page, count: page.records.length });
+});
+
+// ==================== Chats (Direct Persona Chats & Groups) ====================
+
+app.get("/api/rooms", (c) => {
+  return c.json({ rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+});
+
+app.post("/api/rooms", async (c) => {
+  const body = await c.req.json();
+  const room = kernel.createRoom({
+    name: String(body.name || "新建群聊"),
+    description: body.description ? String(body.description) : undefined,
+    icon: body.icon ? String(body.icon) : undefined,
+    goal: body.goal ? String(body.goal) : undefined,
+    activeSopName: body.activeSopName ? String(body.activeSopName) : undefined,
+  });
+  return c.json({ room }, 201);
+});
+
+app.post("/api/groups", async (c) => {
+  const body = await c.req.json();
+  const personaIds = Array.isArray(body.personaIds) ? body.personaIds.map(String) : [];
+  try {
+    const room = kernel.createGroupFromPersonas({
+      name: typeof body.name === "string" ? body.name : undefined,
+      icon: typeof body.icon === "string" ? body.icon : undefined,
+      goal: typeof body.goal === "string" ? body.goal : undefined,
+      leadPersonaId: typeof body.leadPersonaId === "string" ? body.leadPersonaId : undefined,
+      personaIds,
+    });
+    return c.json({ room, rooms: kernel.listRooms() }, 201);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.get("/api/rooms/active-turns", (c) => {
+  return c.json({
+    runningRoomIds: activeTurnHub.listRunningRoomIds(),
+    statuses: activeTurnHub.listActiveTurnStatuses(),
+  });
+});
+
+app.get("/api/rooms/turn-events", (c) => {
+  c.header("Content-Type", "text/event-stream; charset=utf-8");
+  c.header("Cache-Control", "no-cache, no-transform");
+  c.header("Connection", "keep-alive");
+  c.header("X-Accel-Buffering", "no");
+
+  return streamSSE(c, async (stream) => {
+    let writeChain = Promise.resolve();
+    let closed = false;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    let unsubscribe: (() => void) | null = null;
+    const closeSubscriber = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      resolveDone();
+    };
+
+    const enqueue = (fn: () => Promise<unknown>) => {
+      writeChain = writeChain
+        .then(async () => {
+          if (!closed) await fn();
+        })
+        .catch(() => {
+          closeSubscriber();
+        });
+    };
+
+    stream.onAbort(closeSubscriber);
+    const reqSignal = c.req.raw.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        closeSubscriber();
+      } else {
+        reqSignal.addEventListener("abort", closeSubscriber, { once: true });
+      }
+    }
+
+    enqueue(() => stream.write(": connected\n\n"));
+    enqueue(() =>
+      stream.writeSSE({
+        event: "turn_statuses_snapshot",
+        data: JSON.stringify({
+          type: "turn_statuses_snapshot",
+          runningRoomIds: activeTurnHub.listRunningRoomIds(),
+          statuses: activeTurnHub.listActiveTurnStatuses(),
+        }),
+      }),
+    );
+
+    const heartbeat = setInterval(() => {
+      enqueue(() => stream.write(": ping\n\n"));
+    }, 20_000);
+
+    try {
+      if (!closed) {
+        unsubscribe = activeTurnHub.subscribeGlobalStatus((ev) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "turn_status",
+              data: JSON.stringify(ev),
+            }),
+          );
+        });
+        await donePromise;
+      }
+    } finally {
+      clearInterval(heartbeat);
+      unsubscribe?.();
+      unsubscribe = null;
+      if (reqSignal) {
+        reqSignal.removeEventListener("abort", closeSubscriber);
+      }
+      await writeChain.catch(() => {});
+    }
+  });
+});
+
+// ==================== Backend-Authoritative Squad Pipelines (Zero-Refresh-Coupling) ====================
+
+app.get("/api/squads/state", (c) => {
+  return c.json(squadRunner.getStateSnapshot());
+});
+
+app.get("/api/squads/events", (c) => {
+  c.header("Content-Type", "text/event-stream; charset=utf-8");
+  c.header("Cache-Control", "no-cache, no-transform");
+  c.header("Connection", "keep-alive");
+  c.header("X-Accel-Buffering", "no");
+
+  return streamSSE(c, async (stream) => {
+    let writeChain = Promise.resolve();
+    let closed = false;
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((r) => {
+      resolveDone = r;
+    });
+
+    let unsubscribe: (() => void) | null = null;
+    const closeSubscriber = () => {
+      if (closed) return;
+      closed = true;
+      unsubscribe?.();
+      unsubscribe = null;
+      resolveDone();
+    };
+
+    const enqueue = (fn: () => Promise<unknown>) => {
+      writeChain = writeChain
+        .then(async () => {
+          if (!closed) await fn();
+        })
+        .catch(() => {
+          closeSubscriber();
+        });
+    };
+
+    stream.onAbort(closeSubscriber);
+    const reqSignal = c.req.raw.signal;
+    if (reqSignal) {
+      if (reqSignal.aborted) {
+        closeSubscriber();
+      } else {
+        reqSignal.addEventListener("abort", closeSubscriber, { once: true });
+      }
+    }
+
+    enqueue(() => stream.write(": connected\n\n"));
+    const snap = squadRunner.getStateSnapshot();
+    enqueue(() =>
+      stream.writeSSE({
+        event: "squad_snapshot",
+        data: JSON.stringify({
+          type: "squad_snapshot",
+          records: snap.records,
+          liveFlows: snap.liveFlows,
+        }),
+      }),
+    );
+
+    const heartbeat = setInterval(() => {
+      enqueue(() => stream.write(": ping\n\n"));
+    }, 20_000);
+
+    try {
+      if (!closed) {
+        unsubscribe = squadRunner.subscribe((ev) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: ev.type,
+              data: JSON.stringify(ev),
+            }),
+          );
+        });
+        await donePromise;
+      }
+    } finally {
+      clearInterval(heartbeat);
+      unsubscribe?.();
+      unsubscribe = null;
+      if (reqSignal) {
+        reqSignal.removeEventListener("abort", closeSubscriber);
+      }
+      await writeChain.catch(() => {});
+    }
+  });
+});
+
+app.post("/api/squads/execute", async (c) => {
+  const body = await c.req.json();
+  try {
+    const res = await squadRunner.executeDispatch({
+      recordKey: String(body.recordKey || `squad_${Date.now().toString(36)}`),
+      sourceRoomId: String(body.sourceRoomId || ""),
+      originalUserMessage:
+        typeof body.originalUserMessage === "string" ? body.originalUserMessage : undefined,
+      hadEarlierDirectHistory: Boolean(body.hadEarlierDirectHistory),
+      priorDirectExcerpts: Array.isArray(body.priorDirectExcerpts)
+        ? body.priorDirectExcerpts
+        : undefined,
+      plan: body.plan,
+      selectedDelegates: Array.isArray(body.selectedDelegates) ? body.selectedDelegates : [],
+      selectedRemovals: Array.isArray(body.selectedRemovals) ? body.selectedRemovals : undefined,
+      locale: normalizeAppLocale(body.locale),
+    });
+    return c.json(res);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.post("/api/squads/resume", async (c) => {
+  const body = await c.req.json();
+  try {
+    const res = await squadRunner.resumeFlow({
+      recordKey: String(body.recordKey || ""),
+      mode: body.mode === "skip_current" ? "skip_current" : "with_latest",
+      locale: normalizeAppLocale(body.locale),
+    });
+    if (!res) {
+      return c.json({ error: "Paused squad flow not found" }, 404);
+    }
+    return c.json(res);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.post("/api/squads/stop", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const roomId = String(body.roomId || "");
+  const source = body.source === "member" ? "member" : "group";
+  if (!roomId) return c.json({ error: "roomId is required" }, 400);
+  const res = await squadRunner.stopFlowByRoom(roomId, source, {
+    reason: typeof body.reason === "string" ? body.reason : undefined,
+    keepUserMessage: Boolean(body.keepUserMessage),
+    wait: Boolean(body.wait),
+    followUpText: typeof body.followUpText === "string" ? body.followUpText : undefined,
+    locale: normalizeAppLocale(body.locale),
+  });
+  return c.json({ ...res, rooms: kernel.listRooms() });
+});
+
+app.post("/api/squads/abandon", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const groupRoomId = String(body.groupRoomId || "");
+  if (!groupRoomId) return c.json({ error: "groupRoomId is required" }, 400);
+  await squadRunner.abandonFlow(groupRoomId, normalizeAppLocale(body.locale));
+  return c.json({ ok: true, rooms: kernel.listRooms() });
+});
+
+app.post("/api/squads/follow-up", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const groupRoomId = String(body.groupRoomId || "");
+  const text = String(body.text || "").trim();
+  if (!groupRoomId || !text) {
+    return c.json({ error: "groupRoomId and text are required" }, 400);
+  }
+  const room = squadRunner.recordFollowUp(groupRoomId, text);
+  return c.json({ room, rooms: kernel.listRooms() });
+});
+
+app.get("/api/rooms/:id", (c) => {
+  const room = kernel.getRoom(c.req.param("id"));
+  if (!room) return c.json({ error: "Room not found" }, 404);
+  return c.json({ room });
+});
+
+app.patch("/api/rooms/:id", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  try {
+    const room = kernel.updateRoom(roomId, {
+      name: typeof body.name === "string" ? body.name : undefined,
+      icon: typeof body.icon === "string" ? body.icon : undefined,
+      description: typeof body.description === "string" ? body.description : undefined,
+      goal: typeof body.goal === "string" ? body.goal : undefined,
+      pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
+      archived: typeof body.archived === "boolean" ? body.archived : undefined,
+      sharedBrief: typeof body.sharedBrief === "string" ? body.sharedBrief : undefined,
+      latestTopicSummary:
+        typeof body.latestTopicSummary === "string" ? body.latestTopicSummary : undefined,
+      primaryPersonaId:
+        typeof body.primaryPersonaId === "string" ? body.primaryPersonaId : undefined,
+      squadState:
+        body.squadState === null
+          ? null
+          : body.squadState && typeof body.squadState === "object"
+            ? body.squadState
+            : undefined,
+    });
+    if (body.archived === true) {
+      terminateRoomBackgroundWork(roomId, "room_archived", { force: true });
+    }
+    return c.json({ room, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/rooms/:id/clear-chat", (c) => {
+  const roomId = c.req.param("id");
+  const res = kernel.clearRoomChat(roomId);
+  if (!res.cleared) {
+    return c.json({ error: "Room not found" }, 404);
+  }
+  terminateRoomBackgroundWork(roomId, "room_cleared", {
+    force: true,
+    clearSessionGrants: true,
+  });
+  return c.json(res);
+});
+
+app.delete("/api/rooms/:id", (c) => {
+  const roomId = c.req.param("id");
+  const res = kernel.deleteRoom(roomId);
+  if (!res.deleted) {
+    return c.json({ error: "Room not found" }, 404);
+  }
+  terminateRoomBackgroundWork(roomId, "room_deleted", {
+    force: true,
+    clearSessionGrants: true,
+  });
+  return c.json(res);
+});
+
+app.post("/api/groups/:id/dissolve", (c) => {
+  const groupId = c.req.param("id");
+  try {
+    const res = kernel.dissolveGroup(groupId);
+    terminateRoomBackgroundWork(groupId, "group_dissolved", {
+      force: true,
+      clearSessionGrants: true,
+    });
+    return c.json({ ...res, personas: kernel.listPersonas() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.get("/api/groups/:id/member-rooms", (c) => {
+  const groupId = c.req.param("id");
+  try {
+    const memberRooms = kernel.getGroupMemberDirectRooms(groupId);
+    return c.json({ memberRooms, rooms: kernel.listRooms() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/groups/:id/review/stream", async (c) => {
+  const groupId = c.req.param("id");
+  const body = await c.req.json();
+  const topic = String(body.topic || "").trim();
+  const locale = normalizeAppLocale(body.locale ?? body.language);
+  const clientRunId = typeof body.runId === "string" ? body.runId : undefined;
+  const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
+    ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
+    : undefined;
+  const memberPersonaIds = Array.isArray(body.memberPersonaIds)
+    ? body.memberPersonaIds.map(String)
+    : undefined;
+  if (!topic) return c.json({ error: "Review topic is required" }, 400);
+
+  const group = kernel.getRoom(groupId);
+  if (!group || group.kind !== "group") {
+    return c.json({ error: "目标不是有效的群聊" }, 404);
+  }
+
+  const existingRun = activeTurnHub.getRunningRun(groupId);
+  if (existingRun) {
+    engine.abortRoomTurn(groupId, "superseded_by_new_turn");
+    activeTurnHub.forceAbortRoom(groupId);
+  }
+
+  const selectedMembers =
+    memberPersonaIds && memberPersonaIds.length > 0
+      ? group.personas.filter((p) => memberPersonaIds.includes(p.id))
+      : group.personas;
+
+  const activeModel = engine.getActiveModelInfo().model;
+  const run = activeTurnHub.createRun(groupId, topic, undefined, activeModel, {
+    kind: "group_review",
+    runId: clientRunId,
+    initialReview: {
+      reviewId: `pending_${Date.now()}`,
+      topic,
+      members: selectedMembers.map((p) => ({
+        personaId: p.id,
+        name: p.name,
+        avatar: p.avatar,
+        role: p.role,
+        status: "waiting",
+        text: "",
+      })),
+    },
+  });
+  run.room = group;
+
+  return streamAttachedRunResponse(c, run, {
+    kickoff: () => {
+      void engine
+        .runGroupReview(groupId, topic, (ev) => activeTurnHub.pushEvent(run, ev), {
+          memberPersonaIds,
+          locale,
+          signal: run.abortController.signal,
+        })
+        .catch((err) => {
+          activeTurnHub.failRun(run, (err as Error).message || "群交叉审核失败");
+        });
+    },
+  });
+});
+
+app.get("/api/rooms/:id/segments", (c) => {
+  const roomId = c.req.param("id");
+  try {
+    const bookmarks = kernel.listSegmentBookmarks(roomId);
+    return c.json({ bookmarks });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+/**
+ * Drag-and-drop or explicit add member:
+ * Adds an existing Persona into a group, OR merges two direct chats into a new Group!
+ */
+app.post("/api/rooms/:id/members", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  const personaId = String(body.personaId || "").trim();
+  if (!personaId) return c.json({ error: "personaId is required" }, 400);
+  try {
+    const res = kernel.addOrMergePersonaIntoRoom(roomId, personaId);
+    return c.json({
+      ...res,
+      rooms: kernel.listRooms(),
+    });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.delete("/api/rooms/:id/members/:personaId", (c) => {
+  const roomId = c.req.param("id");
+  const personaId = c.req.param("personaId");
+  try {
+    const room = kernel.removePersonaFromGroup(roomId, personaId);
+    return c.json({ room, rooms: kernel.listRooms() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+// ==================== Draft Mode & Streaming Chat ====================
+
+function normalizeIncomingAttachments(raw: unknown): ChatAttachment[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const out: ChatAttachment[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (!obj.id || !obj.name) continue;
+    out.push({
+      id: String(obj.id),
+      name: String(obj.name),
+      mimeType: String(obj.mimeType || "application/octet-stream"),
+      size: Number(obj.size || 0),
+      kind: obj.kind === "image" ? "image" : "file",
+      url: typeof obj.url === "string" ? obj.url : undefined,
+      storageName: typeof obj.storageName === "string" ? obj.storageName : undefined,
+      textExcerpt: typeof obj.textExcerpt === "string" ? obj.textExcerpt : undefined,
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+app.post("/api/chats/draft/messages/stream", async (c) => {
+  const body = await c.req.json();
+  const attachments = normalizeIncomingAttachments(body.attachments);
+  const locale = normalizeAppLocale(body.locale ?? body.language);
+  const clientRunId = typeof body.runId === "string" ? body.runId : undefined;
+  const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
+    ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
+    : undefined;
+  const rawText = String(body.text || "").trim();
+  const text =
+    rawText ||
+    (attachments
+      ? locale === "zh-CN"
+        ? `发送了 ${attachments.length} 个附件`
+        : `Sent ${attachments.length} attachment(s)`
+      : "");
+  if (!text) return c.json({ error: "Message text or attachment is required" }, 400);
+
+  const activeModel = engine.getActiveModelInfo().model;
+  const run = activeTurnHub.createRun(null, text, attachments, activeModel, {
+    runId: clientRunId,
+  });
+  return streamAttachedRunResponse(c, run, {
+    kickoff: () => {
+      void engine
+        .sendDraftMessage(text, (ev) => activeTurnHub.pushEvent(run, ev), {
+          attachments,
+          locale,
+          disabledContextPlugins,
+          signal: run.abortController.signal,
+        })
+        .catch((err) => {
+          activeTurnHub.failRun(run, (err as Error).message || "Failed to send message");
+        });
+    },
+  });
+});
+
+app.get("/api/rooms/:id/active-turn/stream", (c) => {
+  const roomId = c.req.param("id");
+  const run = activeTurnHub.getRunningRun(roomId);
+  if (!run) {
+    const recent = activeTurnHub.getRecentFinishedRun(roomId);
+    c.header("Content-Type", "text/event-stream; charset=utf-8");
+    c.header("Cache-Control", "no-cache, no-transform");
+    c.header("X-Accel-Buffering", "no");
+    return streamSSE(c, async (stream) => {
+      await stream.writeSSE({
+        event: "turn_idle",
+        data: JSON.stringify({
+          type: "turn_idle",
+          roomId,
+          recentlyFinishedAt: recent?.finishedAt ?? null,
+          lastStatus: recent?.status ?? null,
+        }),
+      });
+    });
+  }
+  return streamAttachedRunResponse(c, run, { emitSnapshotFirst: true });
+});
+
+app.post("/api/rooms/:id/summary", async (c) => {
+  const roomId = c.req.param("id");
+  let scope: "room_only" | "group_with_members" | undefined;
+  let memberPersonaIds: string[] | undefined;
+  let forceRefresh = false;
+  let mode: "auto" | "fast" | undefined;
+
+  try {
+    const raw = await c.req.text();
+    if (raw.trim()) {
+      const body = JSON.parse(raw) as Record<string, unknown>;
+      if (body.scope === "group_with_members" || body.scope === "room_only") {
+        scope = body.scope;
+      }
+      if (Array.isArray(body.memberPersonaIds)) {
+        memberPersonaIds = body.memberPersonaIds.map(String).filter(Boolean);
+      }
+      if (typeof body.forceRefresh === "boolean") {
+        forceRefresh = body.forceRefresh;
+      }
+      if (body.mode === "fast" || body.mode === "auto") {
+        mode = body.mode;
+      }
+    }
+  } catch {
+    // Allow empty or non-JSON body for backward compatibility
+  }
+
+  try {
+    const summary = await engine.generateSummaryBaton(roomId, {
+      scope,
+      memberPersonaIds,
+      forceRefresh,
+      mode,
+      signal: c.req.raw.signal,
+    });
+    return c.json({ summary });
+  } catch (err) {
+    if (c.req.raw.signal?.aborted || (err as Error)?.name === "AbortError") {
+      return c.json({ error: "摘要生成已取消" }, 408);
+    }
+    const msg = (err as Error).message || "生成摘要失败";
+    const status = /not found/i.test(msg) ? 404 : 500;
+    return c.json({ error: msg }, status);
+  }
+});
+
+app.get("/api/rooms/:id/messages", (c) => {
+  const roomId = c.req.param("id");
+  const segmentId = c.req.query("segmentId") || undefined;
+  const beforeTsRaw = c.req.query("beforeTs");
+  const beforeId = c.req.query("beforeId") || undefined;
+  const limitRaw = c.req.query("limit");
+  const windowHoursRaw = c.req.query("windowHours");
+  try {
+    if (segmentId) {
+      return c.json(kernel.getSegmentMessages(roomId, segmentId));
+    }
+    const beforeTs = beforeTsRaw !== undefined && beforeTsRaw !== "" ? Number(beforeTsRaw) : undefined;
+    const limit = limitRaw !== undefined && limitRaw !== "" ? Number(limitRaw) : 50;
+    const windowHours =
+      windowHoursRaw !== undefined && windowHoursRaw !== "" ? Number(windowHoursRaw) : undefined;
+    return c.json(
+      kernel.getRoomMessagesWindow(roomId, {
+        beforeTs: beforeTs !== undefined && Number.isFinite(beforeTs) ? beforeTs : undefined,
+        beforeId,
+        limit: Number.isFinite(limit) ? limit : 50,
+        windowHours:
+          windowHours !== undefined && Number.isFinite(windowHours) && windowHours > 0
+            ? windowHours
+            : undefined,
+      }),
+    );
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/rooms/:id/messages/record", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  const role = body.role === "user" || body.role === "assistant" || body.role === "system" ? body.role : null;
+  const content = String(body.content || "").trim();
+  const personaId = typeof body.personaId === "string" ? body.personaId : undefined;
+  const meta = body.meta && typeof body.meta === "object" ? (body.meta as Record<string, unknown>) : undefined;
+  if (!role || !content) {
+    return c.json({ error: "Valid role and content are required" }, 400);
+  }
+  try {
+    const res = kernel.recordRoomMessage(roomId, { role, content, personaId, meta });
+    return c.json({ ...res, rooms: kernel.listRooms() });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.post("/api/rooms/:id/messages", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  const attachments = normalizeIncomingAttachments(body.attachments);
+  const locale = normalizeAppLocale(body.locale ?? body.language);
+  const rawText = String(body.text || "").trim();
+  const text =
+    rawText ||
+    (attachments
+      ? locale === "zh-CN"
+        ? `发送了 ${attachments.length} 个附件`
+        : `Sent ${attachments.length} attachment(s)`
+      : "");
+  const personaId = typeof body.personaId === "string" ? body.personaId : undefined;
+  const groupContextId = typeof body.groupContextId === "string" ? body.groupContextId : undefined;
+  const autoHostIfUnspecified = Boolean(body.autoHostIfUnspecified);
+  const skipPersistUserMessage = Boolean(body.skipPersistUserMessage);
+  if (!text) return c.json({ error: "Message text or attachment is required" }, 400);
+  try {
+    const result = await engine.sendMessage(roomId, text, undefined, {
+      personaId,
+      groupContextId,
+      attachments,
+      autoHostIfUnspecified,
+      locale,
+      skipPersistUserMessage,
+    });
+    return c.json(result);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 500);
+  }
+});
+
+app.post("/api/rooms/:id/messages/stream", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  const attachments = normalizeIncomingAttachments(body.attachments);
+  const locale = normalizeAppLocale(body.locale ?? body.language);
+  const rawText = String(body.text || "").trim();
+  const text =
+    rawText ||
+    (attachments
+      ? locale === "zh-CN"
+        ? `发送了 ${attachments.length} 个附件`
+        : `Sent ${attachments.length} attachment(s)`
+      : "");
+  const personaId = typeof body.personaId === "string" ? body.personaId : undefined;
+  const groupContextId = typeof body.groupContextId === "string" ? body.groupContextId : undefined;
+  const autoHostIfUnspecified = Boolean(body.autoHostIfUnspecified);
+  const skipPersistUserMessage = Boolean(body.skipPersistUserMessage);
+  const steerContinuation = Boolean(body.steerContinuation);
+  if (!text) return c.json({ error: "Message text or attachment is required" }, 400);
+
+  const existingRun = activeTurnHub.getRunningRun(roomId);
+  if (
+    existingRun &&
+    existingRun.kind === "chat" &&
+    existingRun.userText === text &&
+    !attachments?.length &&
+    !steerContinuation &&
+    Date.now() - existingRun.startedAt < 8_000
+  ) {
+    // Deduplicate accidental rapid double-submit / retry by re-attaching to the active in-flight turn
+    return streamAttachedRunResponse(c, existingRun, { emitSnapshotFirst: true });
+  }
+  if (existingRun) {
+    // Superseded by a new message in the same room: cleanly abort the previous run and await
+    // checkpoint persistence so Turn 2 never races with Turn 1 cleanup.
+    const abortReason = steerContinuation ? "user_append_steer" : "superseded_by_new_turn";
+    engine.abortRoomTurn(roomId, abortReason, { keepUserMessage: steerContinuation });
+    activeTurnHub.abortRun(existingRun.runId, abortReason);
+    const settled = await activeTurnHub.waitForRoomSettlement(roomId, 4000);
+    if (!settled) {
+      activeTurnHub.forceAbortRoom(roomId);
+    }
+  }
+
+  const clientRunId = typeof body.runId === "string" ? body.runId : undefined;
+  const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
+    ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
+    : undefined;
+  const activeModel = engine.getActiveModelInfo().model;
+  const run = activeTurnHub.createRun(roomId, text, attachments, activeModel, {
+    runId: clientRunId,
+  });
+  return streamAttachedRunResponse(c, run, {
+    kickoff: () => {
+      void engine
+        .sendMessage(roomId, text, (ev) => activeTurnHub.pushEvent(run, ev), {
+          personaId,
+          groupContextId,
+          attachments,
+          autoHostIfUnspecified,
+          locale,
+          disabledContextPlugins,
+          skipPersistUserMessage,
+          steerContinuation,
+          signal: run.abortController.signal,
+        })
+        .catch((err) => {
+          activeTurnHub.failRun(run, (err as Error).message || "Failed to send message");
+        })
+        .finally(() => {
+          activeTurnHub.markRunSettled(run);
+        });
+    },
+  });
+});
+
+// ==================== AI Execution Control: Stop / Rewind / Undo Rewind ====================
+
+app.post("/api/runs/:runId/abort", (c) => {
+  const runId = c.req.param("runId");
+  const hubRes = activeTurnHub.abortRun(runId, "user_aborted");
+  const roomAborted = hubRes.roomId ? engine.abortRoomTurn(hubRes.roomId, "user_aborted") : false;
+  return c.json({
+    ok: true,
+    aborted: hubRes.aborted || roomAborted,
+    runId,
+    roomId: hubRes.roomId,
+  });
+});
+
+app.post("/api/rooms/:id/abort", async (c) => {
+  const roomId = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as {
+    reason?: unknown;
+    keepUserMessage?: unknown;
+    wait?: unknown;
+  };
+  const reason =
+    typeof body?.reason === "string" && body.reason.trim()
+      ? body.reason.trim()
+      : "user_aborted";
+  const keepUserMessage = Boolean(body?.keepUserMessage || reason === "user_append_steer");
+  const wait = Boolean(body?.wait);
+  const activeRun = activeTurnHub.getRunningRun(roomId);
+  // Register keepUserMessage option in engine BEFORE activeTurnHub fires run.abortController.abort()
+  const engineAborted = engine.abortRoomTurn(roomId, reason, { keepUserMessage });
+  const runAborted = activeRun ? activeTurnHub.abortRun(activeRun.runId, reason).aborted : false;
+  const aborted = engineAborted || runAborted;
+  let settled = true;
+  if (wait && activeRun) {
+    settled = await activeTurnHub.waitForRoomSettlement(roomId, 4000);
+  }
+  return c.json({ ok: true, aborted, settled, roomId });
+});
+
+app.post("/api/rooms/:id/rewind", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  const messageId = String(body.messageId || "").trim();
+  const mode = body.mode === "before" ? "before" : "after";
+  if (!messageId) {
+    return c.json({ error: "messageId is required" }, 400);
+  }
+  // Halt and clear any active/paused squad flow & foreground turn before rewinding
+  // so stale future steps or breakpoint confirmation trays never linger over rewound history.
+  await squadRunner.abandonFlow(roomId).catch(() => {});
+  engine.abortRoomTurn(roomId, "room_rewound");
+  activeTurnHub.forceAbortRoom(roomId);
+  try {
+    const rewind = kernel.rewindRoomToMessage(roomId, messageId, mode);
+    // Always return the continuous multi-segment window (omitting segmentId) so rewinding
+    // the first message(s) after a segment rollover never wipes earlier history off screen.
+    const segment = kernel.getSegmentMessages(roomId);
+    return c.json({
+      rewind,
+      segment,
+      rooms: kernel.listRooms(),
+    });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.post("/api/rooms/:id/rewind/undo", async (c) => {
+  const roomId = c.req.param("id");
+  let rewindId: string | undefined;
+  try {
+    const body = await c.req.json();
+    if (typeof body?.rewindId === "string" && body.rewindId.trim()) {
+      rewindId = body.rewindId.trim();
+    }
+  } catch {
+    // empty body allowed
+  }
+  await squadRunner.abandonFlow(roomId).catch(() => {});
+  engine.abortRoomTurn(roomId, "room_rewind_undone");
+  activeTurnHub.forceAbortRoom(roomId);
+  try {
+    const undo = kernel.undoLastRewind(roomId, rewindId);
+    const segment = kernel.getSegmentMessages(roomId);
+    return c.json({
+      undo,
+      segment,
+      rooms: kernel.listRooms(),
+    });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+// ==================== Diagnostics, Rollover, Personas, Trails, LLM ====================
+
+app.get("/api/diagnostics/traces", (c) => {
+  const limit = Number(c.req.query("limit") || 30);
+  return c.json({ traces: kernel.listTraces(Number.isFinite(limit) ? limit : 30) });
+});
+
+app.delete("/api/diagnostics/traces", (c) => {
+  kernel.clearTraces();
+  return c.json({ ok: true });
+});
+
+app.get("/api/diagnostics/processes", (c) => {
+  const whitelist = engine.getVisibleRoomWhitelist();
+  return c.json({
+    whitelistRoomIds: Array.from(whitelist.keys()),
+    activeTurnRoomIds: activeTurnHub.listRunningRoomIds(),
+    pendingApprovalsCount: engine.authManager.listPending().length,
+    processGuard: processGuard.getSnapshot(),
+  });
+});
+
+app.post("/api/diagnostics/processes/reconcile", (c) => {
+  const result = reconcileAllWithWhitelist("manual_diagnostics_reconcile");
+  return c.json({
+    ok: true,
+    result,
+    processGuard: processGuard.getSnapshot(),
+  });
+});
+
+app.post("/api/rooms/:id/rollover", async (c) => {
+  const roomId = c.req.param("id");
+  let reason = "手动触发无感切段实验";
+  try {
+    const body = await c.req.json();
+    if (body?.reason) reason = String(body.reason);
+  } catch {
+    // empty body allowed
+  }
+  try {
+    const rawRollover = kernel.forceRollover(roomId, reason);
+    const rollover = await engine.attachRolloverBatonIfEnabled(roomId, rawRollover);
+    const room = kernel.getRoom(roomId);
+    const segment = kernel.getSegmentMessages(roomId);
+    return c.json({ rollover, room, segment });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/rooms/:id/personas", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  if (!body.name) return c.json({ error: "Persona name is required" }, 400);
+  try {
+    const persona = kernel.addPersona(roomId, {
+      name: String(body.name),
+      role: String(body.role || "群成员"),
+      bio: body.bio ? String(body.bio) : undefined,
+      systemPrompt: String(body.systemPrompt || ""),
+      avatar: body.avatar ? String(body.avatar) : undefined,
+      accentColor: body.accentColor ? String(body.accentColor) : undefined,
+    });
+    const room = kernel.getRoom(roomId);
+    return c.json({ persona, room, rooms: kernel.listRooms(), personas: kernel.listPersonas() }, 201);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/rooms/:id/active-persona", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  try {
+    const room = kernel.setActivePersona(roomId, String(body.personaId || ""));
+    return c.json({ room });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.patch("/api/rooms/:id/sop", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  try {
+    const room = kernel.updateRunState(roomId, body);
+    return c.json({ room });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.post("/api/rooms/:id/assets", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json();
+  try {
+    const asset = kernel.registerAsset(roomId, {
+      label: String(body.label || "逻辑资产"),
+      location: String(body.location || ""),
+      kind: body.kind || "note",
+    });
+    const room = kernel.getRoom(roomId);
+    return c.json({ asset, room }, 201);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.get("/api/rooms/:id/search", (c) => {
+  const roomId = c.req.param("id");
+  const q = c.req.query("q") || "";
+  try {
+    const result = kernel.searchGlobalChatHistory(q, {
+      roomId,
+      limitRooms: 1,
+      maxHitsPerRoom: 30,
+    });
+    const hits = kernel.searchChatHistory(roomId, q, 30);
+    return c.json({ hits, parsed: result.parsed });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.get("/api/search/messages", (c) => {
+  const q = c.req.query("q") || "";
+  const roomId = c.req.query("roomId") || undefined;
+  const limitRoomsRaw = Number(c.req.query("limitRooms"));
+  const maxHitsPerRoomRaw = Number(c.req.query("maxHitsPerRoom"));
+  const result = kernel.searchGlobalChatHistory(q, {
+    roomId,
+    limitRooms: Number.isFinite(limitRoomsRaw) && limitRoomsRaw > 0 ? limitRoomsRaw : 20,
+    maxHitsPerRoom:
+      Number.isFinite(maxHitsPerRoomRaw) && maxHitsPerRoomRaw > 0 ? maxHitsPerRoomRaw : 8,
+  });
+  return c.json(result);
+});
+
+app.get("/api/trails", (c) => {
+  const q = c.req.query("q") || undefined;
+  return c.json({ trails: kernel.smellTrails(q) });
+});
+
+app.get("/api/hot-context", (c) => {
+  return c.json({
+    path: kernel.getHotContextPath(),
+    defaultWorkDir: kernel.resolveDefaultWorkDir(),
+    hotContext: kernel.getHotContext(),
+  });
+});
+
+app.post("/api/hot-context/pin", async (c) => {
+  const body = await c.req.json();
+  const rootPath = String(body.root || body.path || "").trim();
+  if (!rootPath) {
+    return c.json({ error: "root path is required" }, 400);
+  }
+  const project = kernel.pinHotProject(
+    rootPath,
+    typeof body.label === "string" ? body.label.trim() : undefined,
+    typeof body.topic === "string" ? body.topic.trim() : undefined,
+  );
+  return c.json({ project, hotContext: kernel.getHotContext() }, 201);
+});
+
+// Streamable HTTP MCP endpoint for local `agy acp` / external agents (Bearer-token gated, localhost only)
+app.post("/api/mcp", async (c) => {
+  const authHeader = c.req.header("Authorization") || "";
+  if (authHeader !== `Bearer ${mcpAuthToken}`) {
+    return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }, 401);
+  }
+  const defaultRoomId = c.req.header("X-Tedcub-Room-Id") || undefined;
+  let payload: unknown;
+  try {
+    payload = await c.req.json();
+  } catch {
+    return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
+  }
+  const res = handleTedcubMcpRequest(kernel, payload, { defaultRoomId });
+  if (res.status === 202 || !res.body) {
+    return c.body(null, 202);
+  }
+  return c.json(res.body, res.status as 200);
+});
+
+app.post("/api/trails", async (c) => {
+  const body = await c.req.json();
+  const sign = String(body.sign || "+") as TrailSign;
+  if (!["+", "-", "x", "~", "!"].includes(sign)) {
+    return c.json({ error: "Invalid trail sign" }, 400);
+  }
+  const target = String(body.target || "").trim();
+  const note = String(body.note || "").trim();
+  if (!target || !note) {
+    return c.json({ error: "target and note are required" }, 400);
+  }
+  const entry = kernel.appendTrail(sign, target, note, {
+    until: typeof body.until === "string" && body.until.trim() ? body.until.trim() : undefined,
+    req: Array.isArray(body.req) ? body.req.map(String).filter(Boolean) : undefined,
+    targetHub: Boolean(body.targetHub),
+  });
+  return c.json({ entry, trails: kernel.smellTrails() }, 201);
+});
+
+app.get("/api/config/llm", (c) => {
+  return c.json({
+    llm: engine.getLlmPublicConfig(),
+    providers: engine.listProviderPlugins(),
+  });
+});
+
+app.get("/api/providers", (c) => {
+  return c.json({
+    providers: engine.listProviderPlugins(),
+    activeMode: engine.getLlmPublicConfig().mode,
+  });
+});
+
+app.get("/api/setup/diagnostics", (c) => {
+  return c.json({
+    ok: true,
+    apiEndpoint: `http://127.0.0.1:${port}/api/config/llm`,
+    healthEndpoint: `http://127.0.0.1:${port}/api/health`,
+    configFilePath: llmConfigFilePath,
+    llm: engine.getLlmPublicConfig(),
+    detectedClis: detectInstalledExternalClis(),
+    recommendedMcps: [
+      {
+        id: "browser-automation",
+        name: "Browser Automation MCP (Playwright / AgentLimb)",
+        purpose: "Web inspection, live verification, and interactive form workflows",
+        purposeZh: "网页巡检、实盘取证与表单交互",
+        installHint: "npx -y @playwright/mcp@latest",
+      },
+      {
+        id: "desktop-cua",
+        name: "Desktop GUI Automation MCP (CUA Driver)",
+        purpose: "Background control of native desktop apps and windows",
+        purposeZh: "原生桌面应用后台操控与窗口调度",
+        installHint: "Install native desktop CUA MCP server",
+      },
+      {
+        id: "sop-md",
+        name: "SOP.md Procedural Memory MCP",
+        purpose: "Cross-session workflow activation, pitfall trails, and resumable runs",
+        purposeZh: "跨会话工作流节点激活、痕量避坑与断点续跑",
+        installHint: "pip install sop-md && sop-md mcp",
+      },
+    ],
+  });
+});
+
+app.post("/api/config/llm", async (c) => {
+  const body = await c.req.json();
+  const mode = normalizeEngineMode(body.mode);
+  const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : undefined;
+  const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : undefined;
+  const model = typeof body.model === "string" ? body.model.trim() : undefined;
+  const result = await engine.updateLlmConfig({
+    mode,
+    baseUrl,
+    apiKey,
+    model,
+  });
+  const effective = engine.getLlmPublicConfig();
+  if (result.applied) {
+    savePersistedLlmConfig({
+      mode: effective.mode,
+      baseUrl: effective.baseUrl || baseUrl,
+      apiKey,
+      model: effective.model,
+    });
+  }
+  return c.json({
+    ok: result.applied,
+    applied: result.applied,
+    warning: result.warning || null,
+    llm: effective,
+    providers: engine.listProviderPlugins(),
+    detectedClis: detectInstalledExternalClis(),
+  });
+});
+
+app.get("/api/config/context", (c) => {
+  return c.json({ context: kernel.getContextConfig() });
+});
+
+app.post("/api/config/context", async (c) => {
+  const body = await c.req.json();
+  const next = kernel.updateContextConfig({
+    rolloverSoftTokenLimit:
+      typeof body.rolloverSoftTokenLimit === "number" ? body.rolloverSoftTokenLimit : undefined,
+    rolloverWindowTurns:
+      typeof body.rolloverWindowTurns === "number" ? body.rolloverWindowTurns : undefined,
+    autoRolloverBaton:
+      typeof body.autoRolloverBaton === "boolean" ? body.autoRolloverBaton : undefined,
+    rolloverCarryoverTurns:
+      typeof body.rolloverCarryoverTurns === "number" ? body.rolloverCarryoverTurns : undefined,
+    sopHubDir:
+      body.sopHubDir === null || typeof body.sopHubDir === "string" ? body.sopHubDir : undefined,
+    workspaceRootDir:
+      body.workspaceRootDir === null || typeof body.workspaceRootDir === "string"
+        ? body.workspaceRootDir
+        : undefined,
+  });
+  return c.json({
+    context: next,
+    hub: kernel.getHubSnapshot(),
+    defaultWorkDir: kernel.resolveDefaultWorkDir(),
+  });
+});
+
+// ==================== Standardized Harness Authorization (Layer 2B) ====================
+
+app.get("/api/auth/policy", (c) => {
+  return c.json({
+    policy: engine.authManager.getPolicy(),
+    pending: engine.authManager.listPending(),
+    audit: engine.authManager.getAuditLog(30),
+    platform: process.platform,
+  });
+});
+
+app.put("/api/auth/policy", async (c) => {
+  const body = (await c.req.json()) as Partial<HarnessAuthPolicy> & {
+    applyPresetOnly?: PermissionProfilePreset;
+  };
+  const policy = body.applyPresetOnly
+    ? engine.authManager.applyPreset(body.applyPresetOnly)
+    : engine.authManager.updatePolicy(body);
+  return c.json({
+    policy,
+    pending: engine.authManager.listPending(),
+    audit: engine.authManager.getAuditLog(30),
+  });
+});
+
+app.post("/api/auth/directories", async (c) => {
+  const body = await c.req.json();
+  const dirPath = typeof body?.path === "string" ? body.path.trim() : "";
+  if (!dirPath) return c.json({ error: "path is required" }, 400);
+  const policy = engine.authManager.addAllowedDirectory(dirPath);
+  return c.json({ policy }, 201);
+});
+
+app.delete("/api/auth/directories", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const dirPath =
+    typeof body?.path === "string"
+      ? body.path.trim()
+      : (c.req.query("path") || "").trim();
+  if (!dirPath) return c.json({ error: "path is required" }, 400);
+  const policy = engine.authManager.removeAllowedDirectory(dirPath);
+  return c.json({ policy });
+});
+
+app.get("/api/auth/pending", (c) => {
+  const roomId = c.req.query("roomId") || undefined;
+  return c.json({ pending: engine.authManager.listPending(roomId) });
+});
+
+app.post("/api/auth/pending/:requestId/resolve", async (c) => {
+  const requestId = c.req.param("requestId");
+  const body = await c.req.json();
+  const decision = String(body?.decision || "deny") as ApprovalDecision;
+  if (!["allow_once", "allow_session", "allow_always", "deny"].includes(decision)) {
+    return c.json({ error: "Invalid approval decision" }, 400);
+  }
+  const resolved = engine.authManager.resolveRequest(requestId, decision);
+  if (!resolved) {
+    return c.json({ ok: false, error: "授权请求已过期或已处理" }, 404);
+  }
+  return c.json({
+    ok: true,
+    requestId,
+    decision,
+    policy: engine.authManager.getPolicy(),
+    pending: engine.authManager.listPending(),
+  });
+});
+
+// ==================== Static Web UI Hosting (Standalone Desktop Shell Mode) ====================
+
+const webDistDir = path.resolve(prototypeRoot, "packages/web-chat/dist");
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".ico": "image/x-icon",
+  ".woff2": "font/woff2",
+  ".woff": "font/woff",
+};
+
+app.get("*", (c) => {
+  if (c.req.path.startsWith("/api/")) {
+    return c.json({ error: "Not Found" }, 404);
+  }
+  if (!fs.existsSync(webDistDir)) {
+    return c.text(
+      "Tedcub web-chat/dist not built yet. Run `npm run build:web` or use Vite dev server.",
+      503,
+    );
+  }
+  const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
+  const resolved = path.resolve(webDistDir, relPath);
+  const safePath =
+    resolved.startsWith(webDistDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
+      ? resolved
+      : path.join(webDistDir, "index.html");
+  if (!fs.existsSync(safePath)) {
+    return c.text("index.html not found", 404);
+  }
+  const ext = path.extname(safePath).toLowerCase();
+  const mime = MIME_TYPES[ext] || "application/octet-stream";
+  const content = fs.readFileSync(safePath);
+  return new Response(content, {
+    status: 200,
+    headers: {
+      "Content-Type": mime,
+      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable",
+    },
+  });
+});
+
+const httpServer = serve({ fetch: app.fetch, port }, (info) => {
+  engine.setLocalMcpEndpoint({
+    url: `http://127.0.0.1:${info.port}/api/mcp`,
+    authToken: mcpAuthToken,
+  });
+  const hub = kernel.getHubSnapshot();
+  const core = kernel.getUpstreamCoreStatus();
+  const authPolicy = engine.authManager.getPolicy();
+  console.log(`Tedcub Core server running at http://127.0.0.1:${info.port}`);
+  console.log(`Tedcub MCP Bridge: http://127.0.0.1:${info.port}/api/mcp (Bearer token active)`);
+  console.log(
+    `Auth Policy: ${authPolicy.preset} (${authPolicy.sandboxMode} / ${authPolicy.approvalPolicy}, ${authPolicy.allowedDirectories.length} dirs)`,
+  );
+  console.log(
+    `SOP Core: ${core.available ? `v${core.version} (${core.mode}${core.commitSha ? ` @${core.commitSha}` : ""})` : "fallback"}`,
+  );
+  console.log(
+    `SOP Hub: ${hub.connected ? `${hub.hubName} (${hub.nodes.length} nodes, ${hub.trails.length} trails)` : "sandbox-only"}`,
+  );
+});
+
+// Disable Node.js default 5-minute requestTimeout so long-running SSE agent turns (up to 15m)
+// are never severed mid-stream by the HTTP transport layer.
+if ("requestTimeout" in httpServer) {
+  (httpServer as { requestTimeout: number }).requestTimeout = 0;
+}
+if ("timeout" in httpServer) {
+  (httpServer as { timeout: number }).timeout = 0;
+}
+
+let shutdownStarted = false;
+function handleGracefulShutdown(signal: string): void {
+  if (shutdownStarted) return;
+  shutdownStarted = true;
+  stopPeriodicWhitelistReaper();
+  const res = engine.terminateAllExecutions(`server_shutdown:${signal}`, true);
+  if (res.terminatedExecutions > 0 || res.abortedControllers > 0) {
+    console.log(
+      `[ProcessGuard] shutdown (${signal}) cleaned controllers=${res.abortedControllers} execs=${res.terminatedExecutions} pids=[${res.killedPids.join(",")}]`,
+    );
+  }
+  try {
+    httpServer.close();
+  } catch {
+    // ignore
+  }
+  process.exit(0);
+}
+
+process.once("SIGINT", () => handleGracefulShutdown("SIGINT"));
+process.once("SIGTERM", () => handleGracefulShutdown("SIGTERM"));

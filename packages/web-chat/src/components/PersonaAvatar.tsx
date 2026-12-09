@@ -1,0 +1,328 @@
+import React, { useMemo } from "react";
+import { createAvatar } from "@dicebear/core";
+import * as pixelArt from "@dicebear/pixel-art";
+import { Shuffle } from "lucide-react";
+import {
+  buildPixelAvatarUri,
+  createRandomPixelAvatar,
+  isPixelAvatar,
+  parsePixelAvatar,
+  PIXEL_BG_PALETTES,
+  UNKNOWN_PERSONA_AVATAR,
+  type Persona,
+  type PixelAvatarTraits,
+} from "../api";
+
+const SHORT_HAIR_VARIANTS = Array.from(
+  { length: 24 },
+  (_, i) => `short${String(i + 1).padStart(2, "0")}`,
+) as NonNullable<pixelArt.Options["hair"]>;
+
+const LONG_HAIR_VARIANTS = Array.from(
+  { length: 21 },
+  (_, i) => `long${String(i + 1).padStart(2, "0")}`,
+) as NonNullable<pixelArt.Options["hair"]>;
+
+const HAPPY_MOUTHS = Array.from(
+  { length: 13 },
+  (_, i) => `happy${String(i + 1).padStart(2, "0")}`,
+) as NonNullable<pixelArt.Options["mouth"]>;
+
+const CALM_MOUTHS = [
+  "happy01",
+  "happy02",
+  "happy04",
+  "happy06",
+  "sad01",
+  "sad02",
+  "sad04",
+] as NonNullable<pixelArt.Options["mouth"]>;
+
+const svgCache = new Map<string, string>();
+const MAX_CACHE = 300;
+
+export function renderPixelAvatarDataUri(avatarUri: string): string | null {
+  const traits = parsePixelAvatar(avatarUri);
+  if (!traits) return null;
+
+  const cacheKey = avatarUri.trim();
+  const cached = svgCache.get(cacheKey);
+  if (cached) return cached;
+
+  const options: Record<string, unknown> = {
+    seed: traits.seed,
+    backgroundColor: traits.bg ? [traits.bg] : ["dbeafe"],
+    accessoriesProbability: 18,
+    glassesProbability:
+      traits.glasses === true ? 100 : traits.glasses === false ? 0 : 28,
+    hatProbability: traits.hat === true ? 100 : traits.hat === false ? 0 : 18,
+    beardProbability: traits.beard === true ? 100 : traits.beard === false ? 0 : 12,
+  };
+
+  if (traits.hair === "short") {
+    options.hair = SHORT_HAIR_VARIANTS;
+  } else if (traits.hair === "long") {
+    options.hair = LONG_HAIR_VARIANTS;
+  }
+
+  if (traits.mood === "happy") {
+    options.mouth = HAPPY_MOUTHS;
+  } else if (traits.mood === "calm") {
+    options.mouth = CALM_MOUTHS;
+  }
+
+  const dataUri = createAvatar(pixelArt, options).toDataUri();
+  if (svgCache.size >= MAX_CACHE) {
+    const firstKey = svgCache.keys().next().value;
+    if (firstKey) svgCache.delete(firstKey);
+  }
+  svgCache.set(cacheKey, dataUri);
+  return dataUri;
+}
+
+/** Crisp 8-bit mystery question-mark pixel avatar for uninitialized draft personas. */
+function MysteryPixelSvg({ className = "h-full w-full" }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      shapeRendering="crispEdges"
+      className={className}
+      aria-label="待定身份"
+    >
+      <rect width="16" height="16" fill="#eef2f6" />
+      <rect x="5" y="3" width="6" height="1" fill="#64748b" />
+      <rect x="4" y="4" width="2" height="2" fill="#64748b" />
+      <rect x="10" y="4" width="2" height="3" fill="#64748b" />
+      <rect x="8" y="7" width="3" height="1" fill="#64748b" />
+      <rect x="7" y="8" width="2" height="2" fill="#64748b" />
+      <rect x="7" y="12" width="2" height="2" fill="#64748b" />
+    </svg>
+  );
+}
+
+export function PersonaAvatar({
+  avatar,
+  name,
+  unknown = false,
+  className = "h-9 w-9 rounded-xl",
+  emojiClassName = "text-lg",
+}: {
+  avatar?: string;
+  name?: string;
+  unknown?: boolean;
+  className?: string;
+  emojiClassName?: string;
+}) {
+  const isMystery = unknown || !avatar || avatar.trim() === UNKNOWN_PERSONA_AVATAR;
+  const pixelDataUri = useMemo(() => {
+    if (isMystery || !avatar || !isPixelAvatar(avatar)) return null;
+    return renderPixelAvatarDataUri(avatar);
+  }, [avatar, isMystery]);
+
+  if (isMystery) {
+    return (
+      <div
+        className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
+      >
+        <MysteryPixelSvg />
+      </div>
+    );
+  }
+
+  if (pixelDataUri) {
+    return (
+      <div
+        className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
+      >
+        <img
+          src={pixelDataUri}
+          alt={name || "像素头像"}
+          draggable={false}
+          className="h-full w-full object-cover"
+          style={{ imageRendering: "pixelated" }}
+        />
+      </div>
+    );
+  }
+
+  // Backward compatibility for legacy Emoji avatars & group icons
+  return (
+    <div
+      className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
+    >
+      <span className={`leading-none select-none ${emojiClassName}`}>{avatar}</span>
+    </div>
+  );
+}
+
+/** 2×2 WeChat-style group avatar grid supporting mixed pixel avatars & legacy emojis. */
+export function GroupAvatarGrid({
+  personas,
+  fallbackIcon = "👥",
+  className = "h-9 w-9 rounded-xl",
+}: {
+  personas: Persona[];
+  fallbackIcon?: string;
+  className?: string;
+}) {
+  const members = personas.slice(0, 4);
+  if (members.length === 0) {
+    return (
+      <PersonaAvatar avatar={fallbackIcon} className={className} emojiClassName="text-lg" />
+    );
+  }
+  return (
+    <div
+      className={`relative grid shrink-0 grid-cols-2 grid-rows-2 gap-[1.5px] overflow-hidden bg-slate-200/80 p-[1.5px] ring-1 ring-slate-200/80 ${className}`}
+    >
+      {members.map((p) => (
+        <PersonaAvatar
+          key={p.id}
+          avatar={p.avatar}
+          name={p.name}
+          unknown={p.profileInitialized === false}
+          className="h-full w-full rounded-[3px] ring-0"
+          emojiClassName="text-[10px]"
+        />
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Interactive CryptoPunks-style pixel avatar generator & trait tweaker
+ * for PersonaProfileModal and ChatSettingsDialog.
+ */
+export function PixelAvatarEditor({
+  value,
+  seedHint,
+  onChange,
+}: {
+  value: string;
+  seedHint?: string;
+  onChange: (nextUri: string) => void;
+}) {
+  const traits: PixelAvatarTraits = useMemo(() => {
+    const parsed = parsePixelAvatar(value);
+    if (parsed) return parsed;
+    return parsePixelAvatar(createRandomPixelAvatar(seedHint || "px"))!;
+  }, [value, seedHint]);
+
+  const updateTraits = (patch: Partial<PixelAvatarTraits>) => {
+    const next: PixelAvatarTraits = {
+      ...traits,
+      ...patch,
+    };
+    onChange(buildPixelAvatarUri(next));
+  };
+
+  const handleReroll = () => {
+    onChange(
+      createRandomPixelAvatar(seedHint || "px", {
+        hair: traits.hair,
+        glasses: traits.glasses,
+        hat: traits.hat,
+        mood: traits.mood,
+      }),
+    );
+  };
+
+  return (
+    <div className="space-y-3 rounded-xl border border-slate-200/90 bg-slate-50/80 p-3">
+      <div className="flex items-center gap-3">
+        <PersonaAvatar
+          avatar={isPixelAvatar(value) ? value : buildPixelAvatarUri(traits)}
+          className="h-14 w-14 rounded-xl shadow-xs"
+          emojiClassName="text-2xl"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="text-[12px] font-medium text-slate-700">参数化像素形象</div>
+          <div className="mt-0.5 text-[11px] text-slate-400">
+            本地 8-bit 离线生成，可一键换脸或微调特征
+          </div>
+          <button
+            type="button"
+            onClick={handleReroll}
+            className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-slate-700 shadow-2xs transition hover:border-blue-300 hover:bg-blue-50/50 hover:text-blue-700"
+          >
+            <Shuffle className="h-3 w-3" />
+            随机换一张脸
+          </button>
+        </div>
+      </div>
+
+      {/* Hair + Accessories toggles */}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {(
+          [
+            { id: "any", label: "发型随机" },
+            { id: "short", label: "短发" },
+            { id: "long", label: "长发" },
+          ] as const
+        ).map((item) => {
+          const active = (traits.hair || "any") === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => updateTraits({ hair: item.id === "any" ? undefined : item.id })}
+              className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+                active
+                  ? "bg-slate-900 text-white"
+                  : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+              }`}
+            >
+              {item.label}
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={() => updateTraits({ glasses: traits.glasses ? false : true })}
+          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+            traits.glasses
+              ? "bg-blue-600 text-white"
+              : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+          }`}
+        >
+          👓 眼镜
+        </button>
+
+        <button
+          type="button"
+          onClick={() => updateTraits({ hat: traits.hat ? false : true })}
+          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition ${
+            traits.hat
+              ? "bg-blue-600 text-white"
+              : "bg-white text-slate-600 ring-1 ring-slate-200 hover:bg-slate-100"
+          }`}
+        >
+          🧢 帽子
+        </button>
+      </div>
+
+      {/* Background palette */}
+      <div className="flex items-center gap-1.5">
+        <span className="text-[10.5px] text-slate-400">底色</span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {PIXEL_BG_PALETTES.map((p) => {
+            const active = traits.bg === p.hex;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                title={p.label}
+                onClick={() => updateTraits({ bg: p.hex })}
+                className={`h-5 w-5 rounded-md transition ${
+                  active ? "scale-110 ring-2 ring-slate-900 ring-offset-1" : "ring-1 ring-slate-300/80 hover:scale-105"
+                }`}
+                style={{ backgroundColor: `#${p.hex}` }}
+              />
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}

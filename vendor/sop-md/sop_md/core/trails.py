@@ -1,0 +1,500 @@
+"""Append-only 5-symbol time-decaying routing log (trails.log) evaluation, linting, and atomic writes."""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+import os
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from .constants import (
+    RUNS_ARCHIVE_DIRNAME,
+    RUNS_STALE_HINT_THRESHOLD,
+    TRAILS_HEADER,
+    TRAILS_SOFT_CAP_LINES,
+    TRAIL_DATE_PREFIX,
+    TRAIL_REQ_PATTERN,
+    VALID_TRAIL_SYMBOLS,
+    _FILE_WRITE_MUTEX,
+    _emit_json,
+    fcntl,
+    parse_iso_date_safe,
+    safe_read_text,
+)
+from .parser import parse_yaml_block
+from .workspace import load_workspace, resolve_workspace_arg, resolve_workspace_with_source
+
+
+def lint_trails_file(tf: Path) -> List[str]:
+    """Check a trails.log file for schema drift (blank lines, invalid dates, redundant prefixes, extra pipes)."""
+    issues: List[str] = []
+    if not tf.is_file():
+        return issues
+    raw_txt, read_err = safe_read_text(tf)
+    if raw_txt is None:
+        return [f"{tf.name}:1: {read_err}"]
+    for idx, raw in enumerate(raw_txt.splitlines(), start=1):
+        line = raw.strip()
+        if not line:
+            issues.append(f"{tf.name}:{idx}: blank line detected (prefer atomic `sop-md trail` writes)")
+            continue
+        if line.startswith("#"):
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 4:
+            issues.append(f"{tf.name}:{idx}: fewer than 4 pipe-separated columns")
+            continue
+        if len(parts) > 4:
+            issues.append(f"{tf.name}:{idx}: extra `|` delimiter(s) in note column ({len(parts)} columns; expected 4)")
+        d_raw, sym, target, note = parts[0], parts[1], parts[2], "|".join(parts[3:])
+        if not re.match(r"^\d{4}-\d{2}-\d{2}$", d_raw) or parse_iso_date_safe(d_raw) is None:
+            issues.append(f"{tf.name}:{idx}: invalid calendar date `{d_raw}` (expected valid `YYYY-MM-DD`)")
+        if sym not in VALID_TRAIL_SYMBOLS:
+            issues.append(f"{tf.name}:{idx}: invalid symbol `{sym}`")
+        if not target or target.startswith("target:") or any(ch.isspace() for ch in target):
+            issues.append(f"{tf.name}:{idx}: non-canonical target `{target}` (omit `target:` prefix and spaces)")
+        for um in re.finditer(r"\buntil:([^\s;,|]+)", note):
+            u_tok = um.group(1)
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", u_tok) or parse_iso_date_safe(u_tok) is None:
+                issues.append(f"{tf.name}:{idx}: invalid `until:{u_tok}` date (expected valid `YYYY-MM-DD`)")
+    return issues
+
+
+def evaluate_trails(
+    trails_files: List[Path],
+    today: dt.date,
+    target_filter: Optional[str] = None,
+) -> Dict[str, List[Tuple[str, float, str, str]]]:
+    """Compute read-time half-life decayed routing state across workspace + inherited trails.log.
+
+    Events across all files are sorted chronologically by `(date, sequence_index)` before replay so
+    out-of-order entries or cross-file parent/child histories evaluate deterministically.
+    """
+    state: Dict[str, Dict[str, object]] = {}
+    filt = target_filter.lower() if target_filter else None
+    raw_events: List[Tuple[dt.date, int, str, str, str, str]] = []
+    seq = 0
+
+    for tf in trails_files:
+        if not tf.is_file():
+            continue
+        raw_txt, _ = safe_read_text(tf)
+        if raw_txt is None:
+            continue
+        for raw in raw_txt.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = [p.strip() for p in line.split("|", 3)]
+            if len(parts) < 4:
+                continue
+            d_raw, sym, target_raw, note = parts
+            if sym not in VALID_TRAIL_SYMBOLS:
+                continue
+            m_date = TRAIL_DATE_PREFIX.match(d_raw)
+            if not m_date:
+                continue
+            d_str = m_date.group(1)
+            ev_date = parse_iso_date_safe(d_str)
+            if ev_date is None:
+                continue
+            target = target_raw[7:].strip() if target_raw.startswith("target:") else target_raw
+            if not target or any(ch.isspace() for ch in target):
+                continue
+            if filt and filt not in target.lower():
+                continue
+
+            seq += 1
+            raw_events.append((ev_date, seq, sym, target, d_str, note))
+
+    # Deterministic chronological replay across all merged trails.log files
+    raw_events.sort(key=lambda item: (item[0], item[1]))
+
+    for ev_date, ev_seq, sym, target, d_str, note in raw_events:
+        order_key = (ev_date, ev_seq)
+        age = max(0, (today - ev_date).days)
+        info = state.setdefault(
+            target,
+            {
+                "score": 0.0,
+                "last_pos": None,
+                "last_pos_key": None,
+                "last_neg": None,
+                "last_neg_key": None,
+                "hard_inhibit_date": None,
+                "hard_inhibit_key": None,
+                "cooldown_until": None,
+                "cooldown_date": None,
+                "cooldown_key": None,
+                "cooldown_reqs": [],
+                "last_incident_date": None,
+                "last_incident_key": None,
+                "notes": [],
+            },
+        )
+        info["notes"].append((order_key, f"[{d_str} {sym}] {note}"))  # type: ignore[union-attr]
+        if sym == "+":
+            # When a verified `+` supersedes a prior `x` hard inhibit, clear pre-recovery veto debt
+            if info["hard_inhibit_key"] is not None and order_key > info["hard_inhibit_key"]:  # type: ignore[operator]
+                if float(info["score"]) < 0.0:  # type: ignore[arg-type]
+                    info["score"] = 0.0
+            info["score"] = float(info["score"]) + 1.0 * math.pow(2.0, -age / 30.0)  # type: ignore[arg-type]
+            if info["last_pos_key"] is None or order_key > info["last_pos_key"]:  # type: ignore[operator]
+                info["last_pos"] = ev_date
+                info["last_pos_key"] = order_key
+            # If this positive verification occurred chronologically after a cooldown/precondition, clear stale cooldown gates
+            if info["cooldown_key"] is not None and order_key > info["cooldown_key"]:  # type: ignore[operator]
+                info["cooldown_until"] = None
+                info["cooldown_reqs"] = []
+        elif sym == "-":
+            info["score"] = float(info["score"]) - 0.6 * math.pow(2.0, -age / 45.0)  # type: ignore[arg-type]
+            if info["last_neg_key"] is None or order_key > info["last_neg_key"]:  # type: ignore[operator]
+                info["last_neg"] = ev_date
+                info["last_neg_key"] = order_key
+        elif sym == "x":
+            info["score"] = float(info["score"]) - 2.5 * math.pow(2.0, -age / 150.0)  # type: ignore[arg-type]
+            if info["hard_inhibit_key"] is None or order_key > info["hard_inhibit_key"]:  # type: ignore[operator]
+                info["hard_inhibit_date"] = ev_date
+                info["hard_inhibit_key"] = order_key
+        elif sym == "~":
+            is_newer_cd = info["cooldown_key"] is None or order_key > info["cooldown_key"]  # type: ignore[operator]
+            if is_newer_cd:
+                info["cooldown_date"] = ev_date
+                info["cooldown_key"] = order_key
+            # Ignore stale historical cooldowns that were already superseded by a newer `+`
+            if info["last_pos_key"] is not None and order_key < info["last_pos_key"]:  # type: ignore[operator]
+                continue
+            m = re.search(r"\buntil:(\d{4}-\d{2}-\d{2})\b", note)
+            if m:
+                cd = parse_iso_date_safe(m.group(1))
+                if cd is not None:
+                    cur_cd = info["cooldown_until"]
+                    if cur_cd is None or cd > cur_cd:  # type: ignore[operator]
+                        info["cooldown_until"] = cd
+            reqs = TRAIL_REQ_PATTERN.findall(note)
+            if reqs:
+                cur_reqs: List[str] = info["cooldown_reqs"]  # type: ignore[assignment]
+                for r in reqs:
+                    if r not in cur_reqs:
+                        cur_reqs.append(r)
+        elif sym == "!":
+            if info["last_incident_key"] is None or order_key > info["last_incident_key"]:  # type: ignore[operator]
+                info["last_incident_date"] = ev_date
+                info["last_incident_key"] = order_key
+
+    active: List[Tuple[str, float, str, str]] = []
+    cooling: List[Tuple[str, float, str, str]] = []
+    check_req: List[Tuple[str, float, str, str]] = []
+    inhibited: List[Tuple[str, float, str, str]] = []
+    regrown: List[Tuple[str, float, str, str]] = []
+
+    for target, info in state.items():
+        score = round(float(info["score"]), 3)  # type: ignore[arg-type]
+        cd: Optional[dt.date] = info["cooldown_until"]  # type: ignore[assignment]
+        cd_key = info["cooldown_key"]
+        cd_reqs: List[str] = info["cooldown_reqs"]  # type: ignore[assignment]
+        inh_d: Optional[dt.date] = info["hard_inhibit_date"]  # type: ignore[assignment]
+        inh_key = info["hard_inhibit_key"]
+        last_pos: Optional[dt.date] = info["last_pos"]  # type: ignore[assignment]
+        last_pos_key = info["last_pos_key"]
+        last_neg: Optional[dt.date] = info["last_neg"]  # type: ignore[assignment]
+        inc_key = info["last_incident_key"]
+        notes: List[Tuple[Tuple[dt.date, int], str]] = info["notes"]  # type: ignore[assignment]
+        latest = max(notes, key=lambda x: x[0])[1] if notes else ""
+
+        activity_dates = [d for d in (last_pos, last_neg) if d is not None]
+        last_activity = max(activity_dates) if activity_dates else None
+        req_suffix = f" (req: {', '.join(cd_reqs)})" if cd_reqs else ""
+        cd_active = cd is not None and today <= cd and (last_pos_key is None or (cd_key is not None and cd_key > last_pos_key))  # type: ignore[operator]
+        req_active = bool(cd_reqs) and (last_pos_key is None or (cd_key is not None and cd_key > last_pos_key))  # type: ignore[operator]
+
+        # Precedence: Hard inhibit (x) > Active cooldown (~) > Unverified precondition gate (req:) > Active friction (-) > Regrown/Faded > Active/Neutral
+        if inh_d is not None and (last_pos_key is None or (inh_key is not None and inh_key > last_pos_key)):  # type: ignore[operator]
+            age = max(0, (today - inh_d).days)
+            tag = f"OLD INHIBIT ({age}d ago) — still pruned, ask human if re-check needed" if age >= 150 else f"HARD INHIBITED ({age}d ago)"
+            inhibited.append((target, score, tag, latest))
+        elif cd_active:
+            cooling.append((target, score, f"cooldown until {cd}{req_suffix}", latest))
+        elif req_active:
+            check_req.append((target, score, f"verify precondition: {', '.join(cd_reqs)}", latest))
+        elif score <= -0.15:
+            inhibited.append((target, score, "recent negative friction", latest))
+        elif last_activity is not None and abs(score) < 0.15 and (today - last_activity).days >= 90:
+            age = (today - last_activity).days
+            regrown.append((target, score, f"faded trail (inactive {age}d)", latest))
+        elif last_activity is None:
+            active.append((target, score, "neutral (! incident log — check note)", latest))
+        elif inc_key is not None and (last_pos_key is None or inc_key > last_pos_key):  # type: ignore[operator]
+            active.append((target, score, "active (latest: ! incident — check note)", latest))
+        else:
+            active.append((target, score, "active trail", latest))
+
+    # Sort incident-flagged items and higher strengths clearly
+    active.sort(key=lambda x: (1 if "! incident" in x[2] else 0, x[1]), reverse=True)
+    return {"active": active, "cooling": cooling, "check_req": check_req, "inhibited": inhibited, "regrown": regrown}
+
+
+def serialize_trails_summary(
+    summary: Dict[str, List[Tuple[str, float, str, str]]],
+    active_limit: Optional[int] = None,
+) -> Dict[str, Any]:
+    def pack(items: List[Tuple[str, float, str, str]]) -> List[Dict[str, Any]]:
+        return [{"target": t, "score": sc, "status": tag, "latest": note} for t, sc, tag, note in items]
+
+    act_items = summary["active"]
+    shown_act = act_items[:active_limit] if (active_limit and active_limit > 0) else act_items
+    return {
+        "inhibited": pack(summary["inhibited"]),
+        "cooling": pack(summary["cooling"]),
+        "check_req": pack(summary.get("check_req", [])),
+        "active": pack(shown_act),
+        "active_total": len(act_items),
+        "faded": pack(summary["regrown"]),
+    }
+
+
+def print_trails_summary(
+    summary: Dict[str, List[Tuple[str, float, str, str]]],
+    indent: str = "   ",
+    active_limit: Optional[int] = None,
+) -> None:
+    if summary["inhibited"]:
+        print(f"{indent}[INHIBITED — DO NOT ROUTE]")
+        for t, sc, tag, note in summary["inhibited"]:
+            print(f"{indent}  - {t:20s} | strength={sc:+.3f} | {tag} | {note}")
+    if summary["cooling"]:
+        print(f"{indent}[COOLDOWN]")
+        for t, sc, tag, note in summary["cooling"]:
+            print(f"{indent}  - {t:20s} | base={sc:+.3f}     | {tag} | {note}")
+    if summary.get("check_req"):
+        print(f"{indent}[PRECONDITION GATE — VERIFY BEFORE ROUTING]")
+        for t, sc, tag, note in summary["check_req"]:
+            print(f"{indent}  - {t:20s} | base={sc:+.3f}     | {tag} | {note}")
+    if summary["active"]:
+        act_items = summary["active"]
+        shown = act_items[:active_limit] if (active_limit and active_limit > 0) else act_items
+        omitted = len(act_items) - len(shown)
+        print(f"{indent}[ACTIVE]")
+        for t, sc, tag, note in shown:
+            print(f"{indent}  - {t:20s} | strength={sc:+.3f} | {tag} | {note}")
+        if omitted > 0:
+            print(f"{indent}  ... (+{omitted} more active target(s); run `sop-md smell` or pass `--all-trails` for full list)")
+    if summary["regrown"]:
+        print(f"{indent}[FADED — INACTIVE >= 90D]")
+        for t, sc, tag, note in summary["regrown"]:
+            print(f"{indent}  - {t:20s} | strength={sc:+.3f} | {tag} | {note}")
+
+
+def check_compaction_hints(tfiles: List[Path], runs_dir: Optional[Path] = None) -> List[str]:
+    """Lightweight read-only sentinel hints for hot/cold archival compaction (zero automatic file mutation)."""
+    hints: List[str] = []
+    for tf in tfiles:
+        if not tf.is_file():
+            continue
+        raw_txt, _ = safe_read_text(tf)
+        if raw_txt is None:
+            continue
+        entries = sum(1 for raw in raw_txt.splitlines() if raw.strip() and not raw.strip().startswith("#"))
+        if entries > TRAILS_SOFT_CAP_LINES:
+            hints.append(
+                f"`{tf.name}` has {entries} entries (soft cap: {TRAILS_SOFT_CAP_LINES}); "
+                "fold stale lines into `archive/trails-YYYY.log` per header Compaction Policy (ALWAYS preserve active `x` vetoes)."
+            )
+    if runs_dir and runs_dir.is_dir():
+        stale_runs = 0
+        for rf in runs_dir.rglob("run.yaml"):
+            if RUNS_ARCHIVE_DIRNAME in rf.relative_to(runs_dir).parts:
+                continue
+            raw_txt, _ = safe_read_text(rf)
+            if raw_txt is None:
+                continue
+            rdata = parse_yaml_block(raw_txt)
+            if str(rdata.get("status", "")) in ("completed", "abandoned"):
+                stale_runs += 1
+        if stale_runs >= RUNS_STALE_HINT_THRESHOLD:
+            hints.append(
+                f"{stale_runs} completed/abandoned run(s) remain in hot `{runs_dir.name}/`; "
+                f"move them to `{runs_dir.name}/{RUNS_ARCHIVE_DIRNAME}/YYYY-QN/` to keep active resume context bounded."
+            )
+    return hints
+
+
+def _safe_append_trail_line(tf: Path, line: str) -> None:
+    """Concurrency-safe append: initialize header atomically via O_EXCL and serialize newline check + append with flock on Unix."""
+    tf.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        init_fd = os.open(str(tf), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        pass
+    else:
+        try:
+            os.write(init_fd, TRAILS_HEADER.encode("utf-8"))
+        finally:
+            os.close(init_fd)
+
+    fd = os.open(str(tf), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        size = os.lseek(fd, 0, os.SEEK_END)
+        payload = line
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            last_byte = os.read(fd, 1)
+            os.lseek(fd, 0, os.SEEK_END)
+            if last_byte and last_byte != b"\n":
+                payload = "\n" + line
+        os.write(fd, payload.encode("utf-8"))
+    finally:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def cmd_trail(
+    ws_file_str: str,
+    symbol: str,
+    target: str,
+    note: str,
+    date_str: Optional[str],
+    until_str: Optional[str] = None,
+    reqs: Optional[List[str]] = None,
+    force_local: bool = False,
+    as_json: bool = False,
+) -> int:
+    def fail(msg: str) -> int:
+        if as_json:
+            _emit_json({"ok": False, "error": msg})
+        else:
+            print(f"[ERROR] {msg}")
+        return 1
+
+    if symbol not in VALID_TRAIL_SYMBOLS:
+        return fail(f"Invalid trail symbol `{symbol}`. Use one of: + (positive), - (friction), x (hard inhibit), ~ (cooldown), ! (transient blip).")
+    clean_target = target.strip()
+    if clean_target.startswith("target:"):
+        clean_target = clean_target[7:].strip()
+    if not clean_target or "|" in clean_target or any(ch.isspace() for ch in clean_target):
+        return fail(f"Invalid trail target `{target}`. Use a single slug without spaces or `|` (e.g. `ci-runner-eu`).")
+    ws_path, ws_err = resolve_workspace_arg(ws_file_str)
+    if ws_path is None:
+        return fail(ws_err or "Workspace not found.")
+    ctx = load_workspace(ws_path)
+    tf: Path = ctx["trails_file"] if force_local else ctx["write_trails_file"]  # type: ignore[assignment]
+    day = date_str or dt.date.today().isoformat()
+    if parse_iso_date_safe(day) is None:
+        return fail(f"Invalid `--date` `{day}` (expected valid ISO date `YYYY-MM-DD`).")
+    clean_note = " ".join(note.splitlines()).replace("|", "/").strip()
+    tags: List[str] = []
+    if until_str:
+        if parse_iso_date_safe(until_str) is None:
+            return fail(f"Invalid `--until` `{until_str}` (expected valid ISO date `YYYY-MM-DD`).")
+        if f"until:{until_str}" not in clean_note:
+            tags.append(f"until:{until_str}")
+    for r in reqs or []:
+        r_clean = r.strip()
+        if not r_clean or any(ch.isspace() for ch in r_clean) or "|" in r_clean:
+            return fail(f"Invalid --req precondition `{r}`. Avoid spaces and `|` (e.g. `quota_reset`).")
+        token = r_clean if r_clean.startswith("req:") else f"req:{r_clean}"
+        if token not in clean_note:
+            tags.append(token)
+    if tags:
+        clean_note = f"{clean_note} {' '.join(tags)}".strip()
+    line = f"{day} | {symbol} | {clean_target} | {clean_note}\n"
+    try:
+        with _FILE_WRITE_MUTEX:
+            _safe_append_trail_line(tf, line)
+    except OSError as exc:
+        return fail(f"Cannot write trail log `{tf}` ({exc.strerror or exc})")
+    hints = check_compaction_hints([tf])
+    if as_json:
+        _emit_json({
+            "ok": True,
+            "trails_file": str(tf),
+            "entry": {"date": day, "symbol": symbol, "target": clean_target, "note": clean_note},
+            "line": line.strip(),
+            "compaction_hints": hints,
+        })
+        return 0
+    print(f"Recorded trail outcome in `{tf}`:\n  {line.strip()}")
+    for hint in hints:
+        print(f"[Compaction Hint] {hint}")
+    return 0
+
+
+def cmd_smell(
+    ws_file_str: str,
+    today_str: Optional[str],
+    target_filter: Optional[str] = None,
+    active_limit: Optional[int] = None,
+    as_json: bool = False,
+) -> int:
+    def fail(msg: str) -> int:
+        if as_json:
+            _emit_json({"ok": False, "error": msg})
+        else:
+            print(f"[ERROR] {msg}")
+        return 1
+
+    ws_path, ws_source, ws_err = resolve_workspace_with_source(ws_file_str)
+    if ws_path is None:
+        return fail(ws_err or "Workspace not found.")
+    if today_str:
+        parsed_today = parse_iso_date_safe(today_str)
+        if parsed_today is None:
+            return fail(f"Invalid `--today` `{today_str}` (expected valid ISO date `YYYY-MM-DD`).")
+        today = parsed_today
+    else:
+        today = dt.date.today()
+
+    ctx = load_workspace(ws_path)
+    tfiles: List[Path] = ctx["trails_files"]  # type: ignore[assignment]
+    runs_dir: Path = ctx["runs_dir"]  # type: ignore[assignment]
+    summary = evaluate_trails(tfiles, today, target_filter=target_filter)
+    existing = [str(p) for p in tfiles if p.is_file()]
+    lint_issues: List[str] = []
+    for tf in tfiles:
+        lint_issues.extend(lint_trails_file(tf))
+    hints = check_compaction_hints(tfiles, runs_dir)
+
+    if as_json:
+        _emit_json({
+            "ok": True,
+            "today": today.isoformat(),
+            "workspace": str(ws_path),
+            "workspace_source": ws_source,
+            "sources": existing,
+            "filter": target_filter,
+            "warnings": list(ctx.get("load_errors", [])),  # type: ignore[arg-type]
+            "routing": serialize_trails_summary(summary, active_limit=active_limit),
+            "lint_issues": lint_issues,
+            "compaction_hints": hints,
+        })
+        return 0
+
+    filt_str = f", filter='{target_filter}'" if target_filter else ""
+    print(f"=== SOP.md ROUTING LOG REPORT (today={today}, sources={len(existing)}{filt_str}) ===")
+    for lerr in ctx.get("load_errors", []):  # type: ignore[union-attr]
+        print(f"   [WARN] {lerr}")
+    if not any(summary.values()):
+        msg = f"No routing entries matching `{target_filter}`." if target_filter else "No routing entries recorded yet."
+        print(f"   ({msg})")
+    else:
+        print_trails_summary(summary, indent="   ", active_limit=active_limit)
+    if lint_issues:
+        print(f"\n[Trail Format Lint — {len(lint_issues)} issue(s)]")
+        for li in lint_issues[:10]:
+            print(f"   - {li}")
+        if len(lint_issues) > 10:
+            print(f"   - ... ({len(lint_issues) - 10} more)")
+    if hints:
+        print("\n[Compaction Hints]")
+        for h in hints:
+            print(f"   - {h}")
+    return 0
+
