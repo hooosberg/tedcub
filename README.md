@@ -39,9 +39,21 @@ Most AI chat apps lock you into one vendor's model subscription, drown long sess
 | **Zero-Friction 10-Second Setup** | Ships with **no locked-in models**. Pick the AI tool you already use, copy one tailored prompt, and let your external AI pair Tedcub automatically — no manual JSON editing or config forms. |
 | **6-Way Bring-Your-Own-AI Bridge** | Connects natively to local CLIs (**Antigravity `agy`**, **Claude Code `claude`**, **Codex `codex`**, **OpenCode `opencode`**), any **OpenAI-compatible API**, or zero-cost local fallbacks (**ZenGate** / **Ollama**). |
 | **Multi-Agent Group Pipelines** | Spin up reusable AI personas in a group chat, watch real-time execution states on the **Task Mindmap**, run independent steps in **DAG parallel waves** (`dependsOn`), pause or interrupt mid-flight, inject corrections, and resume cleanly without restarting from scratch. |
-| **Token-Saving Memory & KV Cache** | Black-box **60k/90k U-curve rollover** + byte-frozen system prefix keeps cross-turn KV prefix cache warm (**87%–88.4% hit rate**, **-86% uncached input**, **67% faster follow-up turns**), paired with **0ms structured handoff batons**, 3-tier lazy tool schemas (-71% schema overhead in chat), and full local SQLite history & Trash recovery. |
+| **Token-Saving Memory & KV Cache** | Black-box **60k/90k U-curve rollover** + byte-frozen system prefix keeps cross-turn KV prefix cache warm (**87%–88.4% hit rate**, **-86% uncached input**, **67% faster follow-up turns**), paired with **0ms structured handoff batons**, **3-tier lazy tool schemas** (`chat` 3 / `work` 11 / `full` 17 tools, **-71% schema overhead in chat**), and full local SQLite history & Trash recovery. |
+| **Smart Cross-Chat Awareness & `@Mention`** | **Zero everyday token waste**: a high-confidence topic guard stops casual chats from pulling in irrelevant room dumps, while an **on-demand recent-chats directory** (`get_hot_context` + `query_chat_dataset`) lets AI check neighboring windows only when needed. Type **`@partner`** or **`@group`** anytime to pull in live progress and lightweight summaries without copy-pasting. |
+| **Clean Symmetric Reading & Draft Isolation** | Full-width symmetric AI prose, inline local image & artifact previews, smooth streaming waterfall rendering, persistent room renaming, and isolated per-room composer drafts. |
 | **SOP.md Native Core** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`) for sparse workflow activation, cross-session `trails.log` pitfall avoidance, and resumable `run.yaml` execution state. |
 | **Local-First Privacy & Permission Gate** | Zero cloud account, zero tracking. Every high-risk file edit or shell command passes through an explicit local authorization gate before execution. |
+
+<details>
+<summary><strong>Recent Release & Optimization Highlights (v0.1.1 – v0.1.4)</strong></summary>
+
+- **v0.1.4 — On-Demand Cross-Chat Recall & Zero Everyday Overhead**: Added recency-sorted `recentChats` inside `get_hot_context` (0 extra tokens on normal turns), **`@group`** live progress & summary mentions, high-confidence topic guard (removing noisy CJK n-gram explosions and filler-word topic overwrites), and persistent room renaming.
+- **v0.1.3 — Full-Width Prose, Inline Local Images & Draft Isolation**: Switched AI replies to balanced full-width reading layout, enabled inline local image/artifact previews in Markdown, and isolated composer drafts per room.
+- **v0.1.2 — Universal Black-Box Token Optimization & DAG Squad Waves**: Unified 6-provider 60k/90k U-curve rollover, byte-frozen system prefix (87%–88.4% KV cache hit rate), 0ms structured handoff batons, 3-tier lazy tool schemas (-71% chat schema tokens), and parallel `dependsOn` group waves.
+- **v0.1.1 — Streaming Waterfall & Markdown Performance**: Eliminated Markdown re-render jitter during fast token streaming and smoothed execution timeline updates.
+
+</details>
 
 ---
 
