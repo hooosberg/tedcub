@@ -187,7 +187,7 @@ const FULL_PROFILE_RE =
   /(?:\bsop\b|trails?|避坑|冷却|抑制|封号|渠道|推广|发布|上架|提审|全库|跨房|审计|校验图|backprop|validate|channel|campaign|dataset|syndicat)/i;
 
 const WORK_PROFILE_RE =
-  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|写一个|改一下|read|write|edit|file|folder|code|script|build|render|debug|plan|project)/i;
+  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture)/i;
 
 /**
  * Classifies a turn into a 3-tier tool loading profile for Tedcub-owned runtimes (API / ZenGate / Ollama).

@@ -42,6 +42,39 @@ export function isImageFilePath(pathOrUrl: string): boolean {
   return INLINE_IMAGE_EXT_RE.test(getFileExt(trimmed));
 }
 
+export function resolveRelativeLocalPath(rawUrl: string, baseDir?: string): string {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed || !baseDir) return trimmed;
+  if (
+    trimmed.startsWith("#") ||
+    trimmed.startsWith("//") ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("~/") ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  const cleanBase = baseDir.replace(/\/+$/, "");
+  if (!cleanBase) return trimmed;
+
+  const suffixMatch = /^([^?#]+)([?#].*)?$/.exec(trimmed);
+  const relPart = suffixMatch ? suffixMatch[1] : trimmed;
+  const suffix = suffixMatch?.[2] || "";
+
+  const baseSegments = cleanBase.split("/").filter(Boolean);
+  const isAbsBase = cleanBase.startsWith("/");
+  for (const seg of relPart.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      if (baseSegments.length > 0) baseSegments.pop();
+    } else {
+      baseSegments.push(seg);
+    }
+  }
+  const resolved = `${isAbsBase ? "/" : ""}${baseSegments.join("/")}`;
+  return `${resolved}${suffix}`;
+}
+
 export function resolveInlineImageUrl(rawSrcOrPath: string): string {
   const trimmed = (rawSrcOrPath || "").trim();
   if (!trimmed) return "";
@@ -55,6 +88,23 @@ export function resolveInlineImageUrl(rawSrcOrPath: string): string {
     return norm;
   }
   return `/api/artifacts/raw?path=${encodeURIComponent(norm)}`;
+}
+
+export function resolveImageSrcSet(rawSrcSet: string, baseDir?: string): string {
+  const trimmed = (rawSrcSet || "").trim();
+  if (!trimmed) return "";
+  return trimmed
+    .split(",")
+    .map((candidate) => {
+      const part = candidate.trim();
+      if (!part) return "";
+      const [urlToken, ...rest] = part.split(/\s+/);
+      const resolvedUrl = resolveRelativeLocalPath(urlToken, baseDir);
+      const finalUrl = resolveInlineImageUrl(resolvedUrl);
+      return rest.length > 0 ? `${finalUrl} ${rest.join(" ")}` : finalUrl;
+    })
+    .filter(Boolean)
+    .join(", ");
 }
 
 export function getCleanFileName(rawPath: string, preferredLabel?: string): string {

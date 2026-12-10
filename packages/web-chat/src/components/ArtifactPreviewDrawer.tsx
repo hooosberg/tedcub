@@ -566,6 +566,8 @@ export function ArtifactTabContent({
             <MarkdownRenderer
               text={artifact.textContent || ""}
               softWrap
+              allowHtml
+              baseDir={artifact.dirPath}
               onOpenArtifact={onOpenArtifact}
             />
           </div>

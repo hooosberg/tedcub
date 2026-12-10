@@ -5,6 +5,10 @@ import {
   Brain,
   CheckCircle2,
   ChevronRight,
+  FileText,
+  Globe,
+  Pencil,
+  Search,
   ShieldAlert,
   Sparkles,
   Terminal,
@@ -75,6 +79,19 @@ function StepIcon({ step }: { step: ExecutionStep }) {
     return <Brain className="h-3.5 w-3.5 shrink-0 text-violet-500" />;
   }
   if (step.kind === "tool") {
+    const t = step.title.toLowerCase();
+    if (/读取文件|查看目录|read|list/.test(t)) {
+      return <FileText className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
+    }
+    if (/写入文件|修改文件|批量修改|write|edit/.test(t)) {
+      return <Pencil className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
+    }
+    if (/检索文本|查找文件|grep|find/.test(t)) {
+      return <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
+    }
+    if (/联网|网页|mcp|web/.test(t)) {
+      return <Globe className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
+    }
     return <Terminal className="h-3.5 w-3.5 shrink-0 text-slate-600" />;
   }
   return <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;

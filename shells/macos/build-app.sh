@@ -72,6 +72,10 @@ if [[ "${TEDCUB_EMBED_SERVER:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "
     rsync -a --exclude '__pycache__' --exclude '*.pyc' \
       "${PROTOTYPE_DIR}/vendor/sop-md/" "${EMBED_DIR}/vendor/sop-md/"
   fi
+  if [[ -d "${PROTOTYPE_DIR}/skills" ]]; then
+    rsync -a --exclude '.cache' --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
+      "${PROTOTYPE_DIR}/skills/" "${EMBED_DIR}/skills/"
+  fi
   # Copy runtime node_modules (excluding dev/frontend-only build caches)
   rsync -a --exclude '.cache' "${PROTOTYPE_DIR}/node_modules/" "${EMBED_DIR}/node_modules/"
 else

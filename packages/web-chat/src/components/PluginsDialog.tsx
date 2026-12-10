@@ -356,8 +356,14 @@ export function PluginsDialog({
                           <span className="font-mono text-[11.5px] font-semibold text-slate-800">
                             {sk.name}
                           </span>
-                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
-                            {sk.source}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] ${
+                              sk.source === "builtin"
+                                ? "bg-emerald-50 font-medium text-emerald-700"
+                                : "bg-slate-100 text-slate-600"
+                            }`}
+                          >
+                            {sk.source === "builtin" ? (isZh ? "内置" : "builtin") : sk.source}
                           </span>
                         </div>
                         <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">

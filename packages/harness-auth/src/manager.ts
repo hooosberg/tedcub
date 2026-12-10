@@ -37,6 +37,8 @@ export type AuthEventListener = (ev: AuthEvent) => void;
 export interface HarnessAuthManagerOptions {
   dataDir: string;
   defaultAllowedDirectories?: string[];
+  /** Runtime read-only directories (e.g. bundled skills) auto-allowed for read without persisting into writable allowedDirectories. */
+  readOnlyAllowedDirectories?: string[];
   approvalTimeoutMs?: number;
 }
 
@@ -49,6 +51,7 @@ export interface HarnessAuthManagerOptions {
 export class HarnessAuthManager {
   private readonly policyFilePath: string;
   private readonly approvalTimeoutMs: number;
+  private readonly readOnlyAllowedDirectories: string[];
   private policy: HarnessAuthPolicy;
   private readonly sessionGrants = new Map<string, Set<string>>();
   private readonly pending = new Map<string, PendingEntry>();
@@ -58,6 +61,9 @@ export class HarnessAuthManager {
   constructor(opts: HarnessAuthManagerOptions) {
     this.policyFilePath = path.join(opts.dataDir, "permissions.json");
     this.approvalTimeoutMs = opts.approvalTimeoutMs ?? 5 * 60 * 1000;
+    this.readOnlyAllowedDirectories = Array.from(
+      new Set((opts.readOnlyAllowedDirectories || []).map((d) => d.trim()).filter(Boolean)),
+    );
     this.policy = this.loadOrInitPolicy(opts.defaultAllowedDirectories || []);
   }
 
@@ -288,7 +294,12 @@ export class HarnessAuthManager {
   ): Promise<AuthorizationResult> {
     const roomKey = input.roomId || "__global__";
     const grants = this.sessionGrants.get(roomKey);
-    const evaluated = evaluatePolicy(this.policy, input, grants);
+    const evaluated = evaluatePolicy(
+      this.policy,
+      input,
+      grants,
+      this.readOnlyAllowedDirectories,
+    );
 
     if (evaluated.action === "allow") {
       const res: AuthorizationResult = {

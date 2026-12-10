@@ -627,7 +627,7 @@ export interface PiSkillDescriptor {
   id: string;
   name: string;
   description: string;
-  source: "pi" | "agents" | "gemini" | "sop-hub";
+  source: "pi" | "agents" | "gemini" | "sop-hub" | "builtin";
   path: string;
 }
 

@@ -38,9 +38,11 @@ import {
   type ProviderPluginRegistry,
 } from "@chat-sop/provider-plugins";
 import {
+  buildBuiltinSkillsCatalogPrompt,
   createDefaultTurnContextRegistry,
   type TurnContextPluginRegistry,
 } from "./context-plugins/index.js";
+import { resolveBuiltinSkillsDir } from "./capabilities.js";
 import { createDemoStreamFn } from "./demo-stream.js";
 import {
   AGY_CLI_PRESET_MODELS,
@@ -358,11 +360,13 @@ export class ChatSopEngine {
       availableModels: [],
     };
     const sopHubDir = kernel.getConfig().sopHubDir;
+    const builtinSkillsDir = resolveBuiltinSkillsDir();
     this.authManager =
       deps?.authManager ||
       new HarnessAuthManager({
         dataDir: kernel.getConfig().dataDir,
         defaultAllowedDirectories: sopHubDir ? [sopHubDir] : [],
+        readOnlyAllowedDirectories: builtinSkillsDir ? [builtinSkillsDir] : [],
       });
     this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     this.contextPlugins = deps?.contextPlugins || createDefaultTurnContextRegistry();
@@ -1241,6 +1245,9 @@ export class ChatSopEngine {
     });
     const turnLocale: AppLocale = context.locale ?? uiLocale;
     const isZhTurn = turnLocale === "zh-CN";
+    const builtinSkillsCatalogBlock = fastPathCheck.hit
+      ? ""
+      : buildBuiltinSkillsCatalogPrompt(turnLocale, options?.disabledContextPlugins);
     const resolveUpload = (storageName: string) => this.kernel.resolveUploadPath(storageName);
     const promptText = buildPromptTextWithAttachments(userText, options?.attachments, resolveUpload);
 
@@ -1359,6 +1366,7 @@ export class ChatSopEngine {
       const buildFreshCliPrompt = () =>
         [
           context.systemPrompt,
+          builtinSkillsCatalogBlock ? `\n${builtinSkillsCatalogBlock}` : "",
           context.dynamicTurnContext ? `\n${context.dynamicTurnContext}` : "",
           extraContextPromptBlock ? `\n${extraContextPromptBlock}` : "",
           "",
@@ -1709,6 +1717,7 @@ export class ChatSopEngine {
       // inject per-turn dynamic runtime state & context plugin blocks at turn tail.
       const piSystemPrompt = [
         context.systemPrompt,
+        builtinSkillsCatalogBlock,
         piInteractiveHint,
       ]
         .filter(Boolean)

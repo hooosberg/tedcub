@@ -235,6 +235,24 @@ function truncatePreview(text: unknown, maxLen = 420): string | undefined {
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}\n…` : clean;
 }
 
+/**
+ * Distinguishes normal read/search probe misses (e.g. checking whether an optional file exists
+ * or searching with zero matches) from real tool failures so timelines don't cry false errors.
+ */
+export function isBenignToolProbeMiss(toolName: string, outputPreview?: string): boolean {
+  if (!outputPreview) return false;
+  const normalizedTool = toolName.toLowerCase();
+  if (/^(?:read_file|view_file|read|list_dir)$/.test(normalizedTool)) {
+    return /(?:file does not exist|no such file|enoent|does not exist|not found|is a directory)/i.test(
+      outputPreview,
+    );
+  }
+  if (/^(?:find_by_name|grep_search|find|rg|grep)$/.test(normalizedTool)) {
+    return /(?:no matches|0 matches|no files found|not found)/i.test(outputPreview);
+  }
+  return false;
+}
+
 function tailWindow(text: string, maxLen = 2400): string {
   const clean = text.replace(/\r\n/g, "\n");
   if (clean.length <= maxLen) return clean;
@@ -437,9 +455,10 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
       const finalSteps: ExecutionStep[] = [];
       for (const [k, s] of stepsMap.entries()) {
         if (s.state === "active") {
+          const isThinkingStep = s.kind === "thinking";
           const closedStep: ExecutionStep = {
             ...s,
-            state: isOk ? "done" : abortedByUser ? "done" : "error",
+            state: isOk || abortedByUser || isThinkingStep ? "done" : "error",
             detail: abortedByUser ? `${s.detail ? `${s.detail} · ` : ""}已停止` : s.detail,
             durationMs: s.durationMs ?? Date.now() - (stepStartTimes.get(k) || startedAt),
           };
@@ -600,17 +619,19 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
               const started = stepStartTimes.get(stepId);
               const computedMs = durationMs ?? (started ? Date.now() - started : undefined);
               const rawOutput = su.tool_info?.output ?? su.output ?? su.error;
-              const isErr =
+              const preview = truncatePreview(rawOutput);
+              const rawErr =
                 rawState === "ERROR" ||
                 rawState === "FAILED" ||
                 (typeof rawOutput === "string" && /Command exited with code [1-9]/.test(rawOutput));
+              const isErr = rawErr && !isBenignToolProbeMiss(toolName, preview);
 
               upsertStep({
                 id: stepId,
                 kind: "tool",
                 title,
                 detail: detail || toolName,
-                outputPreview: truncatePreview(rawOutput),
+                outputPreview: preview,
                 state: isErr ? "error" : "done",
                 durationMs: computedMs,
               });

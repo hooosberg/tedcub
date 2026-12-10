@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ToolCapability } from "@chat-sop/harness-auth";
 
 export interface PiToolDescriptor {
@@ -16,7 +17,7 @@ export interface PiSkillDescriptor {
   id: string;
   name: string;
   description: string;
-  source: "pi" | "agents" | "gemini" | "sop-hub";
+  source: "pi" | "agents" | "gemini" | "sop-hub" | "builtin";
   path: string;
 }
 
@@ -291,6 +292,37 @@ function scanMcpConfigFile(
   }
 }
 
+export function resolveBuiltinSkillsDir(): string | null {
+  const envDir = process.env.TEDCUB_BUILTIN_SKILLS_DIR?.trim();
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    envDir || "",
+    path.resolve(here, "../../../skills"),
+    path.resolve(here, "../../../../skills"),
+    path.resolve(process.cwd(), "skills"),
+    path.resolve(process.cwd(), "prototype", "skills"),
+  ].filter(Boolean);
+
+  for (const dir of candidates) {
+    try {
+      if (fs.existsSync(dir) && fs.statSync(dir).isDirectory()) {
+        return dir;
+      }
+    } catch {
+      // ignore invalid candidate
+    }
+  }
+  return null;
+}
+
+export function listBuiltinSkills(): PiSkillDescriptor[] {
+  const dir = resolveBuiltinSkillsDir();
+  if (!dir) return [];
+  const skills: PiSkillDescriptor[] = [];
+  scanSkillsInDir(dir, "builtin", new Set<string>(), skills);
+  return skills.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export function getPiCapabilitiesSnapshot(opts?: {
   sopHubDir?: string;
 }): PiCapabilitiesSnapshot {
@@ -298,7 +330,7 @@ export function getPiCapabilitiesSnapshot(opts?: {
   const skills: PiSkillDescriptor[] = [];
   const seenSkills = new Set<string>();
 
-  // Priority order: Pi native skills first, then shared agent/gemini skills
+  // Priority order: user-installed skills override bundled built-in skills of the same name
   scanSkillsInDir(path.join(home, ".pi", "agent", "skills"), "pi", seenSkills, skills);
   scanSkillsInDir(path.join(home, ".gemini", "config", "skills"), "gemini", seenSkills, skills);
   scanSkillsInDir(path.join(home, ".gemini", "skills"), "gemini", seenSkills, skills);
@@ -307,6 +339,12 @@ export function getPiCapabilitiesSnapshot(opts?: {
   // Also check SOP hub local skills if present
   if (opts?.sopHubDir) {
     scanSkillsInDir(path.join(opts.sopHubDir, "skills"), "sop-hub", seenSkills, skills);
+  }
+
+  // Bundled Tedcub-exclusive skills (fallback if user has not overridden locally)
+  const builtinSkillsDir = resolveBuiltinSkillsDir();
+  if (builtinSkillsDir) {
+    scanSkillsInDir(builtinSkillsDir, "builtin", seenSkills, skills);
   }
 
   skills.sort((a, b) => a.source.localeCompare(b.source) || a.name.localeCompare(b.name));

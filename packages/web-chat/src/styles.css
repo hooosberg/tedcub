@@ -434,6 +434,75 @@
   line-height: 1.55;
 }
 
+/* GitHub-style document preview polish (Markdown files in right-side drawer) */
+.chat-markdown--doc h1 {
+  font-size: 1.55em;
+  padding-bottom: 0.3em;
+  border-bottom: 1px solid #e2e8f0;
+}
+.chat-markdown--doc h2 {
+  font-size: 1.25em;
+  padding-bottom: 0.22em;
+  border-bottom: 1px solid #e2e8f0;
+}
+.chat-markdown--doc h3 {
+  font-size: 1.08em;
+}
+.chat-markdown--doc [align="center"],
+.chat-markdown--doc td[align="center"],
+.chat-markdown--doc th[align="center"] {
+  text-align: center;
+}
+.chat-markdown--doc [align="right"],
+.chat-markdown--doc td[align="right"],
+.chat-markdown--doc th[align="right"] {
+  text-align: right;
+}
+.chat-markdown--doc img {
+  display: inline-block;
+  max-width: 100%;
+  height: auto;
+  vertical-align: middle;
+}
+.chat-markdown--doc picture {
+  display: inline-block;
+  max-width: 100%;
+}
+.chat-markdown--doc td img {
+  border-radius: 8px;
+}
+.chat-markdown--doc sub,
+.chat-markdown--doc sup {
+  font-size: 0.8em;
+  line-height: 1.4;
+}
+.chat-markdown--doc kbd {
+  display: inline-block;
+  padding: 0.12em 0.42em;
+  font-size: 0.8em;
+  line-height: 1.2;
+  color: #1e293b;
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 5px;
+  box-shadow: inset 0 -1px 0 #cbd5e1;
+}
+.chat-markdown--doc details {
+  margin: 0.75em 0;
+  padding: 0.65em 0.9em;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+.chat-markdown--doc summary {
+  cursor: pointer;
+  user-select: none;
+  line-height: 1.5;
+}
+.chat-markdown--doc details[open] > summary {
+  margin-bottom: 0.55em;
+}
+
 /* ============================================================================
  * Dark Mode Surface & Token Layer (html[data-theme="dark"])
  * Complete, zero-leak dark palette across all Layer 1 views, drawers & modals.
@@ -1144,6 +1213,20 @@ html[data-theme="dark"] .chat-inline-image-caption {
 html[data-theme="dark"] .chat-markdown code.inline-code {
   background: rgba(148, 163, 184, 0.16);
   color: #e2e8f0;
+}
+html[data-theme="dark"] .chat-markdown--doc h1,
+html[data-theme="dark"] .chat-markdown--doc h2 {
+  border-bottom-color: rgba(148, 163, 184, 0.2);
+}
+html[data-theme="dark"] .chat-markdown--doc details {
+  border-color: rgba(148, 163, 184, 0.22);
+  background: rgba(30, 41, 59, 0.45);
+}
+html[data-theme="dark"] .chat-markdown--doc kbd {
+  color: #e2e8f0;
+  background: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.35);
+  box-shadow: inset 0 -1px 0 rgba(148, 163, 184, 0.35);
 }
 html[data-theme="dark"] .hljs {
   color: #e2e8f0;

@@ -46,7 +46,9 @@ Most AI chat apps lock you into one vendor's model subscription, drown long sess
 | **Local-First Privacy & Permission Gate** | Zero cloud account, zero tracking. Every high-risk file edit or shell command passes through an explicit local authorization gate before execution. |
 
 <details>
-<summary><strong>Recent Release & Optimization Highlights (v0.1.1 – v0.1.4)</strong></summary>
+<summary><strong>Recent Release & Optimization Highlights (v0.1.1 – v0.1.5)</strong></summary>
+
+- **v0.1.5 — Built-in Screenshot Skill, Smarter Auth Rules & Cleaner Tool Traces**: Bundled zero-PII `app-screenshot-studio` (with dynamic display-scale cursor tutorial support) backed by read-only skill sandbox whitelisting and a KV-cache-friendly ~40-token catalog index; fixed `rm -rf /*` & `rm -rf ~*` wildcard false positives so scoped temp cleanups succeed while catastrophic root/home wipes remain blocked; silenced benign file-probe misses in the execution timeline; and upgraded Markdown/Artifact inline HTML & relative image rendering.
 
 - **v0.1.4 — On-Demand Cross-Chat Recall & Zero Everyday Overhead**: Added recency-sorted `recentChats` inside `get_hot_context` (0 extra tokens on normal turns), **`@group`** live progress & summary mentions, high-confidence topic guard (removing noisy CJK n-gram explosions and filler-word topic overwrites), and persistent room renaming.
 - **v0.1.3 — Full-Width Prose, Inline Local Images & Draft Isolation**: Switched AI replies to balanced full-width reading layout, enabled inline local image/artifact previews in Markdown, and isolated composer drafts per room.
@@ -119,6 +121,8 @@ packages/
 └── web-chat/          # React + Tailwind + Radix UI bilingual desktop interface & AI Setup Prompt
 shells/
 └── macos/             # Native Swift WKWebView thin shell, auto-updater & silver-disk DMG packager
+skills/
+└── app-screenshot-studio/ # Built-in zero-PII macOS app screenshot & cursor-tutorial skill
 vendor/
 └── sop-md/            # Vendored SOP.md core protocol (synced from hooosberg/SOP.md)
 ```

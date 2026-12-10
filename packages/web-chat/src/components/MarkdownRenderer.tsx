@@ -2,17 +2,23 @@ import React, { useContext, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
-import { Check, Copy, ExternalLink } from "lucide-react";
-import { isLikelyLocalFilePath } from "../plugins/artifact-extractor";
+import rehypeRaw from "rehype-raw";
+import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
+import { Check, Copy, ExternalLink, FileImage } from "lucide-react";
+import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
 import {
   InlineArtifactImage,
   InlineFileLink,
   isImageFilePath,
+  resolveImageSrcSet,
+  resolveInlineImageUrl,
+  resolveRelativeLocalPath,
   rewriteBareLocalPathsForDisplay,
 } from "../utils/file-link";
 import { splitStreamTokens } from "../utils/streaming-motion";
 
 const InTableContext = React.createContext(false);
+const InLinkContext = React.createContext(false);
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = (url || "").trim();
@@ -38,7 +44,13 @@ function hasImageDescendant(node: React.ReactNode): boolean {
   if (!node) return false;
   if (Array.isArray(node)) return node.some(hasImageDescendant);
   if (React.isValidElement<{ children?: React.ReactNode; src?: string }>(node)) {
-    if (node.type === "img" || node.type === InlineArtifactImage || typeof node.props.src === "string") {
+    if (
+      node.type === "img" ||
+      node.type === InlineArtifactImage ||
+      node.type === MarkdownImage ||
+      node.type === DocumentImage ||
+      typeof node.props.src === "string"
+    ) {
       return true;
     }
     return hasImageDescendant(node.props.children);
@@ -271,6 +283,19 @@ function splitStreamingMarkdownBlocks(markdown: string): string[] {
 }
 
 const STATIC_REHYPE_PLUGINS = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+const DOC_SANITIZE_SCHEMA = {
+  ...defaultSchema,
+  protocols: {
+    ...defaultSchema.protocols,
+    href: [...(defaultSchema.protocols?.href || []), "file"],
+    src: [...(defaultSchema.protocols?.src || []), "file"],
+  },
+};
+const DOC_REHYPE_PLUGINS = [
+  rehypeRaw,
+  [rehypeSanitize, DOC_SANITIZE_SCHEMA],
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+] as never;
 const STREAMING_REHYPE_PLUGINS = [
   [rehypeHighlight, { detect: false, ignoreMissing: true }],
   rehypeStreamTokenFade,
@@ -355,23 +380,105 @@ function MarkdownCode({
   );
 }
 
+function DocumentImage({
+  src,
+  alt,
+  width,
+  height,
+  className,
+  onOpenArtifact,
+}: {
+  src: string;
+  alt?: string;
+  width?: string | number;
+  height?: string | number;
+  className?: string;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const inLink = useContext(InLinkContext);
+  const [loadError, setLoadError] = useState(false);
+  const resolvedSrc = resolveInlineImageUrl(src);
+  const isExternal =
+    /^(https?:|data:image\/|blob:)/i.test(src) ||
+    /^(https?:|data:image\/|blob:)/i.test(resolvedSrc);
+  const normLocal = isExternal ? "" : normalizeArtifactPath(src);
+
+  if (!resolvedSrc) return null;
+
+  if (loadError) {
+    if (!isExternal && normLocal && onOpenArtifact && !inLink) {
+      return (
+        <InlineFileLink
+          targetPath={normLocal}
+          label={alt || undefined}
+          onOpenArtifact={onOpenArtifact}
+        />
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 text-xs text-slate-500">
+        <FileImage className="h-3.5 w-3.5 shrink-0 opacity-75" />
+        <span>{alt || src}</span>
+      </span>
+    );
+  }
+
+  const canOpen = Boolean(!inLink && !isExternal && normLocal && onOpenArtifact);
+
+  return (
+    <img
+      src={resolvedSrc}
+      alt={alt || ""}
+      width={width}
+      height={height}
+      loading="lazy"
+      decoding="async"
+      onError={() => setLoadError(true)}
+      onClick={
+        canOpen
+          ? (e) => {
+              e.stopPropagation();
+              onOpenArtifact!(normLocal, alt || undefined);
+            }
+          : undefined
+      }
+      className={`${className || ""} ${canOpen ? "cursor-pointer" : ""}`.trim() || undefined}
+    />
+  );
+}
+
 function MarkdownLink({
   href,
   children,
+  baseDir,
   onDark,
   onOpenArtifact,
 }: {
   href?: string;
   children?: React.ReactNode;
+  baseDir?: string;
   onDark: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const inTable = useContext(InTableContext);
   const labelText = extractNodePlainText(children).trim();
   const containsImage = hasImageDescendant(children);
+  const rawHref = (href || "").trim();
+  const resolvedHref = rawHref ? resolveRelativeLocalPath(rawHref, baseDir) : "";
+  const isRelativeLocalFromDoc = Boolean(
+    baseDir &&
+      rawHref &&
+      !rawHref.startsWith("#") &&
+      !rawHref.startsWith("//") &&
+      !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawHref) &&
+      resolvedHref.startsWith("/"),
+  );
 
   if (!containsImage) {
-    const localHref = href && isLikelyLocalFilePath(href) ? href : "";
+    const localHref =
+      resolvedHref && (isLikelyLocalFilePath(resolvedHref) || isRelativeLocalFromDoc)
+        ? resolvedHref.split("#")[0]
+        : "";
     const localLabel = !localHref && isLikelyLocalFilePath(labelText) ? labelText : "";
     const localTarget = localHref || localLabel;
 
@@ -400,42 +507,100 @@ function MarkdownLink({
     }
   }
 
+  const isHashOnly = rawHref.startsWith("#");
+  const isLocalImageLink = Boolean(
+    containsImage &&
+      onOpenArtifact &&
+      resolvedHref &&
+      (isLikelyLocalFilePath(resolvedHref) || isRelativeLocalFromDoc),
+  );
+
   return (
-    <a
-      href={href}
-      target="_blank"
-      rel="noopener noreferrer"
-      onClick={(e) => e.stopPropagation()}
-      className={`inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
-        onDark
-          ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
-          : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
-      }`}
-    >
-      <span>{children}</span>
-      {href && /^https?:\/\//i.test(href) && (
-        <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
-      )}
-    </a>
+    <InLinkContext.Provider value={true}>
+      <a
+        href={resolvedHref || href}
+        target={isHashOnly || isLocalImageLink ? undefined : "_blank"}
+        rel={isHashOnly || isLocalImageLink ? undefined : "noopener noreferrer"}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isLocalImageLink) {
+            e.preventDefault();
+            onOpenArtifact!(resolvedHref.split("#")[0], labelText || undefined);
+          }
+        }}
+        className={
+          containsImage
+            ? "inline-block align-middle no-underline transition hover:opacity-90"
+            : `inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
+                onDark
+                  ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
+                  : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
+              }`
+        }
+      >
+        <span>{children}</span>
+        {!containsImage && resolvedHref && /^https?:\/\//i.test(resolvedHref) && (
+          <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
+        )}
+      </a>
+    </InLinkContext.Provider>
   );
 }
 
 function MarkdownImage({
   src,
   alt,
+  width,
+  height,
+  className,
+  allowHtml,
+  baseDir,
   onDark,
   onOpenArtifact,
 }: {
   src?: string;
   alt?: string;
+  width?: string | number;
+  height?: string | number;
+  className?: string;
+  allowHtml: boolean;
+  baseDir?: string;
   onDark: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const inTable = useContext(InTableContext);
+  const inLink = useContext(InLinkContext);
   if (!src) return null;
+  const resolvedSrc = resolveRelativeLocalPath(src, baseDir);
+
+  if (allowHtml) {
+    return (
+      <DocumentImage
+        src={resolvedSrc}
+        alt={alt}
+        width={width}
+        height={height}
+        className={className}
+        onOpenArtifact={onOpenArtifact}
+      />
+    );
+  }
+
+  if (inLink) {
+    return (
+      <img
+        src={resolveInlineImageUrl(resolvedSrc)}
+        alt={alt || ""}
+        loading="lazy"
+        decoding="async"
+        className="inline-block max-w-full h-auto align-middle"
+      />
+    );
+  }
+
   return (
     <InlineArtifactImage
-      targetPath={src}
+      targetPath={resolvedSrc}
       alt={alt}
       inTable={inTable}
       onDark={onDark}
@@ -448,12 +613,16 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
   text,
   streaming,
   softWrap,
+  allowHtml,
+  baseDir,
   onDark,
   onOpenArtifact,
 }: {
   text: string;
   streaming: boolean;
   softWrap: boolean;
+  allowHtml: boolean;
+  baseDir?: string;
   onDark: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
@@ -488,6 +657,7 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
         return (
           <MarkdownLink
             href={href}
+            baseDir={baseDir}
             onDark={onDark}
             onOpenArtifact={onOpenArtifact}
           >
@@ -495,24 +665,45 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
           </MarkdownLink>
         );
       },
-      img({ src, alt }: { src?: string; alt?: string }) {
+      img({
+        src,
+        alt,
+        width,
+        height,
+        className,
+      }: React.ComponentPropsWithoutRef<"img">) {
         return (
           <MarkdownImage
             src={src}
             alt={alt}
+            width={width}
+            height={height}
+            className={className}
+            allowHtml={allowHtml}
+            baseDir={baseDir}
             onDark={onDark}
             onOpenArtifact={onOpenArtifact}
           />
         );
       },
+      source({ srcSet, ...props }: React.ComponentPropsWithoutRef<"source">) {
+        const resolved = srcSet ? resolveImageSrcSet(srcSet, baseDir) : srcSet;
+        return <source {...props} srcSet={resolved} />;
+      },
     }),
-    [softWrap, onDark, onOpenArtifact],
+    [softWrap, allowHtml, baseDir, onDark, onOpenArtifact],
   );
+
+  const rehypePlugins = streaming
+    ? STREAMING_REHYPE_PLUGINS
+    : allowHtml
+      ? DOC_REHYPE_PLUGINS
+      : STATIC_REHYPE_PLUGINS;
 
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
-      rehypePlugins={streaming ? STREAMING_REHYPE_PLUGINS : STATIC_REHYPE_PLUGINS}
+      rehypePlugins={rehypePlugins}
       urlTransform={safeMarkdownUrlTransform}
       components={components}
     >
@@ -525,12 +716,16 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   text,
   streaming = false,
   softWrap = false,
+  allowHtml = false,
+  baseDir,
   onDark = false,
   onOpenArtifact,
 }: {
   text: string;
   streaming?: boolean;
   softWrap?: boolean;
+  allowHtml?: boolean;
+  baseDir?: string;
   onDark?: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
@@ -546,7 +741,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
 
   return (
     <div
-      className={`chat-markdown min-w-0 max-w-full ${
+      className={`chat-markdown ${allowHtml ? "chat-markdown--doc" : ""} min-w-0 max-w-full ${
         onDark ? "chat-markdown--on-dark" : ""
       } ${softWrap ? "break-words [overflow-wrap:anywhere]" : ""}`}
     >
@@ -556,6 +751,8 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
           text={blockText}
           streaming={streaming}
           softWrap={softWrap}
+          allowHtml={allowHtml}
+          baseDir={baseDir}
           onDark={onDark}
           onOpenArtifact={onOpenArtifact}
         />

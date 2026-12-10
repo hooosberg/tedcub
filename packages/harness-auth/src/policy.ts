@@ -173,6 +173,127 @@ export function inferCapabilityFromTool(toolName: string, title = ""): ToolCapab
   return "bash";
 }
 
+const SYSTEM_ROOT_DIRS = new Set([
+  "system",
+  "library",
+  "applications",
+  "users",
+  "home",
+  "bin",
+  "sbin",
+  "usr",
+  "etc",
+  "var",
+  "opt",
+  "volumes",
+  "cores",
+  "private",
+  "dev",
+  "proc",
+  "sys",
+  "boot",
+  "root",
+  "tmp",
+]);
+
+function splitShellSegments(command: string): string[] {
+  return command
+    .split(/(?:&&|\|\||;|\||\n)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function tokenizeSimpleShellArgs(segment: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  for (const m of segment.matchAll(re)) {
+    const token = m[1] ?? m[2] ?? m[3] ?? "";
+    if (token) tokens.push(token);
+  }
+  return tokens;
+}
+
+function parseRecursiveRmTargets(segment: string): string[] {
+  const tokens = tokenizeSimpleShellArgs(segment);
+  let idx = 0;
+  // Skip leading env assignments or sudo/command/env wrappers
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (t === "sudo" || t === "command" || t === "env") {
+      idx += 1;
+      continue;
+    }
+    if (t.startsWith("-") && idx > 0) {
+      idx += 1;
+      continue;
+    }
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      idx += 1;
+      continue;
+    }
+    break;
+  }
+  const cmdName = tokens[idx] ? path.basename(tokens[idx]) : "";
+  if (cmdName !== "rm") return [];
+
+  let hasRecursive = false;
+  const targets: string[] = [];
+  let endOfFlags = false;
+  for (let i = idx + 1; i < tokens.length; i++) {
+    const arg = tokens[i];
+    if (!endOfFlags && arg === "--") {
+      endOfFlags = true;
+      continue;
+    }
+    if (!endOfFlags && arg.startsWith("-") && arg.length > 1) {
+      if (arg === "--recursive" || /^-[a-zA-Z]*[rR][a-zA-Z]*$/.test(arg)) {
+        hasRecursive = true;
+      }
+      continue;
+    }
+    targets.push(arg);
+  }
+  return hasRecursive ? targets : [];
+}
+
+function isCatastrophicRootTarget(rawTarget: string): boolean {
+  const trimmed = rawTarget.trim();
+  if (trimmed === "/" || /^\/\*+$/.test(trimmed) || /^\/\.\*$/.test(trimmed)) {
+    return true;
+  }
+  // Block wiping top-level system directories themselves (e.g. /System, /Users, /tmp, /tmp/*),
+  // while permitting specific subdirectories like /tmp/tedcub_diff_check or ~/project/dist.
+  const withoutTrailingWildcard = trimmed.replace(/\/\*+$/, "").replace(/\/+$/, "") || "/";
+  const normalized = withoutTrailingWildcard.startsWith("/")
+    ? path.posix.normalize(withoutTrailingWildcard).replace(/\/+$/, "") || "/"
+    : withoutTrailingWildcard;
+  if (normalized === "/") {
+    return true;
+  }
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length === 1 && SYSTEM_ROOT_DIRS.has(parts[0].toLowerCase())) {
+    return true;
+  }
+  const homeNorm = os.homedir().replace(/\/+$/, "");
+  if (homeNorm && normalized === homeNorm) {
+    return true;
+  }
+  return false;
+}
+
+function isCatastrophicHomeTarget(rawTarget: string): boolean {
+  const trimmed = rawTarget.trim().replace(/\/+$/, "");
+  return (
+    trimmed === "~" ||
+    trimmed === "~/*" ||
+    trimmed === "~.*" ||
+    trimmed === "$HOME" ||
+    trimmed === "$HOME/*" ||
+    trimmed === "${HOME}" ||
+    trimmed === "${HOME}/*"
+  );
+}
+
 function wildcardToRegex(pattern: string): RegExp {
   const escaped = pattern
     .trim()
@@ -180,6 +301,21 @@ function wildcardToRegex(pattern: string): RegExp {
     .replace(/\\\*/g, ".*")
     .replace(/\*/g, ".*");
   return new RegExp(`^${escaped}$`, "i");
+}
+
+function matchesCommandRule(command: string, rulePattern: string): boolean {
+  const trimmedPattern = rulePattern.trim().toLowerCase();
+  if (trimmedPattern === "rm -rf /*" || trimmedPattern === "rm -rf /") {
+    return splitShellSegments(command).some((seg) =>
+      parseRecursiveRmTargets(seg).some(isCatastrophicRootTarget),
+    );
+  }
+  if (trimmedPattern === "rm -rf ~*" || trimmedPattern === "rm -rf ~") {
+    return splitShellSegments(command).some((seg) =>
+      parseRecursiveRmTargets(seg).some(isCatastrophicHomeTarget),
+    );
+  }
+  return wildcardToRegex(rulePattern).test(command);
 }
 
 function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
@@ -243,6 +379,7 @@ export function evaluatePolicy(
   policy: HarnessAuthPolicy,
   input: PermissionCheckInput,
   sessionGrants?: Set<string>,
+  readOnlyAllowedDirectories?: string[],
 ): PolicyEvaluation {
   const capability = input.capability || inferCapabilityFromTool(input.toolName, input.title);
   const extracted = new Set<string>(input.targetPaths || []);
@@ -291,7 +428,7 @@ export function evaluatePolicy(
   // 2. Hard-denied destructive shell commands (checked before session grants or presets!)
   if (capability === "bash" && normalizedCmd) {
     for (const rule of policy.commandRules) {
-      if (rule.action === "deny" && wildcardToRegex(rule.pattern).test(normalizedCmd)) {
+      if (rule.action === "deny" && matchesCommandRule(normalizedCmd, rule.pattern)) {
         return {
           action: "deny",
           capability,
@@ -337,14 +474,25 @@ export function evaluatePolicy(
   }
 
   // 6. Check external directory boundary when concrete paths are referenced
+  const readOnlyDirs = capability === "read" ? readOnlyAllowedDirectories || [] : [];
+  const allInsideReadOnlyDirs =
+    readOnlyDirs.length > 0 &&
+    targetPaths.length > 0 &&
+    targetPaths.every((p) => isInsideAllowedDirectories(p, readOnlyDirs));
+  const effectiveAllowedDirs =
+    policy.allowedDirectories.length > 0
+      ? [...policy.allowedDirectories, ...readOnlyDirs]
+      : [];
   const hasOutsidePaths =
+    !allInsideReadOnlyDirs &&
     targetPaths.length > 0 &&
-    policy.allowedDirectories.length > 0 &&
-    targetPaths.some((p) => !isInsideAllowedDirectories(p, policy.allowedDirectories));
+    effectiveAllowedDirs.length > 0 &&
+    targetPaths.some((p) => !isInsideAllowedDirectories(p, effectiveAllowedDirs));
   const allInsideAllowedDirs =
-    targetPaths.length > 0 &&
-    policy.allowedDirectories.length > 0 &&
-    targetPaths.every((p) => isInsideAllowedDirectories(p, policy.allowedDirectories));
+    allInsideReadOnlyDirs ||
+    (targetPaths.length > 0 &&
+      effectiveAllowedDirs.length > 0 &&
+      targetPaths.every((p) => isInsideAllowedDirectories(p, effectiveAllowedDirs)));
 
   if (hasOutsidePaths) {
     const extAction = policy.capabilities.external_directory || "ask";
@@ -372,7 +520,7 @@ export function evaluatePolicy(
   if (capability === "bash" && normalizedCmd && policy.approvalPolicy === "auto-safe") {
     let matchedRule: CommandRule | null = null;
     for (const rule of policy.commandRules) {
-      if (wildcardToRegex(rule.pattern).test(normalizedCmd)) {
+      if (matchesCommandRule(normalizedCmd, rule.pattern)) {
         matchedRule = rule;
       }
     }

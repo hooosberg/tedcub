@@ -1,0 +1,147 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Vibe Coding Workspace</title>
+<style>
+  :root {
+    --bg: #16181f;
+    --sidebar: #12141a;
+    --panel: #1b1e27;
+    --border: rgba(255,255,255,0.08);
+    --text: #e6eaf3;
+    --muted: #8b93a7;
+    --accent: #6ea8fe;
+    --green: #4ade80;
+    --chip: rgba(110,168,254,0.14);
+  }
+  body.light {
+    --bg: #f6f7fb;
+    --sidebar: #eceef6;
+    --panel: #ffffff;
+    --border: rgba(20,24,40,0.09);
+    --text: #1c2030;
+    --muted: #6c7489;
+    --accent: #2f6fed;
+    --green: #16a34a;
+    --chip: rgba(47,111,237,0.10);
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+  }
+  .shell {
+    display: grid;
+    grid-template-columns: 200px 1fr 330px;
+    height: 100%;
+    padding-top: 38px;
+  }
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    padding: 14px 12px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .section-title { font-size: 10px; letter-spacing: .08em; text-transform: uppercase; margin-bottom: 10px; opacity: .7; }
+  .file { padding: 6px 8px; border-radius: 7px; margin-bottom: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .file.active { background: var(--chip); color: var(--text); font-weight: 600; }
+  .editor {
+    padding: 18px 24px;
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12.5px;
+    line-height: 1.65;
+    border-right: 1px solid var(--border);
+    overflow: hidden;
+  }
+  .tabbar { display: flex; gap: 8px; margin-bottom: 16px; font-family: -apple-system, sans-serif; font-size: 12px; }
+  .tab { padding: 5px 12px; border-radius: 7px; background: var(--panel); border: 1px solid var(--border); color: var(--text); }
+  .tab.dim { opacity: .5; background: transparent; }
+  .ln { display: inline-block; width: 28px; color: var(--muted); opacity: .55; user-select: none; }
+  .kw { color: #c084fc; } .fn { color: #60a5fa; } .str { color: #86efac; } .cm { color: var(--muted); }
+  body.light .kw { color: #7c3aed; } body.light .fn { color: #2563eb; } body.light .str { color: #15803d; }
+  .chat {
+    background: var(--panel);
+    display: flex; flex-direction: column; justify-content: space-between;
+    padding: 16px;
+  }
+  .chat-head { font-size: 12px; font-weight: 600; color: var(--muted); margin-bottom: 12px; display: flex; justify-content: space-between; }
+  .msg { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 11px 12px; font-size: 12.5px; line-height: 1.5; margin-bottom: 10px; }
+  .msg.ai { border-left: 3px solid var(--accent); }
+  .prompt-box {
+    background: var(--bg);
+    border: 1.5px solid var(--accent);
+    border-radius: 12px;
+    padding: 12px 13px;
+    font-size: 13px;
+    line-height: 1.5;
+    min-height: 82px;
+  }
+  .caret {
+    display: inline-block; width: 2px; height: 15px; background: var(--accent);
+    vertical-align: text-bottom; margin-left: 2px;
+  }
+  .hint { margin-top: 8px; font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="section-title" id="sec-files">Workspace</div>
+    <div class="file">Package.swift</div>
+    <div class="file active">AuthMiddleware.swift</div>
+    <div class="file">TokenVerifier.swift</div>
+    <div class="file">SessionStore.swift</div>
+    <div class="file">RateLimiter.swift</div>
+    <div class="file">AuthTests.swift</div>
+  </aside>
+  <main class="editor">
+    <div class="tabbar">
+      <div class="tab">AuthMiddleware.swift</div>
+      <div class="tab dim">TokenVerifier.swift</div>
+    </div>
+    <div><span class="ln">1</span><span class="kw">import</span> Foundation</div>
+    <div><span class="ln">2</span></div>
+    <div><span class="ln">3</span><span class="kw">struct</span> <span class="fn">SessionGuard</span> {</div>
+    <div><span class="ln">4</span>  <span class="kw">let</span> issuer: String</div>
+    <div><span class="ln">5</span>  <span class="kw">let</span> leewaySeconds: TimeInterval = 30</div>
+    <div><span class="ln">6</span></div>
+    <div><span class="ln">7</span>  <span class="kw">func</span> <span class="fn">validate</span>(_ token: String) <span class="kw">async throws</span> -> UserClaims {</div>
+    <div><span class="ln">8</span>    <span class="cm">// Verify signature locally with zero network roundtrip</span></div>
+    <div><span class="ln">9</span>    <span class="kw">let</span> payload = <span class="kw">try</span> TokenDecoder.decode(token)</div>
+    <div><span class="ln">10</span>   <span class="kw">guard</span> payload.exp > Date().addingTimeInterval(-leewaySeconds) <span class="kw">else</span> {</div>
+    <div><span class="ln">11</span>     <span class="kw">throw</span> AuthError.expiredToken</div>
+    <div><span class="ln">12</span>   }</div>
+    <div><span class="ln">13</span>   <span class="kw">return</span> payload.claims</div>
+    <div><span class="ln">14</span> }</div>
+    <div><span class="ln">15</span>}</div>
+  </main>
+  <section class="chat">
+    <div>
+      <div class="chat-head"><span id="agent-title">AI Coding Agent</span><span>Offline Ready</span></div>
+      <div class="msg ai" id="ai-msg">Ready. Describe the refactor or test case you want to generate next.</div>
+    </div>
+    <div>
+      <div class="prompt-box"><span id="prompt-text">Refactor AuthMiddleware to support passkey challenge verification and add unit tests for expired tokens</span><span class="caret"></span></div>
+      <div class="hint"><span id="hint-left">Hold Left ⌥ to dictate</span><span>Swift · Local</span></div>
+    </div>
+  </section>
+</div>
+<script>
+  const p = new URLSearchParams(location.search);
+  if (p.get('theme') === 'light') document.body.classList.add('light');
+  const lang = p.get('lang') || 'en';
+  if (lang === 'zh') {
+    document.getElementById('sec-files').textContent = '项目文件';
+    document.getElementById('agent-title').textContent = 'AI 编程助手';
+    document.getElementById('ai-msg').textContent = '已就绪，直接说出你要重构的函数或需要补充的单元测试。';
+    document.getElementById('prompt-text').textContent = '帮我重构 AuthMiddleware，补充 Passkey 挑战校验并加上过期 Token 的单元测试';
+    document.getElementById('hint-left').textContent = '按住左 ⌥ 语音输入';
+  }
+  if (p.get('prompt')) document.getElementById('prompt-text').textContent = p.get('prompt');
+  if (p.get('ai')) document.getElementById('ai-msg').textContent = p.get('ai');
+</script>
+</body>
+</html>

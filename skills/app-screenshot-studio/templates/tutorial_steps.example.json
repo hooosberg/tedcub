@@ -1,0 +1,28 @@
+{
+  "title": "Software Tutorial Walkthrough Example",
+  "steps": [
+    {
+      "action": "click",
+      "query": "Settings",
+      "label": "1",
+      "caption": "打开设置面板",
+      "wait_after": 0.8
+    },
+    {
+      "action": "click",
+      "query": "Models",
+      "label": "2",
+      "caption": "切换到模型配置",
+      "wait_after": 0.8
+    },
+    {
+      "action": "click",
+      "x": 540,
+      "y": 360,
+      "rect": [470, 342, 140, 36],
+      "label": "3",
+      "caption": "点击一键复制提示词",
+      "wait_after": 1.0
+    }
+  ]
+}

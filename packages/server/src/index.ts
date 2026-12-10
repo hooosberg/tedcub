@@ -810,6 +810,7 @@ function resolveSafeArtifactPath(rawInput: string): { ok: true; absPath: string 
 
 function classifyPreviewKind(
   ext: string,
+  fileName = "",
 ):
   | "markdown"
   | "html"
@@ -836,6 +837,17 @@ function classifyPreviewKind(
   if (ext === ".json" || ext === ".jsonl") return "json";
   if (PREVIEW_CODE_EXTS.has(ext)) return "code";
   if ([".txt", ".log", ".srt", ".vtt", ".ass", ".ssa", ".lrc", ".sub"].includes(ext)) return "text";
+  if (!ext && fileName) {
+    const lowerName = fileName.toLowerCase();
+    if (lowerName === "readme") return "markdown";
+    if (
+      ["license", "notice", "copying", "authors", "changelog", "contributing", "security"].includes(
+        lowerName,
+      )
+    ) {
+      return "text";
+    }
+  }
   return "unsupported";
 }
 
@@ -861,7 +873,9 @@ app.get("/api/artifacts/meta", (c) => {
   const stat = fs.statSync(absPath);
   const isDirectory = stat.isDirectory();
   const ext = isDirectory ? "" : path.extname(absPath).toLowerCase();
-  const previewKind = isDirectory ? "unsupported" : classifyPreviewKind(ext);
+  const previewKind = isDirectory
+    ? "unsupported"
+    : classifyPreviewKind(ext, path.basename(absPath));
   const mimeType = isDirectory ? "inode/directory" : ARTIFACT_MIME_MAP[ext] || "application/octet-stream";
 
   let textContent: string | undefined;

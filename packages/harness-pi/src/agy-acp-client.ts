@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExecutionStep, InteractivePromptPayload } from "@chat-sop/sop-kernel";
 import {
+  isBenignToolProbeMiss,
   resolveTurnTimeouts,
   type AgyCliRunOptions,
   type AgyCliRunResult,
@@ -842,6 +843,7 @@ export async function runAgyAcpTurn(
   let timedOut = false;
   let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
   let lastDeniedReason = "";
+  let lastDeniedByPolicy = false;
   let permissionDenialCount = 0;
   let pendingApprovalCount = 0;
   let cancelGraceTimer: NodeJS.Timeout | null = null;
@@ -1020,9 +1022,10 @@ export async function runAgyAcpTurn(
     const finalSteps: ExecutionStep[] = [];
     for (const [k, s] of stepsMap.entries()) {
       if (s.state === "active") {
+        const isThinkingStep = s.kind === "thinking";
         const closedStep: ExecutionStep = {
           ...s,
-          state: isOk || abortedByUser ? "done" : "error",
+          state: isOk || abortedByUser || isThinkingStep ? "done" : "error",
           detail: abortedByUser ? `${s.detail ? `${s.detail} · ` : ""}已停止` : s.detail,
           durationMs: s.durationMs ?? Date.now() - (stepStartTimes.get(k) || startedAt),
         };
@@ -1217,6 +1220,7 @@ export async function runAgyAcpTurn(
 
       if (!opts.onPermissionRequest) {
         permissionDenialCount += 1;
+        lastDeniedByPolicy = false;
         lastDeniedReason = `工具「${title}」未配置交互审批处理器`;
         return { optionId: rejectOptionId };
       }
@@ -1284,6 +1288,7 @@ export async function runAgyAcpTurn(
       }
 
       permissionDenialCount += 1;
+      lastDeniedByPolicy = authRes.decision === "deny_policy";
       lastDeniedReason = `操作「${title}」未获授权（${authRes.reason}）`;
       return { optionId: rejectOptionId };
     });
@@ -1489,6 +1494,7 @@ export async function runAgyAcpTurn(
           const guardRes = opts.onRawToolCall?.(rawEvent);
           if (guardRes?.blocked) {
             permissionDenialCount += 1;
+            lastDeniedByPolicy = true;
             lastDeniedReason = guardRes.reason || `命中 SOP [x] 硬抑制红线，已中止工具 ${toolName}`;
             upsertStep({
               id: stepId,
@@ -1531,8 +1537,9 @@ export async function runAgyAcpTurn(
           activeToolSteps.delete(stepId);
           touchActivity();
           const started = stepStartTimes.get(stepId);
-          const isErr = rawStatus === "failed" || rawStatus === "error";
           const outputPreview = extractToolOutputPreview(u);
+          const rawErr = rawStatus === "failed" || rawStatus === "error";
+          const isErr = rawErr && !isBenignToolProbeMiss(toolName, outputPreview);
           upsertStep({
             id: stepId,
             kind: "tool",
@@ -1548,7 +1555,7 @@ export async function runAgyAcpTurn(
           upsertStep({
             id: nextPlanId,
             kind: "thinking",
-            title: isErr ? "处理工具受限并调整路径" : "消化工具结果并规划下一步",
+            title: isErr ? "处理工具报错并调整路径" : "消化工具结果并规划下一步",
             detail: detail ? `基于「${detail.slice(0, 60)}」继续推理` : "分析返回结果…",
             state: "active",
           });
@@ -1821,7 +1828,9 @@ export async function runAgyAcpTurn(
           : hasUsableReply
             ? undefined
             : wasBlockedWithoutReply
-              ? `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或在「设置 → 权限与授权」调整目录与规则。`
+              ? lastDeniedByPolicy
+                ? `${lastDeniedReason}。该操作被安全策略直接拦截，可在「设置 → 权限与授权」调整目录与规则。`
+                : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或在「设置 → 权限与授权」调整目录与规则。`
               : "ACP 未返回文本内容",
       },
     };
