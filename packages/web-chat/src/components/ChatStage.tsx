@@ -18,6 +18,7 @@ import {
   MoreHorizontal,
   PanelLeft,
   PanelRight,
+  Pencil,
   Play,
   RotateCcw,
   Square,
@@ -84,6 +85,8 @@ interface ChatStageProps {
   /** Live pixel width of the center column; triggers pre-paint reading-anchor lock on pane toggle/resize */
   layoutWidthPx?: number;
   messages: ChatMessage[];
+  /** True once `messages` belongs to `room.id` (prevents cross-room scroll anchor pollution) */
+  messagesReady?: boolean;
   oldestPrevSegId: string | null;
   hasMoreOlder?: boolean;
   loadingOlder?: boolean;
@@ -127,6 +130,7 @@ interface ChatStageProps {
   onBackToLatestSegment: () => void;
   chatInfoOpen?: boolean;
   onOpenInfoSheet: () => void;
+  onOpenRenameSheet?: () => void;
   onOpenPersonaProfile: (persona: Persona) => void;
   highlightedMessageId?: string | null;
   onOpenOriginRoom?: (roomId: string, leadPersonaId?: string) => void;
@@ -961,10 +965,39 @@ const ChatMessageList = React.memo(function ChatMessageList({
   );
 });
 
+type ReadingAnchor =
+  | { pinnedBottom: true }
+  | {
+      pinnedBottom: false;
+      messageId: string;
+      mode: "top" | "ratio";
+      viewportOffsetPx: number;
+      ratioInMessage: number;
+    };
+
+interface SavedRoomScrollState {
+  anchor: ReadingAnchor;
+  scrollTop: number;
+  isNearBottom: boolean;
+}
+
+const MAX_SAVED_ROOM_SCROLL_STATES = 120;
+const roomScrollStateStore = new Map<string, SavedRoomScrollState>();
+
+function saveRoomScrollState(roomId: string, state: SavedRoomScrollState): void {
+  roomScrollStateStore.delete(roomId);
+  roomScrollStateStore.set(roomId, state);
+  if (roomScrollStateStore.size > MAX_SAVED_ROOM_SCROLL_STATES) {
+    const oldestKey = roomScrollStateStore.keys().next().value;
+    if (oldestKey) roomScrollStateStore.delete(oldestKey);
+  }
+}
+
 export function ChatStage({
   room,
   layoutWidthPx,
   messages,
+  messagesReady = true,
   oldestPrevSegId,
   hasMoreOlder = false,
   loadingOlder = false,
@@ -1005,6 +1038,7 @@ export function ChatStage({
   onBackToLatestSegment,
   chatInfoOpen = false,
   onOpenInfoSheet,
+  onOpenRenameSheet,
   onOpenPersonaProfile,
   highlightedMessageId = null,
   onOpenOriginRoom,
@@ -1044,25 +1078,53 @@ export function ChatStage({
   const scrollContentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const initialScrollSettledRef = useRef<boolean>(false);
+  const settledForRoomIdRef = useRef<string | null>(null);
   const autoLoadLockRef = useRef<boolean>(false);
   const pendingPrependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
-  type ReadingAnchor =
-    | { pinnedBottom: true }
-    | {
-        pinnedBottom: false;
-        messageId: string;
-        mode: "top" | "ratio";
-        viewportOffsetPx: number;
-        ratioInMessage: number;
-      };
   const readingAnchorRef = useRef<ReadingAnchor>({ pinnedBottom: true });
+  const fallbackScrollTopRef = useRef<number | null>(null);
   const isResizeLockActiveRef = useRef<boolean>(false);
   const resizeLockTimerRef = useRef<number | null>(null);
+  const isRoomRestoreLockActiveRef = useRef<boolean>(false);
+  const roomRestoreLockTimerRef = useRef<number | null>(null);
   const lastContainerSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [previewImage, setPreviewImage] = useState<{ url: string; name: string } | null>(null);
   const highlightedMessageIdRef = useRef<string | null>(highlightedMessageId);
   highlightedMessageIdRef.current = highlightedMessageId;
+  const roomIdRef = useRef<string>(room.id);
+  roomIdRef.current = room.id;
+  const messagesReadyRef = useRef<boolean>(messagesReady);
+  messagesReadyRef.current = messagesReady;
+  const isViewingHistoricalSegmentRef = useRef<boolean>(isViewingHistoricalSegment);
+  isViewingHistoricalSegmentRef.current = isViewingHistoricalSegment;
+
+  const releaseRoomRestoreLock = useCallback(() => {
+    isRoomRestoreLockActiveRef.current = false;
+    if (roomRestoreLockTimerRef.current !== null) {
+      window.clearTimeout(roomRestoreLockTimerRef.current);
+      roomRestoreLockTimerRef.current = null;
+    }
+  }, []);
+
+  const persistCurrentRoomScroll = useCallback((el: HTMLElement | null) => {
+    const rid = roomIdRef.current;
+    if (
+      !el ||
+      !rid ||
+      !messagesReadyRef.current ||
+      settledForRoomIdRef.current !== rid ||
+      isViewingHistoricalSegmentRef.current ||
+      Boolean(highlightedMessageIdRef.current)
+    ) {
+      return;
+    }
+    saveRoomScrollState(rid, {
+      anchor: readingAnchorRef.current,
+      scrollTop: el.scrollTop,
+      isNearBottom: isNearBottomRef.current,
+    });
+  }, []);
 
   const captureReadingAnchor = useCallback((el: HTMLElement): ReadingAnchor => {
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
@@ -1122,13 +1184,26 @@ export function ChatStage({
       if (Math.abs(el.scrollTop - maxTop) >= 0.5) {
         el.scrollTop = maxTop;
       }
+      lastScrollTopRef.current = el.scrollTop;
       isNearBottomRef.current = true;
       return;
     }
     const target = el.querySelector<HTMLElement>(
       `[data-message-id="${CSS.escape(anchor.messageId)}"]`,
     );
-    if (!target) return;
+    if (!target) {
+      if (fallbackScrollTopRef.current !== null) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        const clampedFallback = Math.max(0, Math.min(maxTop, fallbackScrollTopRef.current));
+        if (Math.abs(el.scrollTop - clampedFallback) >= 0.5) {
+          el.scrollTop = clampedFallback;
+        }
+        lastScrollTopRef.current = el.scrollTop;
+        const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
+        isNearBottomRef.current = distance < 90;
+      }
+      return;
+    }
     const containerRect = el.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     if (containerRect.height < 40 || targetRect.height <= 0) return;
@@ -1143,6 +1218,7 @@ export function ChatStage({
     if (Math.abs(el.scrollTop - clampedTop) >= 0.5) {
       el.scrollTop = clampedTop;
     }
+    lastScrollTopRef.current = el.scrollTop;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
     isNearBottomRef.current = distance < 90;
   }, []);
@@ -1275,6 +1351,7 @@ export function ChatStage({
 
   const scrollToBottom = (smooth = false) => {
     stopAutoChase();
+    releaseRoomRestoreLock();
     const el = scrollContainerRef.current;
     if (!el) return;
     if (smooth) {
@@ -1285,51 +1362,131 @@ export function ChatStage({
     lastScrollTopRef.current = el.scrollTop;
     isNearBottomRef.current = true;
     readingAnchorRef.current = { pinnedBottom: true };
+    fallbackScrollTopRef.current = null;
     setShowScrollBottomBtn(false);
+    persistCurrentRoomScroll(el);
   };
 
-  // Snap to bottom cleanly when switching rooms (with timer fallback when rAF is throttled in background tabs)
-  useEffect(() => {
+  // Reset per-room settle gate whenever switching rooms (and snapshot outgoing room anchor first)
+  useLayoutEffect(() => {
     stopAutoChase();
+    releaseRoomRestoreLock();
     pendingPrependAnchorRef.current = null;
     initialScrollSettledRef.current = false;
+    settledForRoomIdRef.current = null;
     autoLoadLockRef.current = false;
-    isNearBottomRef.current = true;
-    readingAnchorRef.current = { pinnedBottom: true };
     isResizeLockActiveRef.current = false;
     if (resizeLockTimerRef.current !== null) {
       window.clearTimeout(resizeLockTimerRef.current);
       resizeLockTimerRef.current = null;
     }
     setShowScrollBottomBtn(false);
-    let settled = false;
-    const settle = () => {
-      if (settled) return;
-      settled = true;
+
+    const activeRoomId = room.id;
+    return () => {
+      const el = scrollContainerRef.current;
       if (
-        !isViewingHistoricalSegment &&
-        isNearBottomRef.current &&
+        el &&
+        messagesReadyRef.current &&
+        settledForRoomIdRef.current === activeRoomId &&
+        !isViewingHistoricalSegmentRef.current &&
         !highlightedMessageIdRef.current
       ) {
-        scrollToBottom(false);
-      } else if (scrollContainerRef.current) {
-        readingAnchorRef.current = captureReadingAnchor(scrollContainerRef.current);
+        const anchor = isNearBottomRef.current ? ({ pinnedBottom: true } as const) : captureReadingAnchor(el);
+        saveRoomScrollState(activeRoomId, {
+          anchor,
+          scrollTop: el.scrollTop,
+          isNearBottom: isNearBottomRef.current,
+        });
       }
-      if (scrollContainerRef.current) {
-        lastContainerSizeRef.current = {
-          w: scrollContainerRef.current.clientWidth,
-          h: scrollContainerRef.current.clientHeight,
-        };
-      }
-      initialScrollSettledRef.current = true;
     };
-    const raf = requestAnimationFrame(settle);
-    const timer = window.setTimeout(settle, 80);
+  }, [room.id, isViewingHistoricalSegment, captureReadingAnchor, stopAutoChase, releaseRoomRestoreLock]);
+
+  // Pre-paint synchronous restoration of each room's remembered reading anchor once its messages are ready.
+  // First visit (or previously pinned at bottom) lands cleanly at latest bottom; previously scrolled rooms
+  // restore to their exact message anchor with zero cross-room drift.
+  useLayoutEffect(() => {
+    if (!messagesReady || settledForRoomIdRef.current === room.id) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const applySavedAnchor = () => {
+      const container = scrollContainerRef.current;
+      if (!container) return;
+      if (isViewingHistoricalSegment || highlightedMessageIdRef.current) {
+        readingAnchorRef.current = captureReadingAnchor(container);
+        lastScrollTopRef.current = container.scrollTop;
+        const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+        isNearBottomRef.current = dist < 90;
+        setShowScrollBottomBtn(!isNearBottomRef.current && dist > 200);
+        return;
+      }
+
+      const saved = roomScrollStateStore.get(room.id);
+      if (!saved || saved.anchor.pinnedBottom) {
+        readingAnchorRef.current = { pinnedBottom: true };
+        fallbackScrollTopRef.current = null;
+        isNearBottomRef.current = true;
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        container.scrollTop = maxTop;
+        lastScrollTopRef.current = container.scrollTop;
+        setShowScrollBottomBtn(false);
+      } else {
+        readingAnchorRef.current = saved.anchor;
+        fallbackScrollTopRef.current = saved.scrollTop;
+        isNearBottomRef.current = false;
+        restoreReadingAnchor(container);
+        const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+        setShowScrollBottomBtn(!isNearBottomRef.current && dist > 200);
+      }
+    };
+
+    applySavedAnchor();
+    lastContainerSizeRef.current = {
+      w: el.clientWidth,
+      h: el.clientHeight,
+    };
+    settledForRoomIdRef.current = room.id;
+    initialScrollSettledRef.current = true;
+
+    // Brief post-restore stability lock absorbs async image/markdown height settling without drifting
+    // (immediately released on any user wheel / touch / scrollbar interaction).
+    isRoomRestoreLockActiveRef.current = true;
+    if (roomRestoreLockTimerRef.current !== null) {
+      window.clearTimeout(roomRestoreLockTimerRef.current);
+    }
+    roomRestoreLockTimerRef.current = window.setTimeout(() => {
+      isRoomRestoreLockActiveRef.current = false;
+      roomRestoreLockTimerRef.current = null;
+    }, 220);
+
+    const raf = requestAnimationFrame(() => {
+      const container = scrollContainerRef.current;
+      if (
+        !container ||
+        !isRoomRestoreLockActiveRef.current ||
+        settledForRoomIdRef.current !== room.id ||
+        isViewingHistoricalSegmentRef.current ||
+        highlightedMessageIdRef.current
+      ) {
+        return;
+      }
+      restoreReadingAnchor(container);
+      const dist = container.scrollHeight - container.scrollTop - container.clientHeight;
+      setShowScrollBottomBtn(!isNearBottomRef.current && dist > 200);
+    });
+
     return () => {
       cancelAnimationFrame(raf);
-      window.clearTimeout(timer);
     };
-  }, [room.id, isViewingHistoricalSegment, captureReadingAnchor]);
+  }, [
+    room.id,
+    messagesReady,
+    messages.length,
+    isViewingHistoricalSegment,
+    captureReadingAnchor,
+    restoreReadingAnchor,
+  ]);
 
   const triggerResizeAnchorLock = useCallback(() => {
     const container = scrollContainerRef.current;
@@ -1408,17 +1565,18 @@ export function ChatStage({
     });
     containerRo.observe(container);
 
-    // Also re-lock on resize, OR smoothly chase bottom when live content grows while pinned near bottom
+    // Also re-lock on resize / initial room restore, OR smoothly chase bottom when live content grows while pinned near bottom
     let contentRo: ResizeObserver | null = null;
     if (content) {
       contentRo = new ResizeObserver(() => {
         if (pendingPrependAnchorRef.current !== null) return;
-        if (isResizeLockActiveRef.current) {
+        if (isResizeLockActiveRef.current || isRoomRestoreLockActiveRef.current) {
           restoreReadingAnchor(container);
           return;
         }
         if (
           initialScrollSettledRef.current &&
+          messagesReadyRef.current &&
           isNearBottomRef.current &&
           !isViewingHistoricalSegment &&
           !highlightedMessageIdRef.current
@@ -1429,16 +1587,20 @@ export function ChatStage({
       contentRo.observe(content);
     }
 
-    // Deliberate user scroll releases resize-lock and immediately yields auto-chase when scrolling up
+    // Deliberate user scroll releases resize/restore lock and immediately yields auto-chase when scrolling up
     const onWheelIntent = (e: WheelEvent) => {
       if (isResizeLockActiveRef.current) {
         releaseResizeLock();
+      }
+      if (isRoomRestoreLockActiveRef.current) {
+        releaseRoomRestoreLock();
       }
       if (e.deltaY < -2) {
         stopAutoChase();
         if (container.scrollHeight > container.clientHeight + 20) {
           isNearBottomRef.current = false;
           readingAnchorRef.current = captureReadingAnchor(container);
+          persistCurrentRoomScroll(container);
         }
       }
     };
@@ -1446,11 +1608,17 @@ export function ChatStage({
       if (isResizeLockActiveRef.current) {
         releaseResizeLock();
       }
+      if (isRoomRestoreLockActiveRef.current) {
+        releaseRoomRestoreLock();
+      }
       stopAutoChase();
     };
     const onPointerDownIntent = (e: PointerEvent) => {
       if (isResizeLockActiveRef.current) {
         releaseResizeLock();
+      }
+      if (isRoomRestoreLockActiveRef.current) {
+        releaseRoomRestoreLock();
       }
       if (e.target === container) {
         stopAutoChase();
@@ -1475,6 +1643,8 @@ export function ChatStage({
     isViewingHistoricalSegment,
     captureReadingAnchor,
     restoreReadingAnchor,
+    releaseRoomRestoreLock,
+    persistCurrentRoomScroll,
     triggerResizeAnchorLock,
     startSmoothBottomChase,
     stopAutoChase,
@@ -1484,10 +1654,12 @@ export function ChatStage({
   useLayoutEffect(() => {
     if (
       !initialScrollSettledRef.current ||
+      !messagesReady ||
       isViewingHistoricalSegment ||
       pendingPrependAnchorRef.current !== null ||
       Boolean(highlightedMessageIdRef.current) ||
-      isResizeLockActiveRef.current
+      isResizeLockActiveRef.current ||
+      isRoomRestoreLockActiveRef.current
     ) {
       return;
     }
@@ -1496,6 +1668,7 @@ export function ChatStage({
     }
   }, [
     messages.length,
+    messagesReady,
     sending,
     streamingSteps.length,
     streamingText,
@@ -1535,8 +1708,9 @@ export function ChatStage({
   const handleScroll = () => {
     const el = scrollContainerRef.current;
     if (!el) return;
-    // Ignore synthetic scroll events triggered while locking reading anchor during pane width changes
-    if (isResizeLockActiveRef.current) return;
+    // Ignore synthetic scroll events triggered while locking reading anchor during pane resize or room restore
+    if (isResizeLockActiveRef.current || isRoomRestoreLockActiveRef.current) return;
+    if (!messagesReadyRef.current || settledForRoomIdRef.current !== roomIdRef.current) return;
     if (!initialScrollSettledRef.current) {
       initialScrollSettledRef.current = true;
     }
@@ -1550,6 +1724,7 @@ export function ChatStage({
         isNearBottomRef.current = true;
         readingAnchorRef.current = { pinnedBottom: true };
         setShowScrollBottomBtn(false);
+        persistCurrentRoomScroll(el);
         return;
       }
     }
@@ -1561,7 +1736,9 @@ export function ChatStage({
     const near = scrolledUp ? distance <= 8 : distance < 90;
     isNearBottomRef.current = near;
     readingAnchorRef.current = captureReadingAnchor(el);
+    fallbackScrollTopRef.current = near ? null : el.scrollTop;
     setShowScrollBottomBtn(!near && distance > 200);
+    persistCurrentRoomScroll(el);
 
     // Seamless WeChat-style auto-load when user scrolls near the very top
     if (
@@ -1575,6 +1752,29 @@ export function ChatStage({
       handleTriggerLoadOlder();
     }
   };
+
+  const handleComposerSend = useCallback(() => {
+    releaseRoomRestoreLock();
+    isNearBottomRef.current = true;
+    readingAnchorRef.current = { pinnedBottom: true };
+    fallbackScrollTopRef.current = null;
+    saveRoomScrollState(room.id, {
+      anchor: { pinnedBottom: true },
+      scrollTop: scrollContainerRef.current?.scrollTop ?? 0,
+      isNearBottom: true,
+    });
+    setShowScrollBottomBtn(false);
+    onSend();
+  }, [room.id, onSend, releaseRoomRestoreLock]);
+
+  const handleBackToLatestWithReset = useCallback(() => {
+    saveRoomScrollState(room.id, {
+      anchor: { pinnedBottom: true },
+      scrollTop: 0,
+      isNearBottom: true,
+    });
+    onBackToLatestSegment();
+  }, [room.id, onBackToLatestSegment]);
 
   return (
     <div className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-white">
@@ -1621,15 +1821,39 @@ export function ChatStage({
             </button>
           )}
 
-          <div className="flex min-w-0 items-center gap-1.5">
-            <h1 className="truncate text-[14.5px] font-semibold tracking-tight text-slate-900">
+          <div className="group/roomtitle flex min-w-0 items-center gap-1">
+            <h1
+              data-no-drag="true"
+              title={room.name}
+              className="min-w-0 cursor-text select-text truncate text-[14.5px] font-semibold tracking-tight text-slate-900"
+            >
               {room.name}
             </h1>
             {isGroup && (
-              <span className="shrink-0 text-xs font-normal text-slate-400">
+              <button
+                type="button"
+                data-no-drag="true"
+                onClick={() => (onOpenRenameSheet ? onOpenRenameSheet() : onOpenInfoSheet())}
+                title={language === "en" ? "Chat details & rename" : "打开聊天详情与修改名称"}
+                className="shrink-0 rounded px-0.5 text-xs font-normal text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+              >
                 ({room.personas.length})
-              </span>
+              </button>
             )}
+            <button
+              type="button"
+              data-no-drag="true"
+              onClick={() => (onOpenRenameSheet ? onOpenRenameSheet() : onOpenInfoSheet())}
+              title={language === "en" ? "Edit name & chat details" : "修改名称与聊天设置"}
+              aria-label={language === "en" ? "Edit name & chat details" : "修改名称与聊天设置"}
+              className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition ${
+                chatInfoOpen
+                  ? "bg-slate-100 text-slate-700"
+                  : "text-slate-400/80 hover:bg-slate-100 hover:text-slate-700"
+              }`}
+            >
+              <Pencil className="h-3.5 w-3.5" strokeWidth={1.9} />
+            </button>
           </div>
         </div>
 
@@ -1675,7 +1899,7 @@ export function ChatStage({
             )}
             <button
               type="button"
-              onClick={onBackToLatestSegment}
+              onClick={handleBackToLatestWithReset}
               className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white hover:bg-blue-700"
             >
               <RotateCcw className="h-3 w-3" />
@@ -1714,7 +1938,7 @@ export function ChatStage({
             </div>
           )}
 
-          {messages.length === 0 && !sending && !liveReview && (
+          {messagesReady && messages.length === 0 && !sending && !liveReview && (
             <div className="py-16 text-center text-xs leading-relaxed text-slate-400">
               {isGroup
                 ? t("chat.emptyGroup")
@@ -1930,7 +2154,7 @@ export function ChatStage({
               }
               onChange={onInputChange}
               onAttachmentsChange={onAttachmentsChange}
-              onSubmit={onSend}
+              onSubmit={handleComposerSend}
               onStop={onStop}
               onSelectModel={onSelectModel}
               onOpenModelSettings={onOpenModelSettings}

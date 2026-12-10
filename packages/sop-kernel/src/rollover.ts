@@ -7,6 +7,7 @@ import type {
   SegmentMeta,
   SopActivationSummary,
   TrailEntry,
+  UsageSemantics,
   VirtualRoom,
   WorkingContext,
 } from "./types.js";
@@ -30,6 +31,60 @@ export function estimateTokens(text: string): number {
   return Math.max(1, Math.ceil(cjk * 0.85 + other / 3.8));
 }
 
+/**
+ * Universal black-box context window watermark estimator.
+ *
+ * External CLIs (`agy`, `claude`, `codex`, `opencode`) report cumulative token traffic summed
+ * across all tool-call rounds inside a turn (`usageSemantics = "turn-cumulative"`), whereas direct
+ * Model APIs report per-step live window tokens (`usageSemantics = "per-step"`).
+ * Normalizing cumulative traffic by `(toolCount + 1)` prevents mistaking multi-step traffic for
+ * instantaneous context window fill while preserving emergency overflow detection.
+ */
+export function computeEffectiveWindowWatermark(params: {
+  inputTokens?: number;
+  cacheReadTokens?: number;
+  outputTokens?: number;
+  toolCount?: number;
+  usageSemantics?: UsageSemantics;
+}): number {
+  const inTok =
+    typeof params.inputTokens === "number" && Number.isFinite(params.inputTokens) && params.inputTokens > 0
+      ? params.inputTokens
+      : 0;
+  const cacheTok =
+    typeof params.cacheReadTokens === "number" &&
+    Number.isFinite(params.cacheReadTokens) &&
+    params.cacheReadTokens > 0
+      ? params.cacheReadTokens
+      : 0;
+  const outTok =
+    typeof params.outputTokens === "number" && Number.isFinite(params.outputTokens) && params.outputTokens > 0
+      ? params.outputTokens
+      : 0;
+  const tools =
+    typeof params.toolCount === "number" && Number.isFinite(params.toolCount) && params.toolCount > 0
+      ? Math.floor(params.toolCount)
+      : 0;
+
+  if (inTok === 0 && cacheTok === 0) return 0;
+
+  if (params.usageSemantics === "turn-cumulative") {
+    if (cacheTok > 0) {
+      const steps = Math.max(1, tools + 1);
+      const avgAllSteps = Math.round((inTok + cacheTok) / steps);
+      const avgCachedSteps = tools > 0 ? Math.round(cacheTok / tools) : 0;
+      return Math.max(avgAllSteps, avgCachedSteps);
+    }
+    if (tools > 1) {
+      return Math.round(inTok / (tools + 1));
+    }
+    return Math.round(inTok + Math.min(outTok, 8_000));
+  }
+
+  // Direct Model API ("per-step") or legacy callers: instantaneous window = input + cacheRead (+ output delta)
+  return Math.round(inTok + cacheTok + outTok);
+}
+
 export function shouldTriggerRollover(
   segment: SegmentMeta,
   config: KernelConfig,
@@ -37,6 +92,16 @@ export function shouldTriggerRollover(
 ): { trigger: boolean; reason?: string } {
   const softLimit = config.rolloverSoftTokenLimit;
   const hardLimit = Math.ceil(softLimit * 1.5);
+  const isRealScale = softLimit >= 10_000;
+  const emergencyLimit = isRealScale ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+
+  // Turn-1 anti-thrash guard (for real-scale thresholds >= 10k):
+  // Never discard a brand-new session after just 1 user/assistant exchange unless the estimated
+  // single-step window truly hits the emergency overflow ceiling (>= 120k), so cross-turn Prefix
+  // KV Cache stays warm through the 50k–90k U-curve sweet spot.
+  if (isRealScale && segment.messageCount <= 2 && segment.estimatedTokens < emergencyLimit) {
+    return { trigger: false };
+  }
 
   if (segment.estimatedTokens >= hardLimit) {
     return {
@@ -197,9 +262,10 @@ export function buildWorkingContext(params: {
         ? "  - (按自然对话推进)"
         : "  - (Proceed naturally via conversation)";
 
+  const recentAssets = (room.assets || []).slice(-12);
   const assetsSummary =
-    room.assets.length > 0
-      ? room.assets.map((a) => `  - ${a.label} (${a.kind}): ${a.location}`).join("\n")
+    recentAssets.length > 0
+      ? recentAssets.map((a) => `  - ${a.label} (${a.kind}): ${a.location}`).join("\n")
       : isZh
         ? "  - (无物理文件夹绑定，按需登记逻辑资产)"
         : "  - (No physical folder bound; register logical assets on demand)";
@@ -365,6 +431,8 @@ export function buildWorkingContext(params: {
       ]
     : [];
 
+  // Static Prefix (byte-frozen within an active segment to guarantee Prefix KV Cache hits
+  // across ALL Model APIs and external CLIs) vs Dynamic Turn Suffix (mutable per-turn runtime state).
   const systemPrompt = fastPath
     ? (isZh
         ? [
@@ -377,7 +445,6 @@ export function buildWorkingContext(params: {
               ? [`硬抑制目标 [x]（严禁自动触碰）：${Array.from(new Set(hardInhibited)).join("、")}`]
               : []),
             "沟通原则：直接、准确、简洁作答（默认使用与用户一致的简体中文）。",
-            ...personaInitSection,
           ]
         : [
             identityHeader,
@@ -391,7 +458,6 @@ export function buildWorkingContext(params: {
               ? [`Hard-inhibited [x] targets (NEVER touch automatically): ${Array.from(new Set(hardInhibited)).join(", ")}`]
               : []),
             "Communication rule: Answer directly, accurately, and concisely in English.",
-            ...personaInitSection,
           ]
       ).join("\n")
     : (
@@ -401,64 +467,77 @@ export function buildWorkingContext(params: {
           ...sharedGroupSection,
           ...carryoverBatonSection,
           "",
-          "=== Tedcub 原生运行时状态（L2 SOP 内核实时注入） ===",
+          "=== Tedcub 原生运行时骨架（段内冻结前缀 · 保护 KV Cache） ===",
           `对话形态：${isGroup ? `多角色群聊「${room.name}」` : `1 对 1 专属对话「${persona.name}」`}（不绑定物理文件夹）`,
-          `当前活跃段：${room.activeSegmentId}（共 ${room.segments.length} 段；历史完整无损保留，可用 search_chat_history 跨段翻查）`,
-          `当前目标：${room.runState.goal}`,
-          `当前节点：${room.runState.currentStep} | 最近决策：${room.runState.lastDecision || "暂无"}`,
-          "步骤进度：",
-          stepsSummary,
-          "",
-          "关联逻辑资产：",
-          assetsSummary,
-          "",
-          "全局避坑痕量（trails.log，严禁自动触碰 [x] 硬抑制目标，尊重 [~] 冷却与 req 门控）：",
-          trailsSummary,
+          `当前活跃段：${room.activeSegmentId}（历史完整无损保留，可用 search_chat_history 跨段翻查）`,
           ...hotContextSection,
-          ...activationSection,
           ...hubSection,
           "",
-          "沟通原则：像靠谱搭档一样直接、自然、简洁回复（默认使用与用户一致的语言，当前为简体中文）；如果本轮 SOP 内核已激活匹配节点或 Field Notes，务必严格遵循其中的红线与实盘经验；如需翻查更早历史原话，可调用 search_chat_history。",
+          "沟通原则：像靠谱搭档一样直接、自然、简洁回复（默认使用与用户一致的语言，当前为简体中文）；如果本轮动态状态或 SOP 内核已激活匹配节点或 Field Notes，务必严格遵循其中的红线与实盘经验；如需翻查更早历史原话，可调用 search_chat_history。",
           "复杂任务效率原则：执行多渠道核查或跨目录复杂调研时，先读项目台账/run.yaml 或复用现成审计脚本摸清全貌，再按高价值目标批量/并行打开少量关键页面核验（严禁无节制逐个盲开十几个标签页或重复探测）；拿到充分一手事实后及时收敛并给出结构化简报。",
           "步骤进度条规则：仅当本轮任务包含 ≥ 3 个清晰步骤（如多文件改动、复杂调研、流程编排或编写验证代码）时，在开工时调用 update_plan（或内置 update_steps）列出 3–8 个简短步骤并把当前步标为 in_progress，每完成一步实时更新一次状态，全部完成后将所有步骤标为 done 再作答；普通闲聊或 1–2 步简单问答禁止调用。",
           "交互确认规则：当任务存在关键分叉需要用户从 2–4 个方案中选择、需要「是/否」执行前确认、或在计划阶段需要分步收集多个确认项时，优先调用 ask_question / ask_user_question 结构化提问（前端会自动承载选项、自定义填写与多步确认），不要把多步问卷只写成纯文本；日常闲聊无需调用。",
-          ...personaInitSection,
         ]
       : [
           identityHeader,
           ...sharedGroupSection,
           ...carryoverBatonSection,
           "",
-          "=== Tedcub Native Runtime State (Injected by L2 SOP Kernel) ===",
+          "=== Tedcub Native Runtime Skeleton (Segment-Frozen Prefix · KV Cache Safe) ===",
           `Mode: ${isGroup ? `Group chat "${room.name}"` : `1-on-1 direct chat "${persona.name}"`} (not bound to a physical folder)`,
-          `Active segment: ${room.activeSegmentId} (${room.segments.length} total; full history preserved losslessly, searchable via search_chat_history)`,
-          `Current goal: ${room.runState.goal}`,
-          `Current step: ${room.runState.currentStep} | Latest decision: ${room.runState.lastDecision || "None"}`,
-          "Step progress:",
-          stepsSummary,
-          "",
-          "Linked logical assets:",
-          assetsSummary,
-          "",
-          "Global trails (trails.log — NEVER touch [x] hard-inhibited targets automatically; respect [~] cooldowns and req gates):",
-          trailsSummary,
+          `Active segment: ${room.activeSegmentId} (full history preserved losslessly, searchable via search_chat_history)`,
           ...hotContextSection,
-          ...activationSection,
           ...hubSection,
           "",
-          "Communication rule: Reply directly, naturally, and concisely in English (always match the user's language — even if reference SOP files or notes are written in Chinese, translate/synthesize your answer into English unless the user explicitly writes in Chinese). Strictly follow any activated SOP rules or Field Notes. Use search_chat_history if you need earlier verbatim history.",
+          "Communication rule: Reply directly, naturally, and concisely in English (always match the user's language — even if reference SOP files or notes are written in Chinese, translate/synthesize your answer into English unless the user explicitly writes in Chinese). Strictly follow any activated SOP rules or Field Notes in the dynamic turn state. Use search_chat_history if you need earlier verbatim history.",
           "Complex task discipline: For multi-channel audits or cross-directory research, check existing run.yaml ledgers or local audit scripts first, then verify only high-value live targets concisely (avoid opening dozens of tabs one by one or redundant schema probes). Converge and deliver a structured briefing once sufficient first-hand evidence is collected.",
           "Task plan rule: Only when a task involves >= 3 distinct steps (multi-file edits, complex research, multi-stage workflows, or verification code), call update_plan (or update_steps) at the start with 3-8 concise steps, update progress as each completes, and mark all done before replying. Do NOT call it for casual chat or simple 1-2 step answers.",
           "Interactive confirmation rule: When a task has key design forks (2-4 options), requires a Yes/No confirmation before execution, or needs multi-step plan clarifications, prefer calling ask_question / ask_user_question so the UI renders an interactive choice/custom/multi-step drawer instead of plain-text lists; skip for casual chat.",
-          ...personaInitSection,
         ]
   ).join("\n");
+
+  const dynamicTurnContext = fastPath
+    ? personaInitSection.join("\n").trim()
+    : (
+        isZh
+          ? [
+              "=== 本轮动态运行时状态（尾部追加，不破坏段前缀缓存） ===",
+              `当前目标：${room.runState.goal}`,
+              `当前节点：${room.runState.currentStep} | 最近决策：${room.runState.lastDecision || "暂无"}`,
+              "步骤进度：",
+              stepsSummary,
+              "",
+              `核心关联资产（最近 ${recentAssets.length} 条）：`,
+              assetsSummary,
+              "",
+              "全局避坑痕量（trails.log，严禁自动触碰 [x] 硬抑制目标，尊重 [~] 冷却与 req 门控）：",
+              trailsSummary,
+              ...activationSection,
+              ...personaInitSection,
+            ]
+          : [
+              "=== Per-Turn Dynamic Runtime State (Tail-Appended · Prefix Cache Safe) ===",
+              `Current goal: ${room.runState.goal}`,
+              `Current step: ${room.runState.currentStep} | Latest decision: ${room.runState.lastDecision || "None"}`,
+              "Step progress:",
+              stepsSummary,
+              "",
+              `Core linked assets (latest ${recentAssets.length}):`,
+              assetsSummary,
+              "",
+              "Global trails (trails.log — NEVER touch [x] hard-inhibited targets automatically; respect [~] cooldowns and req gates):",
+              trailsSummary,
+              ...activationSection,
+              ...personaInitSection,
+            ]
+      ).join("\n");
 
   return {
     room,
     persona,
     segmentId: room.activeSegmentId,
     systemPrompt,
+    dynamicTurnContext: dynamicTurnContext || undefined,
     windowMessages,
     matchedTrails: trails,
     hardInhibitedTargets: Array.from(new Set(hardInhibited)),

@@ -352,23 +352,6 @@ export function InteractivePromptTray({
                       </button>
                     );
                   })}
-                  <button
-                    type="button"
-                    disabled={!allAnswered}
-                    onClick={() => {
-                      setCollapsed(false);
-                      setStepIdx(total);
-                    }}
-                    className={`tedcub-prompt-step inline-flex h-6 shrink-0 items-center justify-center gap-1 rounded-full px-2.5 text-[11px] font-medium leading-none transition-colors ${
-                      !collapsed && isReviewStep
-                        ? "tedcub-prompt-step--active"
-                        : allAnswered
-                          ? "tedcub-prompt-step--done"
-                          : ""
-                    }`}
-                  >
-                    <span>{isEn ? "Review" : "确认发送"}</span>
-                  </button>
                 </div>
               ) : (
                 <div className="flex min-w-0 items-center gap-2">

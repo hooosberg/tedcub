@@ -27,12 +27,20 @@ export function isExternalCliMode(mode: string | undefined | null): mode is Exte
  */
 export type ProviderPluginKind = "model-api" | "external-agent";
 
+export type ProviderUsageSemantics = "per-step" | "turn-cumulative";
+
 export interface ProviderPluginCapabilities {
   streamingThought: boolean;
   permissionBridge: boolean;
   ownsHarnessTools: boolean;
   supportsCustomBaseUrl: boolean;
   supportsApiKey: boolean;
+  /**
+   * Declares whether the provider's reported usage tokens represent a single LLM step's live
+   * context window ("per-step", e.g. direct Model APIs) or a cumulative multi-tool sum across
+   * an entire agent turn ("turn-cumulative", e.g. external black-box CLIs).
+   */
+  usageSemantics: ProviderUsageSemantics;
 }
 
 export interface ProviderPluginDescriptor {

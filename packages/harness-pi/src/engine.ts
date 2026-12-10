@@ -81,7 +81,7 @@ import {
   type EnhancedSummaryBaton,
   type GenerateSummaryOptions,
 } from "./summary.js";
-import { createNativeSopTools } from "./tools.js";
+import { createNativeSopTools, resolveToolProfile } from "./tools.js";
 import { ensureZenGateRunning, type ZenGateModelInfo } from "./zengate.js";
 
 export type EngineMode = ProviderPluginId;
@@ -521,14 +521,17 @@ export class ChatSopEngine {
   }
 
   /**
-   * When a segment rollover has just triggered and `autoRolloverBaton` is enabled,
-   * synthesizes a concise structured Baton for the sealed segment and pins it as
-   * an immutable prefix on the new segment (preserving KV prefix cache for all turns in the new segment).
+   * When a segment rollover has just triggered and `autoRolloverBaton` is enabled:
+   * 1. Synchronously pins a deterministic zero-latency Structured Baton (< 5ms) so the turn returns
+   *    immediately with zero blocking and next-turn context already has all hard path/constraint anchors.
+   * 2. Optionally launches background non-blocking LLM refinement (for non-demo modes) that upgrades
+   *    the pinned baton in place if it finishes before the next cold-start turn.
    */
   async attachRolloverBatonIfEnabled(
     roomId: string,
     rollover: RolloverEvent,
     signal?: AbortSignal,
+    options?: { awaitLlm?: boolean },
   ): Promise<RolloverEvent> {
     if (
       !rollover.triggered ||
@@ -538,29 +541,58 @@ export class ChatSopEngine {
     ) {
       return rollover;
     }
-    try {
-      const res = await this.summaryService.generateRolloverBaton(
-        this.kernel,
-        roomId,
-        rollover.fromSegmentId,
-        this.llmConfig,
-        { signal },
-      );
-      if (res?.baton) {
-        this.kernel.setSegmentCarryoverBaton(
-          roomId,
-          rollover.toSegmentId,
-          res.baton,
-          res.generatedBy,
-        );
-        return {
-          ...rollover,
-          carryoverBaton: res.baton,
-          carryoverBatonSource: res.generatedBy,
-        };
+
+    const fromSegId = rollover.fromSegmentId;
+    const toSegId = rollover.toSegmentId;
+
+    // 1. Instant zero-latency deterministic Structured Baton (never blocks postTurn!)
+    const structuredBaton = this.summaryService.buildStructuredRolloverBaton(
+      this.kernel,
+      roomId,
+      fromSegId,
+    );
+    if (structuredBaton) {
+      this.kernel.setSegmentCarryoverBaton(roomId, toSegId, structuredBaton, "local");
+    }
+
+    // 2. Optional async LLM polish (detached by default so postTurnMs stays < 20ms)
+    if (this.llmConfig.mode !== "demo" && !signal?.aborted) {
+      const llmConfigSnapshot = { ...this.llmConfig };
+      const refineTask = this.summaryService
+        .generateRolloverBaton(this.kernel, roomId, fromSegId, llmConfigSnapshot, { signal })
+        .then((res) => {
+          if (res?.baton && res.generatedBy === "llm") {
+            const latestRoom = this.kernel.getRoom(roomId);
+            const targetSeg = latestRoom?.segments.find((s) => s.segmentId === toSegId);
+            // Only upgrade if the target segment hasn't already started consuming its prefix
+            if (targetSeg && targetSeg.messageCount === 0 && !targetSeg.cliSessionId) {
+              this.kernel.setSegmentCarryoverBaton(roomId, toSegId, res.baton, "llm");
+            }
+          }
+          return res;
+        })
+        .catch(() => null);
+
+      if (options?.awaitLlm) {
+        const res = await refineTask;
+        if (res?.baton) {
+          return {
+            ...rollover,
+            carryoverBaton: res.baton,
+            carryoverBatonSource: res.generatedBy,
+          };
+        }
+      } else {
+        void refineTask;
       }
-    } catch {
-      // Never fail a completed turn if Baton generation encounters a transient error
+    }
+
+    if (structuredBaton) {
+      return {
+        ...rollover,
+        carryoverBaton: structuredBaton,
+        carryoverBatonSource: "local",
+      };
     }
     return rollover;
   }
@@ -1327,6 +1359,7 @@ export class ChatSopEngine {
       const buildFreshCliPrompt = () =>
         [
           context.systemPrompt,
+          context.dynamicTurnContext ? `\n${context.dynamicTurnContext}` : "",
           extraContextPromptBlock ? `\n${extraContextPromptBlock}` : "",
           "",
           context.windowMessages.length > 1
@@ -1673,17 +1706,20 @@ export class ChatSopEngine {
         : "[Interactive Prompt Tool] When a task has key ambiguities requiring 2-4 choices, a Yes/No confirmation before execution, or multi-step plan clarifications, prefer calling `ask_user_question`, then conclude concisely and wait for the user's answer.";
 
       // Keep piSystemPrompt 100% static across turns within a segment to preserve Prefix KV Cache;
-      // inject per-turn dynamic context plugin blocks (hot-context delta / fuzzy recall / @mention) at turn tail.
+      // inject per-turn dynamic runtime state & context plugin blocks at turn tail.
       const piSystemPrompt = [
         context.systemPrompt,
         piInteractiveHint,
       ]
         .filter(Boolean)
         .join("\n\n");
+      const piDynamicBlocks = [context.dynamicTurnContext, extraContextPromptBlock]
+        .filter((b): b is string => Boolean(b && b.trim()))
+        .join("\n\n");
       const piTurnPrompt =
-        useLive && extraContextPromptBlock
+        useLive && piDynamicBlocks
           ? [
-              extraContextPromptBlock,
+              piDynamicBlocks,
               "",
               isZhTurn ? "=== 当前用户消息 ===" : "=== Current User Message ===",
               promptText,
@@ -1719,6 +1755,11 @@ export class ChatSopEngine {
         }, waitMs);
       };
 
+      const resolvedToolProfile = resolveToolProfile(userText, context.room, {
+        fastPath: fastPathCheck.hit,
+        hasAttachments: Boolean(options?.attachments && options.attachments.length > 0),
+      });
+
       const agent = new Agent({
         sessionId: `${roomId}:${context.segmentId}`,
         initialState: {
@@ -1728,6 +1769,7 @@ export class ChatSopEngine {
           tools: createNativeSopTools(this.kernel, roomId, {
             onPlanUpdate: emitPlan,
             onInteractivePrompt: emitInteractivePrompt,
+            profile: resolvedToolProfile,
           }),
           messages: toPiHistory(
             context.windowMessages,
@@ -2585,8 +2627,15 @@ export class ChatSopEngine {
     }
     const finalPlan = latestPlan.length > 0 ? latestPlan : undefined;
 
-    // 3. L2 SOP Post-Turn Hook (with real inputTokens watermark + Post-Turn Action Harvester)
+    // 3. L2 SOP Post-Turn Hook (with universal black-box window watermark + Post-Turn Action Harvester)
     const tPostStart = Date.now();
+    const providerUsageSemantics =
+      this.providerRegistry.get(turnModelInfo.provider)?.capabilities.usageSemantics ||
+      (isExternalCliMode(turnModelInfo.provider) ? "turn-cumulative" : "per-step");
+    const effectiveTurnToolCount = Math.max(
+      toolTraces.length,
+      rawToolCalls?.length || 0,
+    );
     const postRes = this.kernel.postTurn(roomId, assistantText, {
       persona: effectivePersona,
       isTaskBoundary: true,
@@ -2603,6 +2652,8 @@ export class ChatSopEngine {
       inputTokens: watermarkInputTokens || inputTokens,
       outputTokens,
       cacheReadTokens,
+      usageSemantics: providerUsageSemantics,
+      toolCount: effectiveTurnToolCount,
       harvestedPaths: harvestedPaths.size > 0 ? Array.from(harvestedPaths) : undefined,
       rawToolCalls,
     });

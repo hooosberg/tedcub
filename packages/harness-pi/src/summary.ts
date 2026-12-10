@@ -869,6 +869,103 @@ export class ConversationSummaryService {
    * Preserves concrete facts (codenames, numbers, colors, decisions, constraints, casual mentions)
    * and chains any prior segment's carryoverBaton so multi-segment chats never suffer context rot.
    */
+  /**
+   * Builds a deterministic, zero-latency structured rollover baton directly from the sealed
+   * segment's tool executions, room assets, confirmed decisions, and verbatim user constraints.
+   * Never blocks a turn and never hallucinates paths or drops hard guardrails.
+   */
+  buildStructuredRolloverBaton(
+    kernel: SopKernel,
+    roomId: string,
+    fromSegmentId: string,
+  ): string | null {
+    const room = kernel.getRoom(roomId);
+    if (!room) return null;
+
+    const fromSeg = room.segments.find((s) => s.segmentId === fromSegmentId);
+    const segMessages = kernel
+      .loadSegmentMessages(roomId, fromSegmentId)
+      .filter((m) => m.role !== "system");
+    if (segMessages.length === 0 && !fromSeg?.carryoverBaton) return null;
+
+    const activeProjectRoot = resolveActiveProjectRootForSummary(kernel, room, []);
+    const cleanDecision =
+      room.runState.lastDecision && !isPlaceholderHotDecision(room.runState.lastDecision)
+        ? room.runState.lastDecision.trim()
+        : "";
+
+    // Extract touched/modified file paths directly from segment tool call summaries & room LRU assets
+    const touchedFiles = new Set<string>();
+    for (const m of segMessages) {
+      const toolCalls = m.meta?.toolCalls || [];
+      for (const tc of toolCalls) {
+        const summary = tc.summary || "";
+        for (const match of summary.matchAll(/(?:~\/|\/)[^\s"'`<>|）)】》,;，；]{3,240}/g)) {
+          const p = match[0].replace(/[.,;:]+$/, "");
+          if (p && !/\/(?:_?tmp|node_modules|\.git|\.tedcub|scratch)\b/i.test(p)) {
+            touchedFiles.add(p);
+          }
+        }
+      }
+    }
+    for (const a of (room.assets || []).slice(-8)) {
+      if (a.location?.trim()) touchedFiles.add(a.location.trim());
+    }
+    const corePaths = Array.from(touchedFiles).slice(-8);
+
+    // Extract verbatim hard user constraints / guardrails so multi-hop handoffs never lose rules
+    const HARD_CONSTRAINT_RE =
+      /(?:不要|严禁|禁止|别让我|不用提|必须|一定要|务必|只用|不能|绝不|never|must\s+not|do\s+not|don't)/i;
+    const userMsgs = segMessages.filter((m) => m.role === "user");
+    const hardConstraints: string[] = [];
+    for (const um of userMsgs.slice(-6)) {
+      const sentences = (um.content || "")
+        .split(/[。\n！？!?]+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length >= 6 && HARD_CONSTRAINT_RE.test(s));
+      for (const s of sentences.slice(0, 2)) {
+        const clipped = cleanSnippet(s, 72);
+        if (clipped && !hardConstraints.includes(clipped)) {
+          hardConstraints.push(clipped);
+        }
+      }
+    }
+
+    const hardAnchors: string[] = [];
+    if (cleanDecision) hardAnchors.push(`拍板：${cleanDecision}`);
+    if (hardConstraints.length > 0) {
+      hardAnchors.push(`用户红线约束：${hardConstraints.slice(-3).join("；")}`);
+    }
+    if (activeProjectRoot) hardAnchors.push(`活跃项目根目录：${activeProjectRoot}`);
+    if (corePaths.length > 0) hardAnchors.push(`本段核心路径锚点：${corePaths.join(" ; ")}`);
+
+    const narrativeLines: string[] = [];
+    if (fromSeg?.carryoverBaton?.trim()) {
+      narrativeLines.push(`前段延续：${cleanSnippet(fromSeg.carryoverBaton, 120)}`);
+    }
+    if (
+      room.runState.goal &&
+      room.runState.goal !== "等待明确本轮协作主题" &&
+      room.runState.goal !== "Awaiting collaboration topic"
+    ) {
+      narrativeLines.push(`目标：${cleanSnippet(room.runState.goal, 80)}`);
+    }
+    const keyHighlights = userMsgs
+      .slice(-4)
+      .map((m) => cleanSnippet(m.content, 60))
+      .filter(Boolean);
+    if (keyHighlights.length > 0) {
+      narrativeLines.push(`本段对话要点：${keyHighlights.join("；")}`);
+    }
+    const lastAssistant = [...segMessages].reverse().find((m) => m.role === "assistant");
+    if (lastAssistant) {
+      narrativeLines.push(`上段结尾交付：${cleanSnippet(lastAssistant.content, 110)}`);
+    }
+
+    const narrativePart = narrativeLines.join("\n").trim().slice(0, 420);
+    return [...hardAnchors, narrativePart].filter(Boolean).join("\n").trim();
+  }
+
   async generateRolloverBaton(
     kernel: SopKernel,
     roomId: string,
@@ -895,48 +992,8 @@ export class ConversationSummaryService {
       .filter((loc): loc is string => Boolean(loc))
       .slice(-6);
 
-    const buildLocalRolloverBaton = (): string => {
-      // Conversational summary lines (bounded to 360 chars so hard path/decision anchors below are NEVER truncated!)
-      const narrativeLines: string[] = [];
-      if (fromSeg?.carryoverBaton?.trim()) {
-        narrativeLines.push(`前段延续：${cleanSnippet(fromSeg.carryoverBaton, 110)}`);
-      }
-      if (
-        room.runState.goal &&
-        room.runState.goal !== "等待明确本轮协作主题" &&
-        room.runState.goal !== "Awaiting collaboration topic"
-      ) {
-        narrativeLines.push(`目标：${cleanSnippet(room.runState.goal, 80)}`);
-      }
-      const userMsgs = segMessages.filter((m) => m.role === "user");
-      const keyHighlights = userMsgs
-        .slice(-5)
-        .map((m) => cleanSnippet(m.content, 60))
-        .filter(Boolean);
-      if (keyHighlights.length > 0) {
-        narrativeLines.push(`关键对话点：${keyHighlights.join("；")}`);
-      }
-      const lastAssistant = [...segMessages].reverse().find((m) => m.role === "assistant");
-      if (lastAssistant) {
-        narrativeLines.push(`上段结尾进展：${cleanSnippet(lastAssistant.content, 85)}`);
-      }
-
-      const hardAnchors: string[] = [];
-      if (cleanDecision) {
-        hardAnchors.push(`拍板：${cleanDecision}`);
-      }
-      if (activeProjectRoot) {
-        hardAnchors.push(`活跃项目根目录：${activeProjectRoot}`);
-      }
-      if (topAssetLocations.length > 0) {
-        hardAnchors.push(`路径锚点：${topAssetLocations.join(" ; ")}`);
-      }
-
-      const narrativePart = narrativeLines.join("\n").trim().slice(0, 360);
-      return [...hardAnchors, narrativePart].filter(Boolean).join("\n").trim();
-    };
-
-    const localFallback = buildLocalRolloverBaton();
+    const localFallback = this.buildStructuredRolloverBaton(kernel, roomId, fromSegmentId) || "";
+    if (!localFallback) return null;
     if (llmConfig.mode === "demo") {
       return { baton: localFallback, generatedBy: "local" };
     }

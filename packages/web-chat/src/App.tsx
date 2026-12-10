@@ -447,6 +447,7 @@ export default function App() {
   const [rightDrawerExpanded, setRightDrawerExpanded] = useState<boolean>(
     Boolean(initialWorkspace?.rightPane.open && initialWorkspace?.rightPane.expanded),
   );
+  const [chatInfoFocusNameSeq, setChatInfoFocusNameSeq] = useState<number>(0);
   const [resizingPanel, setResizingPanel] = useState<"left" | "right" | null>(null);
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== "undefined" ? window.innerWidth : 1280,
@@ -1146,21 +1147,42 @@ export default function App() {
 
       // Instant 0ms hydration from in-memory LRU cache when switching back to a visited room
       let hydratedFromCache = false;
-      if (!segmentId) {
-        const cached = roomMessagesCacheRef.current.get(roomId);
-        if (cached) {
-          hydratedFromCache = true;
-          applySegment(cached, false);
-        }
+      const prevCached = !segmentId ? roomMessagesCacheRef.current.get(roomId) : undefined;
+      if (prevCached) {
+        hydratedFromCache = true;
+        applySegment(prevCached, true);
       }
 
-      const seg = await api.getMessages(roomId, segmentId, { limit: 50 });
+      const freshSeg = await api.getMessages(roomId, segmentId, { limit: 50 });
+      let effectiveSeg = freshSeg;
+      // Preserve already-loaded older messages for the same room so reading anchors above the
+      // latest 50-item window never vanish during background refresh or room re-entry
+      if (!segmentId && prevCached && freshSeg.messages.length > 0 && prevCached.messages.length > freshSeg.messages.length) {
+        const firstNewId = freshSeg.messages[0]?.id;
+        const overlapIdx = firstNewId ? prevCached.messages.findIndex((m) => m.id === firstNewId) : -1;
+        if (overlapIdx > 0) {
+          const incomingIds = new Set(freshSeg.messages.map((m) => m.id));
+          const olderPrefix = prevCached.messages
+            .slice(0, overlapIdx)
+            .filter((m) => !incomingIds.has(m.id));
+          if (olderPrefix.length > 0) {
+            effectiveSeg = {
+              ...freshSeg,
+              messages: [...olderPrefix, ...freshSeg.messages],
+              hasMoreOlder: prevCached.hasMoreOlder,
+              nextBeforeTs: prevCached.nextBeforeTs,
+              nextBeforeId: prevCached.nextBeforeId,
+              previousSegmentId: prevCached.previousSegmentId,
+            };
+          }
+        }
+      }
       if (!segmentId) {
-        cacheRoomSegmentWindow(roomId, seg);
+        cacheRoomSegmentWindow(roomId, effectiveSeg);
       }
       if (seq !== loadSeqRef.current) return null;
-      applySegment(seg, hydratedFromCache);
-      return seg;
+      applySegment(effectiveSeg, hydratedFromCache);
+      return effectiveSeg;
     },
     [cacheRoomSegmentWindow, syncSegmentPaginationState],
   );
@@ -2261,13 +2283,23 @@ export default function App() {
     clearUnreadRoomStatus(roomId);
     setDraftMode(false);
     setDraftNotices([]);
-    setViewingSegmentRoomId(null);
-    setOldestPrevSegId(null);
-    setHasMoreOlderMessages(false);
-    setOlderCursor(null);
-    setNextSegId(null);
-    setViewingSegmentId(null);
-    setViewingSegmentTopic(undefined);
+    const cachedSeg = roomMessagesCacheRef.current.get(roomId);
+    if (cachedSeg) {
+      const pendingNotices = pendingRoomNoticesRef.current[roomId] || [];
+      setMessages(
+        pendingNotices.length > 0 ? [...cachedSeg.messages, ...pendingNotices] : cachedSeg.messages,
+      );
+      syncSegmentPaginationState(roomId, cachedSeg);
+    } else {
+      setMessages([]);
+      setViewingSegmentRoomId(null);
+      setOldestPrevSegId(null);
+      setHasMoreOlderMessages(false);
+      setOlderCursor(null);
+      setNextSegId(null);
+      setViewingSegmentId(null);
+      setViewingSegmentTopic(undefined);
+    }
     setActiveRoomId(roomId);
     setLiveReview(null);
     setShowSummaryBaton(false);
@@ -3026,6 +3058,7 @@ export default function App() {
           );
         }
         setDraftMode(false);
+        setViewingSegmentRoomId(newRoom.id);
         setActiveRoomId(newRoom.id);
         setLiveTaskPlan((prev) =>
           prev && !prev.roomId ? { ...prev, roomId: newRoom.id } : prev,
@@ -3851,6 +3884,11 @@ export default function App() {
     handleOpenChatInfo();
   }, [isChatInfoOpen, handleCloseRightTab, handleOpenChatInfo]);
 
+  const handleOpenChatInfoForRename = useCallback(() => {
+    handleOpenChatInfo();
+    setChatInfoFocusNameSeq((n) => n + 1);
+  }, [handleOpenChatInfo]);
+
   const handleOpenSquadBoard = useCallback(
     (targetGroupId?: string) => {
       if (!uiPlugins["squad-board"]) return;
@@ -4356,7 +4394,19 @@ export default function App() {
         setMessages((prev) => {
           const seen = new Set(prev.map((m) => m.id));
           const uniqueOlder = older.messages.filter((m) => !seen.has(m.id));
-          return [...uniqueOlder, ...prev];
+          const merged = [...uniqueOlder, ...prev];
+          const existingCache = roomMessagesCacheRef.current.get(reqRoomId);
+          if (existingCache) {
+            cacheRoomSegmentWindow(reqRoomId, {
+              ...existingCache,
+              messages: merged,
+              hasMoreOlder: Boolean(older.hasMoreOlder),
+              nextBeforeTs: older.nextBeforeTs ?? null,
+              nextBeforeId: older.nextBeforeId ?? null,
+              previousSegmentId: older.previousSegmentId,
+            });
+          }
+          return merged;
         });
         setHasMoreOlderMessages(Boolean(older.hasMoreOlder));
         setOlderCursor(
@@ -5278,7 +5328,8 @@ export default function App() {
                   <ChatStage
                     room={selectedRoom}
                     layoutWidthPx={centerSlotWidth}
-                    messages={messages}
+                    messages={viewingSegmentRoomId === selectedRoom.id ? messages : []}
+                    messagesReady={viewingSegmentRoomId === selectedRoom.id}
                     oldestPrevSegId={
                       viewingSegmentRoomId === selectedRoom.id ? oldestPrevSegId : null
                     }
@@ -5364,6 +5415,7 @@ export default function App() {
                     onBackToLatestSegment={handleBackToLatestSegment}
                     chatInfoOpen={isChatInfoOpen}
                     onOpenInfoSheet={handleToggleChatInfo}
+                    onOpenRenameSheet={handleOpenChatInfoForRename}
                     onOpenPersonaProfile={(p) => setProfilePersona(p)}
                     highlightedMessageId={highlightedMessageId}
                     onOpenOriginRoom={handleOpenOriginRoom}
@@ -5426,6 +5478,7 @@ export default function App() {
                           <ChatInfoSheet
                             room={selectedRoom}
                             allPersonas={personas}
+                            focusNameRequestSeq={chatInfoFocusNameSeq}
                             onClose={() => handleCloseRightTab(CHAT_INFO_TAB_ID)}
                             onOpenPersonaProfile={(p) => setProfilePersona(p)}
                             onAddPersonaToChat={handleAddPersonaToChat}

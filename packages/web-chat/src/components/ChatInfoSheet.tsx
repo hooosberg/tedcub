@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
@@ -8,6 +8,7 @@ import {
   GitBranch,
   Megaphone,
   Minus,
+  Pencil,
   Plus,
   Search,
   Settings2,
@@ -40,10 +41,12 @@ export function ChatInfoSheet({
   onOpenSummaryBaton,
   onTriggerGroupReview,
   onOpenSquadBoard,
+  focusNameRequestSeq = 0,
 }: {
   open?: boolean;
   room: VirtualRoom | null;
   allPersonas: Persona[];
+  focusNameRequestSeq?: number;
   onClose?: () => void;
   onOpenPersonaProfile: (persona: Persona) => void;
   onAddPersonaToChat: (targetRoom: VirtualRoom, personaId: string) => Promise<void>;
@@ -82,11 +85,13 @@ export function ChatInfoSheet({
   const [busy, setBusy] = useState(false);
   const [contactToggleBusy, setContactToggleBusy] = useState(false);
 
-  // Inline group meta editing (inside collapsible Group Exclusive Settings)
+  // Inline room name & group meta editing
   const [editingGroupName, setEditingGroupName] = useState(false);
   const [groupNameDraft, setGroupNameDraft] = useState("");
   const [editingNotice, setEditingNotice] = useState(false);
   const [noticeDraft, setNoticeDraft] = useState("");
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const lastHandledFocusSeqRef = useRef<number>(0);
 
   useEffect(() => {
     if (!open || !room) return;
@@ -95,11 +100,20 @@ export function ChatInfoSheet({
     setGroupSettingsExpanded(false);
     setMemberFilter("");
     setSelectedIds([]);
-    setEditingGroupName(false);
     setEditingNotice(false);
     setGroupNameDraft(room.name);
     setNoticeDraft(room.sharedBrief || room.runState.goal || "");
-  }, [open, room?.id]);
+    if (focusNameRequestSeq > 0 && focusNameRequestSeq !== lastHandledFocusSeqRef.current) {
+      lastHandledFocusSeqRef.current = focusNameRequestSeq;
+      setEditingGroupName(true);
+      requestAnimationFrame(() => {
+        nameInputRef.current?.focus();
+        nameInputRef.current?.select();
+      });
+    } else {
+      setEditingGroupName(false);
+    }
+  }, [open, room?.id, focusNameRequestSeq]);
 
   const isGroup = Boolean(room && (room.kind === "group" || room.personas.length > 1));
   const primaryDirectPersona = useMemo(() => {
@@ -457,14 +471,78 @@ export function ChatInfoSheet({
         {subView === "overview" && (
           <div className="flex-1 overflow-y-auto p-3.5">
             <div className="mx-auto min-h-[calc(100%+1px)] w-full max-w-md space-y-3">
-            {/* 1. WeChat Avatar Grid (Members + `+` to drill into picker + `-` to remove) */}
+            {/* 1. Room / Group Name Quick Edit Card (visible for both direct & group chats) */}
+            <div className="rounded-2xl bg-white px-4 py-3 ring-1 ring-slate-200/70">
+              <div className="flex items-center justify-between gap-2">
+                <span className="shrink-0 text-[12px] font-medium text-slate-500">
+                  {isGroup ? "群聊名称" : "聊天名称"}
+                </span>
+                {!editingGroupName ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setGroupNameDraft(room.name);
+                      setEditingGroupName(true);
+                      requestAnimationFrame(() => {
+                        nameInputRef.current?.focus();
+                        nameInputRef.current?.select();
+                      });
+                    }}
+                    title="点击修改名称"
+                    className="group/name flex min-w-0 items-center gap-1.5 rounded-lg px-1.5 py-0.5 text-right text-[12.5px] font-medium text-slate-900 transition hover:bg-slate-50 hover:text-blue-600"
+                  >
+                    <span className="max-w-[180px] select-text truncate">{room.name}</span>
+                    <Pencil className="h-3 w-3 shrink-0 text-slate-400 transition group-hover/name:text-blue-500" />
+                  </button>
+                ) : (
+                  <div className="flex min-w-0 flex-1 items-center justify-end gap-1">
+                    <input
+                      ref={nameInputRef}
+                      autoFocus
+                      value={groupNameDraft}
+                      onChange={(e) => setGroupNameDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                          e.preventDefault();
+                          void handleSaveGroupName();
+                        }
+                        if (e.key === "Escape") {
+                          setEditingGroupName(false);
+                          setGroupNameDraft(room.name);
+                        }
+                      }}
+                      placeholder={isGroup ? "输入群聊名称…" : "输入聊天名称…"}
+                      className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 outline-none focus:border-slate-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => void handleSaveGroupName()}
+                      title="保存名称"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white transition hover:bg-slate-800"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingGroupName(false);
+                        setGroupNameDraft(room.name);
+                      }}
+                      title="取消"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* 2. WeChat Avatar Grid (Members + `+` to drill into picker + `-` to remove) */}
             <div className="rounded-2xl bg-white p-4 ring-1 ring-slate-200/70">
               <div className="mb-3 flex items-center justify-between px-0.5">
                 <span className="text-[11.5px] font-medium text-slate-500">
                   {isGroup ? `群聊成员 (${room.personas.length})` : "当前对话搭档"}
-                </span>
-                <span className="truncate max-w-[180px] text-[11px] text-slate-400">
-                  {room.name}
                 </span>
               </div>
               <div className="grid grid-cols-4 gap-x-2 gap-y-3.5">
@@ -576,7 +654,7 @@ export function ChatInfoSheet({
                       <span className="block truncate text-[11px] text-slate-400">
                         {room.sharedBrief
                           ? `主线公告：${room.sharedBrief}`
-                          : "群名称、主线公告、全群会审与解散"}
+                          : "主线公告、全群会审与解散"}
                       </span>
                     </span>
                   </span>
@@ -589,46 +667,6 @@ export function ChatInfoSheet({
 
                 {groupSettingsExpanded && (
                   <div className="divide-y divide-slate-100 border-t border-slate-100 bg-slate-50/40">
-                    {/* Group Name */}
-                    <div className="px-4 py-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-500">群聊名称</span>
-                        {!editingGroupName ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setGroupNameDraft(room.name);
-                              setEditingGroupName(true);
-                            }}
-                            className="flex min-w-0 items-center gap-1 text-xs font-medium text-slate-900 hover:text-blue-600"
-                          >
-                            <span className="max-w-[155px] truncate">{room.name}</span>
-                            <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                          </button>
-                        ) : (
-                          <div className="flex items-center gap-1">
-                            <input
-                              autoFocus
-                              value={groupNameDraft}
-                              onChange={(e) => setGroupNameDraft(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") void handleSaveGroupName();
-                                if (e.key === "Escape") setEditingGroupName(false);
-                              }}
-                              className="w-36 rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs outline-none"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => void handleSaveGroupName()}
-                              className="flex h-6 w-6 items-center justify-center rounded-lg bg-slate-900 text-white"
-                            >
-                              <Check className="h-3 w-3" />
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
                     {/* Group Notice / Shared Brief */}
                     <div className="px-4 py-3">
                       <div className="mb-1 flex items-center justify-between">

@@ -69,14 +69,14 @@ const defaultDataDir = process.env.TEDCUB_DATA_DIR?.trim()
   : path.resolve(prototypeRoot, "../data");
 
 const port = Number(process.env.PORT || 3789);
-const softLimit = Number(process.env.ROLLOVER_SOFT_TOKEN_LIMIT || 12000);
+const softLimit = Number(process.env.ROLLOVER_SOFT_TOKEN_LIMIT || 60000);
 const windowTurns = Number(process.env.ROLLOVER_WINDOW_TURNS || 6);
 const sopHubDir = process.env.SOP_HUB_DIR?.trim() || null;
 const sopCoreDir = process.env.SOP_CORE_DIR?.trim() || null;
 
 const kernel = new SopKernel({
   dataDir: defaultDataDir,
-  rolloverSoftTokenLimit: Number.isFinite(softLimit) && softLimit > 0 ? softLimit : 12000,
+  rolloverSoftTokenLimit: Number.isFinite(softLimit) && softLimit > 0 ? softLimit : 60000,
   rolloverWindowTurns: Number.isFinite(windowTurns) && windowTurns > 0 ? windowTurns : 6,
   sopHubDir,
   sopCoreDir,

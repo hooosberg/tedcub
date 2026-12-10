@@ -327,6 +327,7 @@ export interface SquadTaskNode {
   name: string;
   role: string;
   task: string;
+  dependsOn?: string[];
   subRoomId?: string;
   status: SquadTaskNodeStatus;
   replySummary?: string;
@@ -411,11 +412,16 @@ export interface KernelConfig {
   vendorCoreDir?: string | null;
 }
 
+export type UsageSemantics = "per-step" | "turn-cumulative";
+
 export interface WorkingContext {
   room: VirtualRoom;
   persona: Persona;
   segmentId: string;
+  /** Byte-frozen static prefix for the active segment (preserves Prefix KV Cache across turns). */
   systemPrompt: string;
+  /** Per-turn mutable runtime tail (latest steps, recent LRU assets, live trails, dynamic SOP block). */
+  dynamicTurnContext?: string;
   windowMessages: ChatMessage[];
   matchedTrails: TrailEntry[];
   hardInhibitedTargets: string[];
@@ -595,6 +601,8 @@ export interface SquadDelegateSpec {
   bio?: string;
   task: string;
   avatar?: string;
+  /** Optional upstream member names/roles that must complete before this member runs (enables light DAG waves). */
+  dependsOn?: string[];
 }
 
 export interface SquadRemoveSpec {
@@ -627,6 +635,7 @@ export interface SquadMemberRunState {
   personaAvatar: string;
   role: string;
   task: string;
+  dependsOn?: string[];
   subRoomId?: string;
   status: SquadMemberRunStatus;
   liveText?: string;

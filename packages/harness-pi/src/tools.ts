@@ -173,9 +173,50 @@ const AskUserQuestionSchema = Type.Object({
   ),
 });
 
+export type ToolProfile = "chat" | "work" | "full";
+
 export interface NativeSopToolHooks {
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
+  /** Tool loading tier for Tedcub-owned harness runtimes ("chat" = 3 tools, "work" = 11 tools, "full" = 17 tools). Defaults to "full". */
+  profile?: ToolProfile;
+}
+
+const FULL_PROFILE_RE =
+  /(?:\bsop\b|trails?|避坑|冷却|抑制|封号|渠道|推广|发布|上架|提审|全库|跨房|审计|校验图|backprop|validate|channel|campaign|dataset|syndicat)/i;
+
+const WORK_PROFILE_RE =
+  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|写一个|改一下|read|write|edit|file|folder|code|script|build|render|debug|plan|project)/i;
+
+/**
+ * Classifies a turn into a 3-tier tool loading profile for Tedcub-owned runtimes (API / ZenGate / Ollama).
+ * Pure casual 1-on-1 chats drop ~82% of tool schema tokens ("chat": 3 tools vs 17 tools).
+ */
+export function resolveToolProfile(
+  userText: string,
+  room?: { kind?: string; parentGroupId?: string; assets?: unknown[]; runState?: { activeSopName?: string } } | null,
+  options?: { fastPath?: boolean; hasAttachments?: boolean },
+): ToolProfile {
+  const text = (userText || "").trim();
+  if (FULL_PROFILE_RE.test(text)) return "full";
+
+  const activeSop = (room?.runState?.activeSopName || "").trim();
+  if (activeSop && !/^(?:通用对话|通用协作|日常协作|general|default|freeform|tedcub)/i.test(activeSop)) {
+    return "full";
+  }
+
+  if (
+    options?.fastPath ||
+    options?.hasAttachments ||
+    room?.kind === "group" ||
+    Boolean(room?.parentGroupId) ||
+    (Array.isArray(room?.assets) && room.assets.length > 0) ||
+    WORK_PROFILE_RE.test(text)
+  ) {
+    return "work";
+  }
+
+  return "chat";
 }
 
 export function createNativeSopTools(
@@ -608,6 +649,26 @@ export function createNativeSopTools(
       };
     },
   };
+
+  const profile: ToolProfile = hooks?.profile || "full";
+  if (profile === "chat") {
+    return [askUserQuestionTool, searchChatHistory, updateSopState];
+  }
+  if (profile === "work") {
+    return [
+      updatePlanTool,
+      askUserQuestionTool,
+      readFileTool,
+      writeFileTool,
+      editFileTool,
+      listDirTool,
+      searchChatHistory,
+      getHotContextTool,
+      sopHubReadNode,
+      updateSopState,
+      registerLogicalAsset,
+    ];
+  }
 
   return [
     updatePlanTool,

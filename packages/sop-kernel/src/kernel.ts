@@ -23,7 +23,12 @@ import {
   summarizeSegmentTopic,
   type PersonaInitPayload,
 } from "./persona-init.js";
-import { buildWorkingContext, estimateTokens, shouldTriggerRollover } from "./rollover.js";
+import {
+  buildWorkingContext,
+  computeEffectiveWindowWatermark,
+  estimateTokens,
+  shouldTriggerRollover,
+} from "./rollover.js";
 import {
   formatMessagePreview,
   LocalSopStorage,
@@ -66,9 +71,54 @@ import type {
   TrashCharacterItem,
   UndoRewindResult,
   UpstreamCoreStatus,
+  UsageSemantics,
   VirtualRoom,
   WorkingContext,
 } from "./types.js";
+
+const MAX_ROOM_ASSETS_LRU = 12;
+
+export function isNoisyAssetPath(rawPath: string): boolean {
+  const norm = rawPath.replace(/\\/g, "/");
+  return (
+    norm.includes("/.gemini/antigravity/brain/") ||
+    norm.includes("/scratch/") ||
+    norm.includes("/.tedcub/") ||
+    norm.includes("/node_modules/") ||
+    norm.includes("/.git/") ||
+    norm.includes("/_tmp") ||
+    norm.includes("/tmp/") ||
+    norm.startsWith("/tmp/") ||
+    /\/(?:_?tmp|temp|cache|frames?)[-_/.]/i.test(norm) ||
+    /\.(?:tmp|part|crdownload|lock|log|pyc)$/i.test(norm) ||
+    /(?:^|\/)(?:frame|chunk|seg|L\d+)[_-]\d+\.(?:png|jpg|jpeg|webp|mp3|wav|pcm|mp4)$/i.test(norm)
+  );
+}
+
+function upsertRoomAssetLru(room: VirtualRoom, filePath: string, now: string): void {
+  if (isNoisyAssetPath(filePath)) return;
+  const existingIdx = room.assets.findIndex((a) => a.location === filePath);
+  if (existingIdx >= 0) {
+    const [existing] = room.assets.splice(existingIdx, 1);
+    existing.addedAt = now;
+    room.assets.push(existing);
+    return;
+  }
+  const kind: LogicalAsset["kind"] =
+    fs.existsSync(filePath) && fs.statSync(filePath).isDirectory() ? "folder" : "file";
+  room.assets.push({
+    id: makeId("asset"),
+    label: path.basename(filePath) || filePath,
+    location: filePath,
+    kind,
+    addedAt: now,
+  });
+  while (room.assets.length > MAX_ROOM_ASSETS_LRU) {
+    // Prefer evicting the oldest non-folder file first so project root folders stay anchored
+    const evictIdx = room.assets.findIndex((a) => a.kind !== "folder");
+    room.assets.splice(evictIdx >= 0 ? evictIdx : 0, 1);
+  }
+}
 
 const PLACEHOLDER_GOALS = new Set([
   "等待明确本轮协作主题",
@@ -2420,17 +2470,30 @@ export class SopKernel {
 
     const wsDir = this.config.sopHubDir;
     const subWorkspaces = [...this.discoverSubWorkspaces()];
+    const existingRoomForRouting = options?.roomId ? this.storage.loadRoom(options.roomId) : null;
+    const roomAssetDirs = new Set<string>();
+    let roomFocusAbs = "";
     if (options?.roomId) {
       const roomFocusDir = this.resolveDefaultWorkDir(options.roomId);
       const hubAbs = path.resolve(wsDir);
-      const focusAbs = path.resolve(roomFocusDir);
+      roomFocusAbs = path.resolve(roomFocusDir);
+      if (roomFocusAbs && roomFocusAbs !== hubAbs) {
+        roomAssetDirs.add(roomFocusAbs);
+      }
+      if (existingRoomForRouting?.assets) {
+        for (const a of existingRoomForRouting.assets) {
+          if (a.location && path.isAbsolute(a.location)) {
+            roomAssetDirs.add(path.resolve(a.location));
+          }
+        }
+      }
       if (
-        focusAbs !== hubAbs &&
-        !subWorkspaces.some((s) => path.resolve(s.dir) === focusAbs) &&
-        (fs.existsSync(path.join(focusAbs, "sop-workspace.yaml")) ||
-          fs.existsSync(path.join(focusAbs, "SOP.md")))
+        roomFocusAbs !== hubAbs &&
+        !subWorkspaces.some((s) => path.resolve(s.dir) === roomFocusAbs) &&
+        (fs.existsSync(path.join(roomFocusAbs, "sop-workspace.yaml")) ||
+          fs.existsSync(path.join(roomFocusAbs, "SOP.md")))
       ) {
-        subWorkspaces.push({ name: path.basename(focusAbs), dir: focusAbs });
+        subWorkspaces.push({ name: path.basename(roomFocusAbs), dir: roomFocusAbs });
       }
     }
 
@@ -2448,6 +2511,7 @@ export class SopKernel {
         ? parentRes.master.match_score || 0
         : 0;
     let bestScore = parentScore;
+    const queryLower = query.toLowerCase();
 
     for (const item of subResults) {
       const r = item.res;
@@ -2465,9 +2529,30 @@ export class SopKernel {
         const definedLocallyInSub =
           Boolean(masterSrc) &&
           (masterSrc === subDirAbs || masterSrc.startsWith(subDirAbs + path.sep));
-        // Only prefer a child sub-workspace when it scores strictly higher,
-        // OR ties using a Master SOP physically defined inside that child sub-workspace
-        // (never steal a parent-inherited Master SOP on a tie!).
+
+        // Domain isolation guard: prevent an unrelated sibling sub-workspace (e.g. promo/seeding)
+        // from hijacking a room whose active assets belong to a different domain (e.g. video studio).
+        const roomHasDomainAnchor = roomAssetDirs.size > 0;
+        const subOverlapsRoom = Array.from(roomAssetDirs).some((d) => {
+          const dAbs = safeRealpath(d);
+          return (
+            dAbs === subDirAbs ||
+            dAbs.startsWith(subDirAbs + path.sep) ||
+            subDirAbs.startsWith(dAbs + path.sep)
+          );
+        });
+        const subNameLower = item.sub.name.toLowerCase();
+        const subExplicitlyMentioned =
+          subNameLower.length >= 3 && queryLower.includes(subNameLower);
+        const isUnrelatedSiblingSub =
+          roomHasDomainAnchor && !subOverlapsRoom && !subExplicitlyMentioned;
+
+        // If this sub-workspace belongs to an unrelated sibling domain, require a much stronger
+        // score (>= 6) and NEVER let it steal from a matched parent hub SOP on tie/weak score.
+        if (isUnrelatedSiblingSub && (sc < 6 || (parentScore >= 3 && sc <= parentScore + 2))) {
+          continue;
+        }
+
         if (sc >= 3 && (sc > bestScore || (sc === bestScore && definedLocallyInSub && !matchedFromSub))) {
           actRes = r;
           bestScore = sc;
@@ -3096,6 +3181,10 @@ export class SopKernel {
       outputTokens?: number;
       /** Real model-reported prefix KV cache read token count */
       cacheReadTokens?: number;
+      /** Provider usage semantics: "per-step" (Model API) vs "turn-cumulative" (external black-box CLI). */
+      usageSemantics?: UsageSemantics;
+      /** Number of tool calls executed inside this turn (used to normalize cumulative black-box traffic). */
+      toolCount?: number;
       /** Raw absolute paths / scripts touched during this turn for Post-Turn Action Harvester */
       harvestedPaths?: string[];
       /** Structured raw tool calls captured before UI truncation */
@@ -3147,29 +3236,30 @@ export class SopKernel {
     activeSeg.messageCount += 1;
     activeSeg.estimatedTokens += tokens;
 
-    // Calibrate segment watermark using Math.max(estimatedBubbleTokens, realInputTokens):
-    // - Only discount normal Turn-1 static CLI schema overhead (~15k-22k) when softLimit <= 24k & Turn-1 inputTokens <= 26k.
-    // - Never discount large tool loops (>= 26k) or user-configured larger soft limits (> 24k), so 72k / 160k always roll over!
-    if (
-      typeof options?.inputTokens === "number" &&
-      Number.isFinite(options.inputTokens) &&
-      options.inputTokens > 0
-    ) {
-      if (activeSeg.baselineInputTokens === undefined) {
-        activeSeg.baselineInputTokens =
-          this.config.rolloverSoftTokenLimit <= 24_000 && options.inputTokens <= 26_000
-            ? options.inputTokens
-            : 0;
+    // Universal black-box context watermark calibration:
+    // Normalizes cumulative multi-tool traffic ("turn-cumulative" for external CLIs) into an
+    // estimated instantaneous window watermark so Turn 1 never false-triggers rollover, while
+    // preserving exact per-step watermarks ("per-step") for direct Model APIs.
+    const hasUsageSignal =
+      (typeof options?.inputTokens === "number" && Number.isFinite(options.inputTokens) && options.inputTokens > 0) ||
+      (typeof options?.cacheReadTokens === "number" &&
+        Number.isFinite(options.cacheReadTokens) &&
+        options.cacheReadTokens > 0);
+    if (hasUsageSignal) {
+      const effectiveToolCount =
+        typeof options?.toolCount === "number" && options.toolCount >= 0
+          ? options.toolCount
+          : Math.max(options?.rawToolCalls?.length || 0, options?.toolCalls?.length || 0);
+      const effectiveWindow = computeEffectiveWindowWatermark({
+        inputTokens: options?.inputTokens,
+        cacheReadTokens: options?.cacheReadTokens,
+        outputTokens: options?.outputTokens,
+        toolCount: effectiveToolCount,
+        usageSemantics: options?.usageSemantics,
+      });
+      if (effectiveWindow > 0) {
+        activeSeg.estimatedTokens = Math.max(activeSeg.estimatedTokens, effectiveWindow);
       }
-      const realWatermark =
-        options.inputTokens >= 64_000
-          ? Math.round(options.inputTokens + (options.outputTokens || 0))
-          : Math.max(
-              0,
-              Math.round(options.inputTokens - (activeSeg.baselineInputTokens || 0)) +
-                Math.round(options.outputTokens || 0),
-            );
-      activeSeg.estimatedTokens = Math.max(activeSeg.estimatedTokens, realWatermark);
     }
 
     // Post-Turn Action Harvester: persist harvested file/script paths (from harvestedPaths + rawToolCalls)
@@ -3198,23 +3288,7 @@ export class SopKernel {
             partnerName: persona.name,
             topic,
           });
-          if (
-            !p.includes("/.gemini/antigravity/brain/") &&
-            !p.includes("/scratch/") &&
-            !p.includes("/.tedcub/") &&
-            !p.includes("/node_modules/") &&
-            !room.assets.some((a) => a.location === p)
-          ) {
-            const kind: LogicalAsset["kind"] =
-              fs.existsSync(p) && fs.statSync(p).isDirectory() ? "folder" : "file";
-            room.assets.push({
-              id: makeId("asset"),
-              label: path.basename(p) || p,
-              location: p,
-              kind,
-              addedAt: now,
-            });
-          }
+          upsertRoomAssetLru(room, p, now);
         }
       }
     }

@@ -37,12 +37,27 @@ function getBaseName(p: string): string {
 
 export function isLikelyLocalFilePath(raw: string): boolean {
   const s = raw.trim();
-  if (!s || s.length > 360) return false;
+  if (!s || /[\r\n]/.test(s)) return false;
   if (/^https?:\/\//i.test(s) || /^mailto:/i.test(s)) return false;
-  if (s.startsWith("file://")) return true;
-  if (s.startsWith("/api/uploads/")) return true;
-  if (s.startsWith("~/") || s.startsWith("/Users/") || s.startsWith("/tmp/") || s.startsWith("/private/tmp/") || s.startsWith("/var/")) {
-    const ext = getExt(s);
+  if (s.startsWith("file://")) return s.length <= 2048;
+  let decoded = s;
+  if (s.includes("%")) {
+    try {
+      decoded = decodeURIComponent(s);
+    } catch {
+      decoded = s;
+    }
+  }
+  if (decoded.length > 1024) return false;
+  if (decoded.startsWith("/api/uploads/")) return true;
+  if (
+    decoded.startsWith("~/") ||
+    decoded.startsWith("/Users/") ||
+    decoded.startsWith("/tmp/") ||
+    decoded.startsWith("/private/tmp/") ||
+    decoded.startsWith("/var/")
+  ) {
+    const ext = getExt(decoded);
     return Boolean(ext && KNOWN_FILE_EXTS.has(ext));
   }
   return false;

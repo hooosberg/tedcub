@@ -138,6 +138,90 @@ function normalizePersonBaseName(name: string): string {
   return name.split(/\s*[·•｜|—–-]\s*/)[0]?.trim().toLowerCase() || name.trim().toLowerCase();
 }
 
+const INCOMPLETE_BACKGROUND_RE =
+  /(?:目前正在(?:并行|后台)?(?:渲染|合成|构建|导出|跑)|正在(?:后台|并行)(?:渲染|合成|构建|导出)|等(?:渲染|合成|导出|出图)完成后(?:我|再|立刻)|稍等片刻.{0,12}(?:出图|完成|汇报)|still\s+(?:rendering|running\s+in\s+background)|will\s+report\s+once\s+(?:finished|done|rendered))/i;
+
+const FINAL_COMPLETION_RE =
+  /(?:全部(?:渲染|合成|混剪|导出|校验|跑通|落盘)完毕|已(?:完整)?(?:输出|生成|落盘)到|全部绿灯|转场抽检也过了|all\s+renders?\s+(?:complete|finished|verified))/i;
+
+/**
+ * Completion-integrity guard: detects when a spoke replies "currently rendering in background,
+ * will report once done" without actually having completed & verified the artifact on disk.
+ */
+export function detectIncompleteWorkClaim(reply: string): string | null {
+  const clean = (reply || "").trim();
+  if (!clean) return null;
+  // Inspect the concluding portion (last 420 chars) where status claims appear
+  const tail = clean.slice(-420);
+  if (INCOMPLETE_BACKGROUND_RE.test(tail) && !FINAL_COMPLETION_RE.test(tail)) {
+    return "检测到后台任务未完全落地声明，需核验磁盘产物";
+  }
+  return null;
+}
+
+/**
+ * Lightweight DAG wave scheduler:
+ * - If NO member declares `dependsOn`, returns the single next pending member (100% backward-compatible sequential mode).
+ * - If ANY member declares `dependsOn`, returns ALL pending members whose dependencies are already `done`/`skipped`
+ *   so independent spokes (e.g. audio + visual assets) run concurrently in one wave.
+ */
+export function resolveReadyMemberWave(
+  members: SquadMemberRunState[],
+  startIndex: number,
+): number[] {
+  const hasAnyDeps = members.some(
+    (m) => Array.isArray(m.dependsOn) && m.dependsOn.some((d) => Boolean(d && d.trim())),
+  );
+  if (!hasAnyDeps) {
+    for (let i = Math.max(0, startIndex); i < members.length; i += 1) {
+      const st = members[i]?.status;
+      if (st !== "done" && st !== "skipped") {
+        return [i];
+      }
+    }
+    return [];
+  }
+
+  const isDepSatisfied = (depRaw: string): boolean => {
+    const dep = depRaw.trim().toLowerCase();
+    if (!dep) return true;
+    const depBase = normalizePersonBaseName(depRaw);
+    const matched = members.find((m) => {
+      const n1 = (m.personaName || "").trim().toLowerCase();
+      const n2 = (m.specName || "").trim().toLowerCase();
+      const r1 = (m.role || "").trim().toLowerCase();
+      const b1 = normalizePersonBaseName(m.personaName || m.specName || "");
+      return (
+        n1 === dep ||
+        n2 === dep ||
+        r1 === dep ||
+        (depBase.length >= 2 && (b1 === depBase || n1.includes(depBase) || r1.includes(depBase)))
+      );
+    });
+    // If dependency name doesn't match any member in this plan, don't deadlock — treat as satisfied
+    if (!matched) return true;
+    return matched.status === "done" || matched.status === "skipped";
+  };
+
+  const ready: number[] = [];
+  for (let i = Math.max(0, startIndex); i < members.length; i += 1) {
+    const m = members[i];
+    if (!m || m.status === "done" || m.status === "skipped") continue;
+    const deps = Array.isArray(m.dependsOn) ? m.dependsOn : [];
+    if (deps.every(isDepSatisfied)) {
+      ready.push(i);
+    }
+  }
+  // Deadlock fallback (e.g. cyclic dependsOn): pick the first pending member cleanly
+  if (ready.length === 0) {
+    for (let i = Math.max(0, startIndex); i < members.length; i += 1) {
+      const st = members[i]?.status;
+      if (st !== "done" && st !== "skipped") return [i];
+    }
+  }
+  return ready;
+}
+
 function summarizeReplyExcerpt(raw: string, maxLen = 180): string {
   const cleaned = raw
     .replace(/```[\s\S]*?```/g, "")
@@ -1215,6 +1299,7 @@ export class SquadPipelineRunner {
       personaAvatar: d.avatar || createRandomPixelAvatar(d.name),
       role: d.role,
       task: d.task,
+      ...(Array.isArray(d.dependsOn) && d.dependsOn.length > 0 ? { dependsOn: d.dependsOn } : {}),
       status: "pending",
     }));
 
@@ -1797,14 +1882,19 @@ export class SquadPipelineRunner {
         record.pausedSubRoomId = undefined;
         record.pausedMemberName = undefined;
 
-        for (let i = params.startIndex; i < totalMembers; i += 1) {
+        const runOneMemberAt = async (
+          i: number,
+        ): Promise<{ halted: boolean; resultRecord?: SquadDispatchRunRecord }> => {
           if (isStopped()) {
-            return markPausedAt(i, ctrl.stopSource || "group", ctrl.stoppedRoomId || undefined);
+            return {
+              halted: true,
+              resultRecord: markPausedAt(i, ctrl.stopSource || "group", ctrl.stoppedRoomId || undefined),
+            };
           }
 
           const mState = record.members[i];
           if (mState.status === "done" || mState.status === "skipped") {
-            continue;
+            return { halted: false };
           }
 
           const latestPersonas = this.deps.kernel.listPersonas();
@@ -1815,10 +1905,6 @@ export class SquadPipelineRunner {
           let subRoomId =
             mState.subRoomId || (p ? memberRoomsMap[p.id]?.id : undefined);
 
-          // If the member's direct sub-room was previously hidden/archived from the outer sidebar
-          // (or missing), reactivate it under this active group before dispatching so
-          // `engine.isRoomStillEligibleForTurn()` never aborts the handoff in a stuck loop.
-          // Because `parentGroupId === groupRoom.id`, the outer chat sidebar still stays clean.
           if (p) {
             const existingSub = subRoomId ? this.deps.kernel.getRoom(subRoomId) : undefined;
             if (!existingSub || existingSub.archived) {
@@ -1852,7 +1938,7 @@ export class SquadPipelineRunner {
             record.updatedAt = Date.now();
             this.emitLiveFlow(groupRoom.id, null);
             this.persistAndBroadcast(record);
-            return record;
+            return { halted: true, resultRecord: record };
           }
 
           this.bindSubRoom(ctrl, subRoomId);
@@ -1941,7 +2027,7 @@ export class SquadPipelineRunner {
               ? leadRoom.runState.lastDecision.trim()
               : "";
           const inheritedAssetLines = Array.from(inheritedAssetMap.entries())
-            .slice(0, 8)
+            .slice(-8)
             .map(([loc, label]) => `  - ${label}: ${loc}`);
 
           const subPrompt = isEn
@@ -1954,7 +2040,7 @@ export class SquadPipelineRunner {
                 ...(inheritedAssetLines.length > 0
                   ? ["Inherited absolute file/folder paths (access directly without scanning disk):", ...inheritedAssetLines]
                   : []),
-                "Reply naturally in first person as yourself in the team chat (start with a brief nod like 'On it' or straight to your findings, 3-6 crisp actionable points).",
+                "Delivery contract (save output tokens): Complete and verify all disk outputs BEFORE replying (never claim done while a render/build is still running). Reply concisely (< 120 words, no filler greetings or restating background) with 3 bullets: (1) Exact file paths produced, (2) Verification result, (3) Blockers/risks if any.",
               ].join("\n")
             : [
                 `[主线派单 · ${record.projectTitle}]`,
@@ -1965,7 +2051,7 @@ export class SquadPipelineRunner {
                 ...(inheritedAssetLines.length > 0
                   ? ["主线已定位文件/目录绝对路径（可直接访问，严禁再全盘 find）：", ...inheritedAssetLines]
                   : []),
-                "请以你自己的身份直接在群里自然发言汇报（先简短接话再给出 3～6 条清晰可落地的要点，说大白话、别堆术语）。",
+                "【极简结构化交付单（严控输出长度、禁止口头假完工）】请务必等命令/渲染真正执行完并核验落盘后再回复；回复控制在 200 字以内，省去客套寒暄与重复背景，只给 3 项硬结果：1）产出文件绝对路径；2）实测校验结果；3）未完成项或风险（无则写无）。由群主控统一向用户做通俗汇总。",
               ].join("\n");
 
           let accumulated = "";
@@ -2115,13 +2201,15 @@ export class SquadPipelineRunner {
               record.updatedAt = Date.now();
               this.emitLiveFlow(groupRoom.id, null);
               this.persistAndBroadcast(record);
-              return record;
+              return { halted: true, resultRecord: record };
             }
             stepAborted = true;
           } finally {
             this.deps.activeTurnHub.markRunSettled(run);
-            ctrl.activeBackendRoomId = null;
-            ctrl.activeBackendRunId = null;
+            if (ctrl.activeBackendRunId === run.runId) {
+              ctrl.activeBackendRoomId = null;
+              ctrl.activeBackendRunId = null;
+            }
           }
 
           if (stepAborted || isStopped() || run.abortController.signal.aborted) {
@@ -2152,22 +2240,20 @@ export class SquadPipelineRunner {
               record.updatedAt = Date.now();
               this.emitLiveFlow(groupRoom.id, null);
               this.persistAndBroadcast(record);
-              return record;
+              return { halted: true, resultRecord: record };
             }
-            return markPausedAt(
-              i,
-              ctrl.stopSource || "member",
-              ctrl.stoppedRoomId || subRoomId,
-            );
+            return {
+              halted: true,
+              resultRecord: markPausedAt(i, ctrl.stopSource || "member", ctrl.stoppedRoomId || subRoomId),
+            };
           }
 
           const cleanReply = (finalReply || accumulated || "").trim();
           if (!receivedDone && !cleanReply) {
-            return markPausedAt(
-              i,
-              ctrl.stopSource || "member",
-              ctrl.stoppedRoomId || subRoomId,
-            );
+            return {
+              halted: true,
+              resultRecord: markPausedAt(i, ctrl.stopSource || "member", ctrl.stoppedRoomId || subRoomId),
+            };
           }
 
           // Strict Completion Gate: a timed-out or failed spoke turn MUST NEVER be marked `done`
@@ -2224,18 +2310,24 @@ export class SquadPipelineRunner {
               groupRoomId: groupRoom.id,
               room: groupRoom,
             });
-            return record;
+            return { halted: true, resultRecord: record };
           }
 
+          // Completion-integrity check: flag background-running claims so Lead/user never misreads as verified done
+          const incompleteClaimWarning = detectIncompleteWorkClaim(cleanReply);
+          const annotatedReply = incompleteClaimWarning
+            ? `${cleanReply}\n\n⚠️ ${incompleteClaimWarning}`
+            : cleanReply;
+
           const excerpt = summarizeReplyExcerpt(
-            cleanReply || (isEn ? "Completed task" : "已完成分工"),
+            annotatedReply || (isEn ? "Completed task" : "已完成分工"),
           );
 
-          if (cleanReply) {
+          if (annotatedReply) {
             const mirrorRes = this.mirrorMemberReplyToGroupIfMissing(
               groupRoom.id,
               p.id,
-              cleanReply,
+              annotatedReply,
               {
                 kind: "normal",
                 squadMemberTask: mState.task,
@@ -2249,8 +2341,6 @@ export class SquadPipelineRunner {
             }
           }
 
-          // If the spoke explicitly asked the user an interactive question (`ask_question`),
-          // pause cleanly at this node so the user can answer right in the main group stream!
           if (stepInteractivePrompt) {
             record.members[i] = {
               ...record.members[i],
@@ -2259,7 +2349,7 @@ export class SquadPipelineRunner {
               error: undefined,
               statusReason: isEn ? "Waiting for your confirmation" : "等待你在群内确认后继续",
               replyExcerpt: excerpt,
-              fullReply: cleanReply,
+              fullReply: annotatedReply,
               completedAt: Date.now(),
             };
             record.phase = "paused";
@@ -2281,7 +2371,7 @@ export class SquadPipelineRunner {
               groupRoomId: groupRoom.id,
               room: groupRoom,
             });
-            return record;
+            return { halted: true, resultRecord: record };
           }
 
           record.members[i] = {
@@ -2289,9 +2379,9 @@ export class SquadPipelineRunner {
             status: "done",
             liveText: undefined,
             error: undefined,
-            statusReason: undefined,
+            statusReason: incompleteClaimWarning || undefined,
             replyExcerpt: excerpt,
-            fullReply: cleanReply,
+            fullReply: annotatedReply,
             completedAt: Date.now(),
           };
           record.updatedAt = Date.now();
@@ -2302,6 +2392,26 @@ export class SquadPipelineRunner {
             groupRoomId: groupRoom.id,
             room: groupRoom,
           });
+          return { halted: false };
+        };
+
+        // Lightweight DAG wave loop: runs independent members concurrently when `dependsOn` is declared,
+        // and degrades 100% identically to sequential order when no `dependsOn` is declared.
+        while (true) {
+          const wave = resolveReadyMemberWave(record.members, params.startIndex);
+          if (wave.length === 0) break;
+          if (wave.length === 1) {
+            const outcome = await runOneMemberAt(wave[0]);
+            if (outcome.halted) {
+              return outcome.resultRecord || record;
+            }
+          } else {
+            const outcomes = await Promise.all(wave.map((idx) => runOneMemberAt(idx)));
+            const halted = outcomes.find((o) => o.halted);
+            if (halted) {
+              return halted.resultRecord || record;
+            }
+          }
         }
       }
 
