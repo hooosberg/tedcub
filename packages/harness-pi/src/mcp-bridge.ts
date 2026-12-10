@@ -1,4 +1,5 @@
 import { buildRecentChatsSummary, type SopKernel, type TrailSign } from "@chat-sop/sop-kernel";
+import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
 
 export interface McpJsonRpcRequest {
   jsonrpc?: string;
@@ -174,6 +175,59 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
       required: ["runId"],
     },
   },
+  {
+    name: "tedcub_schedule",
+    description:
+      "On-demand persistent local scheduler (one-shot, interval, or 5-field local cron; survives restarts). Choose `mode` deliberately: use `mode=\"notify\"` for reminders/memos/notifications (zero LLM cost at trigger time), or `mode=\"execute\"` to wake up the assigned AI partner to perform work.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["create", "list", "pause", "resume", "update", "delete"],
+          description: "Operation to perform (default: list)",
+        },
+        taskId: { type: "string", description: "Target task id (required for pause/resume/update/delete)" },
+        title: { type: "string", description: "Short human-readable title" },
+        mode: {
+          type: "string",
+          enum: ["notify", "execute"],
+          description:
+            "notify = lightweight reminder/memo notification only (no AI wake-up, 0 token cost); execute = wake up the assigned AI partner to execute the task",
+        },
+        prompt: {
+          type: "string",
+          description: "Reminder text (for notify) or instruction sent to AI when triggered (for execute). Required for create.",
+        },
+        kind: {
+          type: "string",
+          enum: ["once", "interval", "cron"],
+          description: "Schedule type: once (delaySeconds or runAt), interval (intervalSeconds), or cron (cronExpr)",
+        },
+        delaySeconds: {
+          type: "number",
+          description: "For once: seconds from now (e.g. 300 for 5 minutes later; preferred for relative delays)",
+        },
+        runAt: {
+          type: "string",
+          description: "For once: explicit ISO timestamp with timezone offset (e.g. 2026-12-12T09:00:00+08:00)",
+        },
+        intervalSeconds: {
+          type: "number",
+          description: "For interval: repeat every N seconds (minimum 10)",
+        },
+        cronExpr: {
+          type: "string",
+          description: "For cron: 5-field local-time cron expression (e.g. '0 9 * * *' for daily 09:00)",
+        },
+        maxRuns: { type: "number", description: "Optional max executions before auto-completing" },
+        roomId: { type: "string", description: "Optional target room ID (defaults to active room)" },
+        personaId: { type: "string", description: "Optional assigned persona ID (defaults to active speaking partner)" },
+        allRooms: { type: "boolean", description: "For list: set true to list tasks across all rooms" },
+      },
+      required: ["action"],
+    },
+  },
 ];
 
 function jsonRpcResult(id: string | number | null | undefined, result: unknown): McpHttpResult {
@@ -235,7 +289,7 @@ function resolveRoomId(kernel: SopKernel, explicitRoomId?: unknown, headerRoomId
 export function handleTedcubMcpRequest(
   kernel: SopKernel,
   payload: unknown,
-  context?: { defaultRoomId?: string },
+  context?: { defaultRoomId?: string; defaultPersonaId?: string },
 ): McpHttpResult {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return jsonRpcError(null, -32600, "Invalid JSON-RPC request object");
@@ -498,6 +552,17 @@ export function handleTedcubMcpRequest(
             return jsonRpcResult(req.id, toolErr(res.error || "run.yaml update failed"));
           }
           return jsonRpcResult(req.id, toolOk(JSON.stringify(res, null, 2)));
+        }
+
+        case "tedcub_schedule":
+        case "schedule_task": {
+          const res = executeTedcubScheduleTool(
+            kernel,
+            context?.defaultRoomId,
+            args as TedcubScheduleParams,
+            context?.defaultPersonaId,
+          );
+          return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
         }
 
         default:

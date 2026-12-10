@@ -71,6 +71,7 @@ export interface RoomTurnStatusEvent {
   type: "turn_status";
   roomId: string;
   runId: string;
+  source?: "chat" | "schedule";
   status: RoomTurnGlobalStatus;
   startedAt?: number;
   room?: VirtualRoom;
@@ -84,6 +85,7 @@ export type GlobalTurnStatusSubscriber = (ev: RoomTurnStatusEvent) => void;
 
 export interface ActiveTurnRun {
   kind: "chat" | "group_review";
+  source?: "chat" | "schedule";
   runId: string;
   roomId: string | null;
   startedAt: number;
@@ -148,6 +150,7 @@ export class ActiveTurnHub {
     model?: string,
     options?: {
       kind?: "chat" | "group_review";
+      source?: "chat" | "schedule";
       runId?: string;
       initialReview?: ActiveGroupReviewState;
     },
@@ -174,6 +177,7 @@ export class ActiveTurnHub {
 
     const run: ActiveTurnRun = {
       kind: options?.kind ?? "chat",
+      ...(options?.source ? { source: options.source } : {}),
       runId: requestedRunId,
       roomId: null,
       startedAt: Date.now(),
@@ -414,6 +418,7 @@ export class ActiveTurnHub {
             type: "turn_status",
             roomId: rid,
             runId: run.runId,
+            ...(run.source ? { source: run.source } : {}),
             status: "completed",
             room: ev.result.room,
             ...(ev.result.interactivePrompt || run.interactivePrompt

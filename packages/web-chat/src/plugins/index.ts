@@ -7,6 +7,7 @@
 export type UiPluginId =
   | "artifact-preview"
   | "squad-board"
+  | "scheduler"
   | "pi-capabilities"
   | "persona-mention";
 
@@ -34,6 +35,19 @@ export const BUILTIN_UI_PLUGINS: UiPluginDescriptor[] = [
       "Decoupled multi-agent squad plugin: drafts delegation plans, spawns group workspaces, and visualizes task flow and member memory in the right sidebar.",
     descriptionZh:
       "零底层耦合的浅层分线协作插件（可随时关闭卸载）：支持主控角色一键拟定分线班子派单卡、自动拉群注入共享简报，并在右侧栏以单向像素拓扑图透视总主线、分线派单/回执与各角色记忆。",
+    defaultEnabled: true,
+  },
+  {
+    id: "scheduler",
+    name: "Scheduled Tasks & Timers",
+    nameZh: "定时任务与闹钟",
+    version: "1.0.0",
+    layer: "ui-layer",
+    category: "preview",
+    description:
+      "Persistent local timer & cron plugin (once, interval, 5-field cron): created autonomously by AI via `tedcub_schedule`, with a minimal right-pane viewer for notifications, executions, and deletion.",
+    descriptionZh:
+      "跨重启持久化的轻量定时插件（单次定时、间隔循环、Cron）：由 AI 通过 `tedcub_schedule` 自动创建，右侧栏提供定时通知/定时执行的极简查看与删除。",
     defaultEnabled: true,
   },
   {
@@ -72,6 +86,7 @@ export function loadUiPluginStates(): UiPluginStateMap {
   const defaults: UiPluginStateMap = {
     "artifact-preview": true,
     "squad-board": true,
+    scheduler: true,
     "pi-capabilities": true,
     "persona-mention": true,
   };
@@ -88,6 +103,10 @@ export function loadUiPluginStates(): UiPluginStateMap {
         typeof parsed["squad-board"] === "boolean"
           ? parsed["squad-board"]
           : defaults["squad-board"],
+      scheduler:
+        typeof parsed.scheduler === "boolean"
+          ? parsed.scheduler
+          : defaults.scheduler,
       "pi-capabilities":
         typeof parsed["pi-capabilities"] === "boolean"
           ? parsed["pi-capabilities"]

@@ -1,6 +1,12 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { translate, type AppLanguage, type I18nKey } from "./i18n";
 import { shellBridge } from "./shell-bridge";
+import {
+  DEFAULT_SOUND_PREFERENCES,
+  initSoundEngineUnlock,
+  normalizeSoundPreferences,
+  type SoundPreferences,
+} from "./audio";
 
 export type AppThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
@@ -11,6 +17,7 @@ const LEGACY_PREFERENCES_STORAGE_KEY = "tedcub_app_preferences_v1";
 interface PersistedPreferences {
   theme: AppThemeMode;
   language: AppLanguage;
+  sound: SoundPreferences;
 }
 
 function isNativeMacShell(): boolean {
@@ -51,7 +58,8 @@ export function loadAppPreferences(): PersistedPreferences {
         parsed.language === "zh-CN" || parsed.language === "en"
           ? parsed.language
           : detectDefaultLanguage();
-      return { theme, language };
+      const sound = normalizeSoundPreferences(parsed.sound);
+      return { theme, language, sound };
     }
 
     // One-time migration from v1 (where default theme was hardcoded to "light"):
@@ -63,14 +71,22 @@ export function loadAppPreferences(): PersistedPreferences {
         parsed.language === "zh-CN" || parsed.language === "en"
           ? parsed.language
           : detectDefaultLanguage();
-      const migrated: PersistedPreferences = { theme: "system", language };
+      const migrated: PersistedPreferences = {
+        theme: "system",
+        language,
+        sound: DEFAULT_SOUND_PREFERENCES,
+      };
       saveAppPreferences(migrated);
       return migrated;
     }
   } catch {
     // ignore storage errors
   }
-  return { theme: "system", language: detectDefaultLanguage() };
+  return {
+    theme: "system",
+    language: detectDefaultLanguage(),
+    sound: DEFAULT_SOUND_PREFERENCES,
+  };
 }
 
 function saveAppPreferences(prefs: PersistedPreferences): void {
@@ -101,8 +117,10 @@ interface AppPreferencesContextValue {
   theme: AppThemeMode;
   resolvedTheme: ResolvedTheme;
   language: AppLanguage;
+  sound: SoundPreferences;
   setTheme: (theme: AppThemeMode) => void;
   setLanguage: (lang: AppLanguage) => void;
+  updateSound: (patch: Partial<SoundPreferences>) => void;
   t: (key: I18nKey) => string;
 }
 
@@ -111,6 +129,10 @@ const AppPreferencesContext = createContext<AppPreferencesContextValue | null>(n
 export function AppPreferencesProvider({ children }: { children: React.ReactNode }) {
   const [prefs, setPrefs] = useState<PersistedPreferences>(() => loadAppPreferences());
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme());
+
+  useEffect(() => {
+    initSoundEngineUnlock();
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -183,6 +205,17 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     });
   }, []);
 
+  const updateSound = useCallback((patch: Partial<SoundPreferences>) => {
+    setPrefs((prev) => {
+      const next = {
+        ...prev,
+        sound: normalizeSoundPreferences({ ...prev.sound, ...patch }),
+      };
+      saveAppPreferences(next);
+      return next;
+    });
+  }, []);
+
   const t = useCallback((key: I18nKey) => translate(prefs.language, key), [prefs.language]);
 
   const value = useMemo<AppPreferencesContextValue>(
@@ -190,11 +223,13 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       theme: prefs.theme,
       resolvedTheme,
       language: prefs.language,
+      sound: prefs.sound,
       setTheme,
       setLanguage,
+      updateSound,
       t,
     }),
-    [prefs.theme, prefs.language, resolvedTheme, setTheme, setLanguage, t],
+    [prefs.theme, prefs.language, prefs.sound, resolvedTheme, setTheme, setLanguage, updateSound, t],
   );
 
   return (
@@ -209,8 +244,10 @@ export function useAppPreferences(): AppPreferencesContextValue {
       theme: "system",
       resolvedTheme: getSystemTheme(),
       language: "zh-CN",
+      sound: DEFAULT_SOUND_PREFERENCES,
       setTheme: () => {},
       setLanguage: () => {},
+      updateSound: () => {},
       t: (key) => translate("zh-CN", key),
     };
   }

@@ -65,6 +65,10 @@ const RIGHT_PANE_RECENT_STORAGE_KEY = "tedcub_right_pane_recent_v1";
 const MAX_RECENT_ITEMS = 12;
 
 export function inferTabTitle(targetPath: string, label?: string): string {
+  if (/^data:image\//i.test(targetPath.trim())) {
+    const cleanLabel = label?.trim();
+    return cleanLabel && !/^data:image\//i.test(cleanLabel) ? cleanLabel : "Image";
+  }
   const pickBase = (raw: string): string => {
     const clean = raw.trim().split(/[?#]/)[0].replace(/\/+$/, "");
     const base = clean.split("/").pop() || clean;

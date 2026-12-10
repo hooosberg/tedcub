@@ -18,6 +18,8 @@ import type {
   PagedDatasetResult,
   PagedTrashResult,
   Persona,
+  ScheduledTask,
+  ScheduledTaskStatus,
   SquadDispatchRunRecord,
   TrailEntry,
   TrailSign,
@@ -71,6 +73,8 @@ export function formatMessagePreview(
     const first = msg.attachments[0];
     if (first.kind === "image") {
       body = msg.attachments.length > 1 ? `[图片] ×${msg.attachments.length}` : "[图片]";
+    } else if (first.kind === "folder") {
+      body = `[文件夹] ${first.name}`;
     } else {
       body = `[文件] ${first.name}`;
     }
@@ -259,6 +263,20 @@ export class LocalSopStorage {
         ON squad_runs(group_room_id, updated_at DESC);
       CREATE INDEX IF NOT EXISTS idx_squad_runs_updated
         ON squad_runs(updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS scheduled_tasks (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        next_run_ts INTEGER,
+        task_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_due
+        ON scheduled_tasks(status, next_run_ts);
+      CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_room
+        ON scheduled_tasks(room_id, updated_at DESC);
     `);
 
     this.ensurePersonasColumns();
@@ -1897,5 +1915,112 @@ export class LocalSopStorage {
     // Fallback scan for member sub-room match in recent runs
     const recent = this.listSquadRuns(40);
     return recent.find((r) => r.members.some((m) => m.subRoomId === roomId)) || null;
+  }
+
+  // ==================== Scheduled Tasks (Persistent Local Timers & Cron) ====================
+
+  saveScheduledTask(task: ScheduledTask): void {
+    const nextRunTs =
+      task.nextRunAt && Number.isFinite(Date.parse(task.nextRunAt))
+        ? Date.parse(task.nextRunAt)
+        : null;
+    this.db
+      .prepare(
+        `INSERT INTO scheduled_tasks (id, room_id, status, next_run_ts, task_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           room_id = excluded.room_id,
+           status = excluded.status,
+           next_run_ts = excluded.next_run_ts,
+           task_json = excluded.task_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        task.id,
+        task.roomId,
+        task.status,
+        nextRunTs,
+        JSON.stringify(task),
+        task.createdAt,
+        task.updatedAt,
+      );
+  }
+
+  private normalizeScheduledTask(raw: ScheduledTask | null): ScheduledTask | null {
+    if (!raw || typeof raw.id !== "string") return null;
+    return {
+      ...raw,
+      mode: raw.mode === "notify" ? "notify" : "execute",
+    };
+  }
+
+  loadScheduledTask(id: string): ScheduledTask | null {
+    const row = this.db
+      .prepare("SELECT task_json FROM scheduled_tasks WHERE id = ? LIMIT 1")
+      .get(id) as { task_json?: string } | undefined;
+    return this.normalizeScheduledTask(safeParseJson<ScheduledTask | null>(row?.task_json, null));
+  }
+
+  listScheduledTasks(filter?: { roomId?: string; status?: ScheduledTaskStatus }): ScheduledTask[] {
+    const clauses: string[] = [];
+    const args: Array<string> = [];
+    if (filter?.roomId) {
+      clauses.push("room_id = ?");
+      args.push(filter.roomId);
+    }
+    if (filter?.status) {
+      clauses.push("status = ?");
+      args.push(filter.status);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const rows = this.db
+      .prepare(
+        `SELECT task_json FROM scheduled_tasks ${where} ORDER BY COALESCE(next_run_ts, 9999999999999) ASC, created_at ASC`,
+      )
+      .all(...args) as Array<{ task_json?: string }>;
+    const out: ScheduledTask[] = [];
+    for (const row of rows) {
+      const parsed = this.normalizeScheduledTask(
+        safeParseJson<ScheduledTask | null>(row.task_json, null),
+      );
+      if (parsed) {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+
+  listDueScheduledTasks(nowMs = Date.now()): ScheduledTask[] {
+    const rows = this.db
+      .prepare(
+        `SELECT task_json FROM scheduled_tasks
+         WHERE status = 'active' AND next_run_ts IS NOT NULL AND next_run_ts <= ?
+         ORDER BY next_run_ts ASC`,
+      )
+      .all(nowMs) as Array<{ task_json?: string }>;
+    const out: ScheduledTask[] = [];
+    for (const row of rows) {
+      const parsed = this.normalizeScheduledTask(
+        safeParseJson<ScheduledTask | null>(row.task_json, null),
+      );
+      if (parsed) {
+        out.push(parsed);
+      }
+    }
+    return out;
+  }
+
+  deleteScheduledTask(id: string): boolean {
+    const res = this.db.prepare("DELETE FROM scheduled_tasks WHERE id = ?").run(id) as {
+      changes?: number;
+    };
+    return (res.changes ?? 0) > 0;
+  }
+
+  purgeCompletedScheduledTasks(): number {
+    const res = this.db
+      .prepare("DELETE FROM scheduled_tasks WHERE status = 'completed'")
+      .run() as { changes?: number };
+    return res.changes ?? 0;
   }
 }

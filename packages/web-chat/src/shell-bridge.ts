@@ -70,9 +70,18 @@ export interface AppUpdateState {
   release?: AppUpdateReleaseInfo;
 }
 
+export interface NativePickedLocalPathItem {
+  path: string;
+  name: string;
+  kind: "image" | "file" | "folder";
+  size: number;
+  mimeType: string;
+}
+
 export interface DesktopShellBridge {
   getShellInfo(): Promise<OsShellInfo>;
   pickDirectory(prompt?: string): Promise<string | null>;
+  pickLocalPaths?(prompt?: string): Promise<NativePickedLocalPathItem[]>;
   checkOsPermissions(): Promise<OsPermissionCheckItem[]>;
   requestFolderPermissions(): Promise<OsPermissionCheckItem[]>;
   openPermissionAssistant(pane?: OsPrivacyPane): Promise<FullDiskAccessGuideResult>;
@@ -125,6 +134,18 @@ export const shellBridge: DesktopShellBridge = {
       return await window.TedcubNativeShell.pickDirectory(prompt);
     }
     return null;
+  },
+
+  async pickLocalPaths(prompt?: string): Promise<NativePickedLocalPathItem[]> {
+    if (window.TedcubNativeShell?.pickLocalPaths) {
+      try {
+        const res = await window.TedcubNativeShell.pickLocalPaths(prompt);
+        return Array.isArray(res) ? res : [];
+      } catch {
+        return [];
+      }
+    }
+    return [];
   },
 
   async checkOsPermissions(): Promise<OsPermissionCheckItem[]> {

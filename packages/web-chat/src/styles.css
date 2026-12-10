@@ -434,6 +434,57 @@
   line-height: 1.55;
 }
 
+/* White-on-blue Markdown tokens inside user chat bubbles */
+.chat-markdown--on-dark {
+  color: #ffffff;
+}
+.chat-markdown--on-dark h1,
+.chat-markdown--on-dark h2,
+.chat-markdown--on-dark h3,
+.chat-markdown--on-dark h4,
+.chat-markdown--on-dark strong {
+  color: #ffffff;
+}
+.chat-markdown--on-dark a {
+  color: #ffffff;
+  text-decoration-color: rgba(255, 255, 255, 0.72);
+}
+.chat-markdown--on-dark a:hover {
+  color: #eff6ff;
+  text-decoration-color: #ffffff;
+}
+.chat-markdown--on-dark blockquote {
+  border-left-color: rgba(255, 255, 255, 0.55);
+  background: rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.96);
+}
+.chat-markdown--on-dark hr {
+  border-top-color: rgba(255, 255, 255, 0.28);
+}
+.chat-markdown--on-dark code.inline-code {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+.chat-markdown--on-dark .chat-table-scroll {
+  border-color: rgba(255, 255, 255, 0.24);
+  background: rgba(255, 255, 255, 0.1);
+}
+.chat-markdown--on-dark th,
+.chat-markdown--on-dark td {
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #ffffff;
+}
+.chat-markdown--on-dark th {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+.chat-markdown--on-dark tbody tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.06);
+}
+.chat-markdown--on-dark tbody tr:hover td {
+  background: rgba(255, 255, 255, 0.12);
+}
+
 /* GitHub-style document preview polish (Markdown files in right-side drawer) */
 .chat-markdown--doc h1 {
   font-size: 1.55em;
@@ -1701,6 +1752,46 @@ html[data-theme="dark"] .tedcub-pane-layer--elevated {
 .tedcub-dice-face--back {
   transform: rotateY(180deg);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.14);
+}
+
+/* Sound notification settings UI (light & dark native parity) */
+.tedcub-sound-icon-box {
+  background: linear-gradient(145deg, rgba(248, 250, 252, 0.96), rgba(241, 245, 249, 0.92));
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.8);
+}
+html[data-theme="dark"] .tedcub-sound-icon-box {
+  background: linear-gradient(145deg, rgba(42, 50, 68, 0.92), rgba(29, 35, 49, 0.95));
+  border: 1px solid rgba(148, 163, 184, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.tedcub-sound-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 5px;
+  border-radius: 9999px;
+  outline: none;
+  cursor: pointer;
+}
+.tedcub-sound-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 9999px;
+  background: #ffffff;
+  border: 1.5px solid #0f172a;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.22);
+  transition: transform 140ms ease;
+}
+.tedcub-sound-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.1);
+}
+html[data-theme="dark"] .tedcub-sound-slider::-webkit-slider-thumb {
+  background: #f8fafc;
+  border-color: #3b82f6;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.45);
 }
 
 @media (prefers-reduced-motion: reduce) {

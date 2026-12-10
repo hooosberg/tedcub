@@ -200,11 +200,13 @@ export interface ChatAttachment {
   name: string;
   mimeType: string;
   size: number;
-  kind: "image" | "file";
-  /** Served URL under /api/uploads/:id or data URL preview */
+  kind: "image" | "file" | "folder";
+  /** Served URL under /api/uploads/:id, /api/artifacts/raw?path=..., or data URL preview */
   url?: string;
-  /** Optional relative storage filename inside data/uploads/ */
+  /** Optional relative storage filename inside data/uploads/ (for pasted/uploaded blobs) */
   storageName?: string;
+  /** Direct local filesystem path (for zero-upload dragged files/folders/images) */
+  localPath?: string;
   /** Extracted plain-text excerpt for text/code/markdown files so AI can inspect directly */
   textExcerpt?: string;
 }
@@ -707,3 +709,69 @@ export interface SquadLiveFlowSnapshot {
   pendingApprovals?: SquadPendingApprovalSnapshot[];
   startedAt: number;
 }
+
+export type ScheduledTaskMode = "notify" | "execute";
+export type ScheduledTaskKind = "once" | "interval" | "cron";
+export type ScheduledTaskStatus = "active" | "paused" | "completed" | "error";
+
+export interface ScheduledTask {
+  id: string;
+  title: string;
+  mode: ScheduledTaskMode;
+  roomId: string;
+  roomName: string;
+  personaId?: string;
+  personaName?: string;
+  personaAvatar?: string;
+  prompt: string;
+  kind: ScheduledTaskKind;
+  runAt?: string;
+  intervalSeconds?: number;
+  cronExpr?: string;
+  status: ScheduledTaskStatus;
+  maxRuns?: number | null;
+  runCount: number;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastRunStatus?: "ok" | "error" | "skipped";
+  lastResultPreview?: string;
+  lastError?: string;
+  createdBy: "user" | "ai";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateScheduledTaskInput {
+  title?: string;
+  mode?: ScheduledTaskMode;
+  roomId: string;
+  personaId?: string;
+  personaName?: string;
+  personaAvatar?: string;
+  prompt: string;
+  kind: ScheduledTaskKind;
+  runAt?: string;
+  delaySeconds?: number;
+  intervalSeconds?: number;
+  cronExpr?: string;
+  maxRuns?: number | null;
+  createdBy?: "user" | "ai";
+}
+
+export interface UpdateScheduledTaskPatch {
+  title?: string;
+  mode?: ScheduledTaskMode;
+  roomId?: string;
+  personaId?: string;
+  personaName?: string;
+  personaAvatar?: string;
+  prompt?: string;
+  kind?: ScheduledTaskKind;
+  runAt?: string;
+  delaySeconds?: number;
+  intervalSeconds?: number;
+  cronExpr?: string;
+  status?: ScheduledTaskStatus;
+  maxRuns?: number | null;
+}
+

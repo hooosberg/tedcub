@@ -98,8 +98,10 @@ export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact
   // 1. Message attachments
   if (msg.attachments) {
     for (const att of msg.attachments) {
-      if (att.url) {
-        push(att.url, "attachment", att.name);
+      if (att.kind === "folder") continue;
+      const target = att.localPath || att.url;
+      if (target) {
+        push(target, "attachment", att.name);
       }
     }
   }

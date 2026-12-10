@@ -72,7 +72,7 @@ const ZH_CN = {
   "settings.group.info": "应用信息",
 
   "settings.nav.general.label": "常规",
-  "settings.nav.general.subtitle": "外观主题、界面语言与聊天时间显示偏好",
+  "settings.nav.general.subtitle": "外观主题、界面语言、提示音与聊天时间偏好",
   "settings.nav.model.label": "模型与上下文",
   "settings.nav.model.subtitle": "接口、默认模型、单段上限与接力摘要",
   "settings.nav.auth.label": "授权与权限",
@@ -111,6 +111,21 @@ const ZH_CN = {
   "general.language.en": "English",
   "general.language.note": "提示：切换语言后，思考状态、新建搭档命名与默认回复均会自动跟随适配。",
 
+  "general.sound.title": "提示音与音效",
+  "general.sound.desc": "为对话任务完成与定时任务设置专属提示音，内置开源禅意法器与极简轻音。",
+  "general.sound.enabledLabel": "已开启",
+  "general.sound.mutedLabel": "已静音",
+  "general.sound.masterToggle": "启用软件提示音",
+  "general.sound.volume": "提示音量",
+  "general.sound.slotChatTitle": "对话与任务完成",
+  "general.sound.slotChatDesc": "AI 回复或协作任务结束时提示",
+  "general.sound.slotScheduleTitle": "定时通知与执行",
+  "general.sound.slotScheduleDesc": "定时提醒与定时执行共用音效",
+  "general.sound.pickerForPrefix": "当前正在设置：",
+  "general.sound.pickerHint": "点击即试听 · 开源免费音源",
+  "general.sound.previewBtn": "试听",
+  "general.sound.selectedTag": "已选",
+
   "general.timeline.title": "聊天时间线与日期分隔",
   "general.timeline.desc": "类似微信的按自然日自动分段，跨天或回顾一周以上历史记录时一目了然。",
   "general.timeline.rule1": "跨天自动插入日期分隔线（如「今天 · 12月8日 周二」「昨天」「12月5日 周六」）",
@@ -145,6 +160,7 @@ const ZH_CN = {
   // Rail & Contacts
   "rail.chats": "聊天",
   "rail.contacts": "联系人",
+  "rail.schedules": "定时与提醒",
   "rail.settings": "设置",
 
   "contacts.title": "通讯录",
@@ -277,7 +293,7 @@ const EN: Record<I18nKey, string> = {
   "settings.group.info": "Application",
 
   "settings.nav.general.label": "General",
-  "settings.nav.general.subtitle": "Appearance theme, interface language, and chat timeline display",
+  "settings.nav.general.subtitle": "Appearance, language, notification sounds, and timeline display",
   "settings.nav.model.label": "Models & Context",
   "settings.nav.model.subtitle": "Provider endpoints, default model, segment limits & baton",
   "settings.nav.auth.label": "Permissions",
@@ -317,6 +333,21 @@ const EN: Record<I18nKey, string> = {
   "general.language.en": "English",
   "general.language.note": "Tip: Thinking traces, new partner naming, and replies automatically align with your language.",
 
+  "general.sound.title": "Sounds & Alerts",
+  "general.sound.desc": "Choose custom chimes for completed chat tasks and scheduled triggers, featuring open-source meditation instruments.",
+  "general.sound.enabledLabel": "On",
+  "general.sound.mutedLabel": "Muted",
+  "general.sound.masterToggle": "Enable notification sounds",
+  "general.sound.volume": "Alert volume",
+  "general.sound.slotChatTitle": "Chat & Task Completed",
+  "general.sound.slotChatDesc": "Plays when a reply or squad task finishes",
+  "general.sound.slotScheduleTitle": "Scheduled Tasks & Alerts",
+  "general.sound.slotScheduleDesc": "Shared sound for timer alerts & executions",
+  "general.sound.pickerForPrefix": "Choosing tone for:",
+  "general.sound.pickerHint": "Click any tone to preview · CC0 / Royalty-Free",
+  "general.sound.previewBtn": "Preview",
+  "general.sound.selectedTag": "Active",
+
   "general.timeline.title": "Chat Timeline & Date Dividers",
   "general.timeline.desc":
     "WeChat-style daily dividers make scrolling back through weeks of local history effortless.",
@@ -354,6 +385,7 @@ const EN: Record<I18nKey, string> = {
   // Rail & Contacts
   "rail.chats": "Chats",
   "rail.contacts": "Contacts",
+  "rail.schedules": "Schedules & Reminders",
   "rail.settings": "Settings",
 
   "contacts.title": "Contacts",

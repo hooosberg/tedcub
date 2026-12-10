@@ -30,6 +30,7 @@ import {
 } from "@chat-sop/harness-pi";
 import { isExternalCliMode } from "@chat-sop/provider-plugins";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
+import { SchedulerRunner } from "./scheduler-runner.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -225,6 +226,7 @@ if (
 const app = new Hono();
 const activeTurnHub = new ActiveTurnHub();
 const squadRunner = new SquadPipelineRunner({ kernel, engine, activeTurnHub });
+const schedulerRunner = new SchedulerRunner({ kernel, engine, activeTurnHub });
 const mcpAuthToken = crypto.randomBytes(20).toString("hex");
 app.use("/api/*", cors());
 
@@ -247,6 +249,15 @@ function terminateRoomBackgroundWork(
     void squadRunner.abandonFlow(roomId).catch(() => {});
   } else {
     void squadRunner.stopFlowByRoom(roomId, "group", { reason }).catch(() => {});
+  }
+  if (reason === "room_deleted") {
+    for (const st of kernel.listScheduledTasks({ roomId, status: "active" })) {
+      try {
+        kernel.updateScheduledTask(st.id, { status: "paused" });
+      } catch {
+        // ignore
+      }
+    }
   }
   const execRes = engine.terminateRoomExecution(roomId, reason, options);
   const hubAborted = activeTurnHub.forceAbortRoom(roomId);
@@ -331,11 +342,17 @@ function streamAttachedRunResponse(
     });
 
     let unsubscribe: (() => void) | null = null;
+    let unsubSchedules: (() => void) | null = null;
+    let unsubScheduleTriggered: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
       unsubscribe?.();
       unsubscribe = null;
+      unsubSchedules?.();
+      unsubSchedules = null;
+      unsubScheduleTriggered?.();
+      unsubScheduleTriggered = null;
       resolveDone();
     };
 
@@ -1332,11 +1349,17 @@ app.get("/api/rooms/turn-events", (c) => {
     });
 
     let unsubscribe: (() => void) | null = null;
+    let unsubSchedules: (() => void) | null = null;
+    let unsubScheduleTriggered: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
       unsubscribe?.();
       unsubscribe = null;
+      unsubSchedules?.();
+      unsubSchedules = null;
+      unsubScheduleTriggered?.();
+      unsubScheduleTriggered = null;
       resolveDone();
     };
 
@@ -1386,12 +1409,32 @@ app.get("/api/rooms/turn-events", (c) => {
             }),
           );
         });
+        unsubSchedules = kernel.onScheduledTasksChanged(() => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "scheduler_updated",
+              data: JSON.stringify({ type: "scheduler_updated", ts: Date.now() }),
+            }),
+          );
+        });
+        unsubScheduleTriggered = schedulerRunner.subscribeTriggered((ev) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "scheduler_triggered",
+              data: JSON.stringify(ev),
+            }),
+          );
+        });
         await donePromise;
       }
     } finally {
       clearInterval(heartbeat);
       unsubscribe?.();
       unsubscribe = null;
+      unsubSchedules?.();
+      unsubSchedules = null;
+      unsubScheduleTriggered?.();
+      unsubScheduleTriggered = null;
       if (reqSignal) {
         reqSignal.removeEventListener("abort", closeSubscriber);
       }
@@ -1421,11 +1464,17 @@ app.get("/api/squads/events", (c) => {
     });
 
     let unsubscribe: (() => void) | null = null;
+    let unsubSchedules: (() => void) | null = null;
+    let unsubScheduleTriggered: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
       unsubscribe?.();
       unsubscribe = null;
+      unsubSchedules?.();
+      unsubSchedules = null;
+      unsubScheduleTriggered?.();
+      unsubScheduleTriggered = null;
       resolveDone();
     };
 
@@ -1766,14 +1815,22 @@ function normalizeIncomingAttachments(raw: unknown): ChatAttachment[] | undefine
     if (!item || typeof item !== "object") continue;
     const obj = item as Record<string, unknown>;
     if (!obj.id || !obj.name) continue;
+    const rawKind = String(obj.kind || "file");
+    const kind: ChatAttachment["kind"] =
+      rawKind === "image" ? "image" : rawKind === "folder" ? "folder" : "file";
+    const localPath =
+      typeof obj.localPath === "string" && obj.localPath.trim()
+        ? obj.localPath.trim()
+        : undefined;
     out.push({
       id: String(obj.id),
       name: String(obj.name),
-      mimeType: String(obj.mimeType || "application/octet-stream"),
+      mimeType: String(obj.mimeType || (kind === "folder" ? "inode/directory" : "application/octet-stream")),
       size: Number(obj.size || 0),
-      kind: obj.kind === "image" ? "image" : "file",
+      kind,
       url: typeof obj.url === "string" ? obj.url : undefined,
       storageName: typeof obj.storageName === "string" ? obj.storageName : undefined,
+      localPath,
       textExcerpt: typeof obj.textExcerpt === "string" ? obj.textExcerpt : undefined,
     });
   }
@@ -2284,6 +2341,125 @@ app.get("/api/trails", (c) => {
   return c.json({ trails: kernel.smellTrails(q) });
 });
 
+// ==================== Scheduled Tasks (Timers & Cron) ====================
+
+app.get("/api/schedules", (c) => {
+  const roomId = c.req.query("roomId") || undefined;
+  const statusParam = c.req.query("status") || undefined;
+  const status =
+    statusParam && ["active", "paused", "completed", "error"].includes(statusParam)
+      ? (statusParam as "active" | "paused" | "completed" | "error")
+      : undefined;
+  return c.json({ tasks: kernel.listScheduledTasks({ roomId, status }) });
+});
+
+app.post("/api/schedules", async (c) => {
+  try {
+    const body = await c.req.json();
+    const kindRaw = String(body.kind || "once").trim();
+    const kind = (["once", "interval", "cron"].includes(kindRaw) ? kindRaw : "once") as
+      | "once"
+      | "interval"
+      | "cron";
+    const task = kernel.createScheduledTask({
+      title: typeof body.title === "string" ? body.title : undefined,
+      mode: body.mode === "notify" ? "notify" : "execute",
+      roomId: String(body.roomId || ""),
+      personaId: typeof body.personaId === "string" ? body.personaId : undefined,
+      personaName: typeof body.personaName === "string" ? body.personaName : undefined,
+      personaAvatar: typeof body.personaAvatar === "string" ? body.personaAvatar : undefined,
+      prompt: String(body.prompt || ""),
+      kind,
+      runAt: typeof body.runAt === "string" ? body.runAt : undefined,
+      delaySeconds:
+        typeof body.delaySeconds === "number" && Number.isFinite(body.delaySeconds)
+          ? body.delaySeconds
+          : undefined,
+      intervalSeconds:
+        typeof body.intervalSeconds === "number" && Number.isFinite(body.intervalSeconds)
+          ? body.intervalSeconds
+          : undefined,
+      cronExpr: typeof body.cronExpr === "string" ? body.cronExpr : undefined,
+      maxRuns:
+        typeof body.maxRuns === "number" && Number.isFinite(body.maxRuns)
+          ? body.maxRuns
+          : body.maxRuns === null
+            ? null
+            : undefined,
+      createdBy: body.createdBy === "ai" ? "ai" : "user",
+    });
+    return c.json({ task }, 201);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
+app.patch("/api/schedules/:id", async (c) => {
+  const id = c.req.param("id");
+  try {
+    const body = await c.req.json();
+    const task = kernel.updateScheduledTask(id, {
+      title: typeof body.title === "string" ? body.title : undefined,
+      mode:
+        body.mode === "notify" || body.mode === "execute"
+          ? (body.mode as "notify" | "execute")
+          : undefined,
+      roomId: typeof body.roomId === "string" ? body.roomId : undefined,
+      personaId: typeof body.personaId === "string" ? body.personaId : undefined,
+      personaName: typeof body.personaName === "string" ? body.personaName : undefined,
+      personaAvatar: typeof body.personaAvatar === "string" ? body.personaAvatar : undefined,
+      prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+      kind:
+        typeof body.kind === "string" && ["once", "interval", "cron"].includes(body.kind)
+          ? (body.kind as "once" | "interval" | "cron")
+          : undefined,
+      runAt: typeof body.runAt === "string" ? body.runAt : undefined,
+      delaySeconds:
+        typeof body.delaySeconds === "number" && Number.isFinite(body.delaySeconds)
+          ? body.delaySeconds
+          : undefined,
+      intervalSeconds:
+        typeof body.intervalSeconds === "number" && Number.isFinite(body.intervalSeconds)
+          ? body.intervalSeconds
+          : undefined,
+      cronExpr: typeof body.cronExpr === "string" ? body.cronExpr : undefined,
+      status:
+        typeof body.status === "string" &&
+        ["active", "paused", "completed", "error"].includes(body.status)
+          ? (body.status as "active" | "paused" | "completed" | "error")
+          : undefined,
+      maxRuns:
+        typeof body.maxRuns === "number" && Number.isFinite(body.maxRuns)
+          ? body.maxRuns
+          : body.maxRuns === null
+            ? null
+            : undefined,
+    });
+    return c.json({ task });
+  } catch (err) {
+    const msg = (err as Error).message;
+    return c.json({ error: msg }, msg.includes("not found") ? 404 : 400);
+  }
+});
+
+app.post("/api/schedules/:id/run", async (c) => {
+  const id = c.req.param("id");
+  try {
+    const res = await schedulerRunner.runTaskNow(id);
+    return c.json(res);
+  } catch (err) {
+    const msg = (err as Error).message;
+    return c.json({ error: msg }, msg.includes("not found") ? 404 : 400);
+  }
+});
+
+app.delete("/api/schedules/:id", (c) => {
+  const id = c.req.param("id");
+  const deleted = kernel.deleteScheduledTask(id);
+  if (!deleted) return c.json({ error: "Scheduled task not found" }, 404);
+  return c.json({ ok: true, id });
+});
+
 app.get("/api/hot-context", (c) => {
   return c.json({
     path: kernel.getHotContextPath(),
@@ -2313,13 +2489,14 @@ app.post("/api/mcp", async (c) => {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Unauthorized" } }, 401);
   }
   const defaultRoomId = c.req.header("X-Tedcub-Room-Id") || undefined;
+  const defaultPersonaId = c.req.header("X-Tedcub-Persona-Id") || undefined;
   let payload: unknown;
   try {
     payload = await c.req.json();
   } catch {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
-  const res = handleTedcubMcpRequest(kernel, payload, { defaultRoomId });
+  const res = handleTedcubMcpRequest(kernel, payload, { defaultRoomId, defaultPersonaId });
   if (res.status === 202 || !res.body) {
     return c.body(null, 202);
   }
@@ -2537,6 +2714,10 @@ const MIME_TYPES: Record<string, string> = {
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
   ".ico": "image/x-icon",
+  ".mp3": "audio/mpeg",
+  ".m4a": "audio/mp4",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
   ".woff2": "font/woff2",
   ".woff": "font/woff",
 };
@@ -2577,6 +2758,7 @@ const httpServer = serve({ fetch: app.fetch, port }, (info) => {
     url: `http://127.0.0.1:${info.port}/api/mcp`,
     authToken: mcpAuthToken,
   });
+  schedulerRunner.start();
   const hub = kernel.getHubSnapshot();
   const core = kernel.getUpstreamCoreStatus();
   const authPolicy = engine.authManager.getPolicy();
@@ -2607,6 +2789,7 @@ function handleGracefulShutdown(signal: string): void {
   if (shutdownStarted) return;
   shutdownStarted = true;
   stopPeriodicWhitelistReaper();
+  schedulerRunner.stop();
   const res = engine.terminateAllExecutions(`server_shutdown:${signal}`, true);
   if (res.terminatedExecutions > 0 || res.abortedControllers > 0) {
     console.log(

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { AlertTriangle, RotateCcw } from "lucide-react";
+import { Toaster, toast } from "sonner";
 import {
   api,
   type ApprovalDecision,
@@ -88,7 +89,14 @@ import {
   type SquadPlanSpec,
   type SquadRemoveSpec,
 } from "./plugins/squad-board";
+import {
+  createSchedulerTab,
+  SCHEDULER_PLUGIN_ID,
+  SCHEDULER_TAB_ID,
+  SchedulerTab,
+} from "./plugins/scheduler";
 import { useAppPreferences } from "./preferences";
+import { playNotificationSlotSound } from "./audio";
 import {
   buildRoomActivityStatusMap,
   loadUnreadRoomStatuses,
@@ -220,7 +228,9 @@ function writeStorage(key: string, val: string): void {
 }
 
 export default function App() {
-  const { resolvedTheme, language } = useAppPreferences();
+  const { resolvedTheme, language, sound } = useAppPreferences();
+  const soundPrefsRef = useRef(sound);
+  soundPrefsRef.current = sound;
 
   // Synchronously load the persisted workspace view snapshot so refreshes restore
   // the exact last screen (New Chat, specific room/segment, Settings tab, overlays, right pane)
@@ -428,6 +438,9 @@ export default function App() {
   const [rightPaneRecent, setRightPaneRecent] = useState<RightPaneRecentItem[]>(() =>
     loadRightPaneRecent(),
   );
+  const [rightPaneRevealSeq, setRightPaneRevealSeq] = useState(0);
+  const [scheduleRefreshSeq, setScheduleRefreshSeq] = useState(0);
+  const [activeScheduleCount, setActiveScheduleCount] = useState(0);
 
   // Layout Management (Resizable middle & right widths + 3-column Right Pane expand)
   const initialLayoutRef = useRef<PersistedLayout | null>(null);
@@ -646,6 +659,11 @@ export default function App() {
       rightPaneTabs.some((t) => t.id === SQUAD_BOARD_TAB_ID) &&
       activeRightTabId === SQUAD_BOARD_TAB_ID,
   );
+  const isSchedulerOpen = Boolean(
+    isPreviewOpen &&
+      rightPaneTabs.some((t) => t.id === SCHEDULER_TAB_ID) &&
+      activeRightTabId === SCHEDULER_TAB_ID,
+  );
 
   useEffect(() => {
     const onWinResize = () => setViewportWidth(window.innerWidth);
@@ -758,13 +776,11 @@ export default function App() {
     setUiPlugins((prev) => {
       const next = { ...prev, [id]: !prev[id] };
       saveUiPluginStates(next);
-      if (!next[id] && id === "squad-board") {
+      if (!next[id] && (id === "squad-board" || id === "scheduler")) {
         setRightPaneTabs((prevTabs) => {
           const remaining = prevTabs.filter((t) => t.pluginId !== id);
           if (remaining.length === 0) {
             setActiveRightTabId(null);
-            setRightPaneOpen(false);
-            setRightDrawerExpanded(false);
           } else {
             setActiveRightTabId((curr) =>
               remaining.some((t) => t.id === curr) ? curr : remaining[0].id,
@@ -788,6 +804,7 @@ export default function App() {
     });
     setActiveRightTabId(nextTab.id);
     setRightPaneRecent((prev) => recordRightPaneRecent(prev, nextTab));
+    setRightPaneRevealSeq((n) => n + 1);
     setRightPaneOpen(true);
   }, []);
 
@@ -798,9 +815,8 @@ export default function App() {
       const next = rightPaneTabs.filter((t) => t.id !== tabId);
       setRightPaneTabs(next);
       if (next.length === 0) {
+        // Fall back to the default Workspace ("工作台") tab while keeping the right pane open
         setActiveRightTabId(null);
-        setRightPaneOpen(false);
-        setRightDrawerExpanded(false);
       } else if (activeRightTabId === tabId) {
         const fallback = next[Math.min(idx, next.length - 1)] || next[0];
         setActiveRightTabId(fallback ? fallback.id : null);
@@ -1380,9 +1396,86 @@ export default function App() {
       });
   }, [refreshAll, pickFirstVisibleRoom]);
 
+  // Keep active schedule count in sync for the ActivityRail badge & Workspace quick card
+  useEffect(() => {
+    if (!uiPlugins.scheduler) {
+      setActiveScheduleCount(0);
+      return;
+    }
+    let cancelled = false;
+    api
+      .listSchedules()
+      .then((res) => {
+        if (!cancelled) {
+          setActiveScheduleCount(res.tasks.filter((t) => t.status === "active").length);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [uiPlugins.scheduler, scheduleRefreshSeq]);
+
   // Global real-time room turn status state machine subscription (zero-polling SSE)
   useEffect(() => {
     return api.subscribeGlobalTurnEvents({
+      onSchedulerUpdated: () => {
+        setScheduleRefreshSeq((n) => n + 1);
+      },
+      onSchedulerTriggered: (ev) => {
+        setScheduleRefreshSeq((n) => n + 1);
+        playNotificationSlotSound("scheduleTrigger", soundPrefsRef.current);
+        api
+          .listRooms()
+          .then((res) => setRooms(res.rooms))
+          .catch(() => {});
+
+        const isViewingNow =
+          activeRailRef.current === "chats" &&
+          !draftModeRef.current &&
+          activeRoomIdRef.current === ev.roomId;
+
+        if (ev.mode === "notify") {
+          if (isViewingNow && !nextSegIdRef.current) {
+            void loadRoomMessages(ev.roomId).catch(() => {});
+          } else {
+            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
+          }
+          const ownerPrefix = ev.personaName ? `${ev.personaName} · ` : "";
+          const toastTitle = `⏰ ${ownerPrefix}${ev.title}`;
+          const toastDesc = ev.preview || ev.prompt;
+          toast(toastTitle, {
+            description: toastDesc,
+            duration: 9000,
+            action: {
+              label: language === "en" ? "Open" : "去查看",
+              onClick: () => latestUiActionsRef.current.handleSelectRoom(ev.roomId),
+            },
+          });
+          if (
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted" &&
+            typeof document !== "undefined" &&
+            document.hidden
+          ) {
+            try {
+              new Notification(toastTitle, { body: toastDesc });
+            } catch {
+              // ignore OS notification fallback errors
+            }
+          }
+        } else if (!isViewingNow) {
+          const ownerPrefix = ev.personaName ? `${ev.personaName} · ` : "";
+          toast(`⚡ ${ownerPrefix}${ev.title}`, {
+            description: ev.preview || (language === "en" ? "Scheduled task completed" : "定时任务已执行完成"),
+            duration: 7000,
+            action: {
+              label: language === "en" ? "View" : "查看结果",
+              onClick: () => latestUiActionsRef.current.handleSelectRoom(ev.roomId),
+            },
+          });
+        }
+      },
       onSnapshot: ({ runningRoomIds, statuses }) => {
         setBackgroundRunningRoomIds(runningRoomIds);
         const next: Record<string, LiveRoomTurnStatus> = {};
@@ -1486,7 +1579,6 @@ export default function App() {
           clearUnreadRoomStatus(ev.roomId);
           return;
         }
-
         // Ignore stale terminal events from a superseded earlier run in the same room
         const latestRunId = liveRoomRunIdsRef.current[ev.roomId];
         if (latestRunId && ev.runId && latestRunId !== ev.runId) {
@@ -1502,6 +1594,10 @@ export default function App() {
           Boolean(activeStreamAbortRef.current);
 
         if (ev.status === "completed") {
+          const completedRoom = ev.room ?? roomsRef.current.find((r) => r.id === ev.roomId);
+          if (ev.source !== "schedule" && !completedRoom?.parentGroupId) {
+            playNotificationSlotSound("chatDone", soundPrefsRef.current);
+          }
           if (isViewingNow) {
             clearUnreadRoomStatus(ev.roomId);
             if (!hasForegroundStreamForRoom && !nextSegIdRef.current) {
@@ -2958,6 +3054,7 @@ export default function App() {
     const disabledContextPlugins: string[] = [];
     if (!uiPlugins["persona-mention"]) disabledContextPlugins.push("persona-mention-summary");
     if (!uiPlugins["squad-board"]) disabledContextPlugins.push("squad-dispatch");
+    if (!uiPlugins.scheduler) disabledContextPlugins.push("scheduler");
 
     // `@所有人` / `@全体` / `@all` inside a group triggers parallel cross-review directly in the unified stream!
     // Note: JS `\b` does NOT match after Chinese characters (\W), so we match explicit boundary lookahead.
@@ -3939,6 +4036,12 @@ export default function App() {
             changed = true;
             return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
           }
+        } else if (tab.id === SCHEDULER_TAB_ID) {
+          const fresh = createSchedulerTab(selectedRoom, language);
+          if (tab.title !== fresh.title || tab.subtitle !== fresh.subtitle) {
+            changed = true;
+            return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
+          }
         }
         return tab;
       });
@@ -3958,6 +4061,7 @@ export default function App() {
       return [...prev, tab];
     });
     setActiveRightTabId(tab.id);
+    setRightPaneRevealSeq((n) => n + 1);
     setRightPaneOpen(true);
   }, [selectedRoom, language]);
 
@@ -3977,10 +4081,6 @@ export default function App() {
   const handleOpenSquadBoard = useCallback(
     (targetGroupId?: string) => {
       if (!uiPlugins["squad-board"]) return;
-      if (!targetGroupId && isSquadBoardOpen) {
-        handleCloseRightTab(SQUAD_BOARD_TAB_ID);
-        return;
-      }
       if (targetGroupId && targetGroupId !== activeRoomId) {
         setActiveRail("chats");
         setDraftMode(false);
@@ -3999,10 +4099,37 @@ export default function App() {
         return [...prev, tab];
       });
       setActiveRightTabId(tab.id);
+      setRightPaneRevealSeq((n) => n + 1);
       setRightPaneOpen(true);
     },
-    [uiPlugins, isSquadBoardOpen, handleCloseRightTab, activeRoomId, rooms, selectedRoom, language],
+    [uiPlugins, activeRoomId, rooms, selectedRoom, language],
   );
+
+  const handleOpenScheduler = useCallback(() => {
+    if (!uiPlugins.scheduler) return;
+    const tab = createSchedulerTab(selectedRoom, language);
+    setRightPaneTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tab.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+        return copy;
+      }
+      return [...prev, tab];
+    });
+    setActiveRightTabId(tab.id);
+    setRightPaneRevealSeq((n) => n + 1);
+    setRightPaneOpen(true);
+  }, [uiPlugins.scheduler, selectedRoom, language]);
+
+  const handleToggleSchedulerFromRail = useCallback(() => {
+    if (!uiPlugins.scheduler) return;
+    if (isPreviewOpen && isSchedulerOpen) {
+      handleCollapseRightPane();
+      return;
+    }
+    handleOpenScheduler();
+  }, [uiPlugins.scheduler, isPreviewOpen, isSchedulerOpen, handleCollapseRightPane, handleOpenScheduler]);
 
   const handleExecuteSquadPlan = async (
     plan: SquadPlanSpec,
@@ -4683,8 +4810,21 @@ export default function App() {
         subtitle: isEn ? "Main task & member progress" : "主任务与成员分工进度",
       });
     }
+    if (uiPlugins.scheduler) {
+      items.push({
+        pluginId: SCHEDULER_PLUGIN_ID,
+        title: isEn ? "Schedules" : "定时提醒与执行",
+        subtitle: isEn ? "Notify memos & AI actions" : "定时提醒记事 · 唤醒角色执行",
+        badge:
+          activeScheduleCount > 0
+            ? isEn
+              ? `${activeScheduleCount} active`
+              : `${activeScheduleCount} 待触发`
+            : undefined,
+      });
+    }
     return items;
-  }, [selectedRoom, uiPlugins, language]);
+  }, [selectedRoom, uiPlugins, language, activeScheduleCount]);
 
   const handleToggleArtifactDrawer = useCallback(() => {
     if (rightPaneOpen) {
@@ -5103,6 +5243,8 @@ export default function App() {
     handleJumpToSearchMessage,
     handleOpenChatInfo,
     handleOpenSquadBoard,
+    handleOpenScheduler,
+    handleToggleSchedulerFromRail,
     openSettingsWindow,
   });
   latestUiActionsRef.current = {
@@ -5117,6 +5259,8 @@ export default function App() {
     handleJumpToSearchMessage,
     handleOpenChatInfo,
     handleOpenSquadBoard,
+    handleOpenScheduler,
+    handleToggleSchedulerFromRail,
     openSettingsWindow,
   };
 
@@ -5182,6 +5326,11 @@ export default function App() {
 
   const handleSelectRightTabStable = useCallback((tabId: string) => {
     setActiveRightTabId(tabId);
+    setRightPaneRevealSeq((n) => n + 1);
+  }, []);
+
+  const handleToggleSchedulerFromRailStable = useCallback(() => {
+    latestUiActionsRef.current.handleToggleSchedulerFromRail();
   }, []);
 
   const handleOpenRightPluginTabStable = useCallback((pluginId: string) => {
@@ -5190,6 +5339,8 @@ export default function App() {
       cur.handleOpenChatInfo();
     } else if (pluginId === SQUAD_BOARD_PLUGIN_ID) {
       cur.handleOpenSquadBoard(cur.selectedRoomId);
+    } else if (pluginId === SCHEDULER_PLUGIN_ID) {
+      cur.handleOpenScheduler();
     }
   }, []);
 
@@ -5272,8 +5423,12 @@ export default function App() {
             activeRail={activeRail}
             typingCount={typingRoomIds.length}
             attentionCount={attentionCount}
+            schedulerEnabled={uiPlugins.scheduler}
+            schedulerActive={isPreviewOpen && isSchedulerOpen}
+            activeScheduleCount={activeScheduleCount}
             health={health}
             onSelectRail={handleSelectRailStable}
+            onOpenScheduler={handleToggleSchedulerFromRailStable}
             onOpenSettings={handleOpenGeneralSettingsStable}
           />
         </div>
@@ -5588,6 +5743,7 @@ export default function App() {
                     quickPanels={rightPaneQuickPanels}
                     expanded={isRightExpanded}
                     hibernateHeavyContent={rightPaneBodyHibernated && !isPreviewOpen}
+                    revealSeq={rightPaneRevealSeq}
                     headerRightOffsetPx={rightHeaderOffsetPx}
                     headerRightAnimate={shouldAnimatePanes && rightFullWidth}
                     onSelectTab={handleSelectRightTabStable}
@@ -5614,6 +5770,7 @@ export default function App() {
                             onDissolveGroup={(g) => setConfirmDissolveGroup(g)}
                             onOpenSearch={() => setShowSearch(true)}
                             onOpenSummaryBaton={() => setShowSummaryBaton(true)}
+                            onOpenScheduler={uiPlugins.scheduler ? handleOpenScheduler : undefined}
                             onTriggerGroupReview={() => {
                               setInputText((prev) => {
                                 const next = prev.startsWith("@所有人")
@@ -5648,6 +5805,17 @@ export default function App() {
                               void handleOpenPersonaDirectMessage(p, opts)
                             }
                             onOpenGroupRoom={(groupId) => handleSelectRoom(groupId)}
+                          />
+                        );
+                      }
+                      if (tab.pluginId === SCHEDULER_PLUGIN_ID && uiPlugins.scheduler) {
+                        return (
+                          <SchedulerTab
+                            activeRoom={selectedRoom}
+                            allRooms={rooms}
+                            refreshSignal={scheduleRefreshSeq}
+                            onJumpToRoom={(roomId) => handleSelectRoom(roomId)}
+                            onTasksChanged={(count) => setActiveScheduleCount(count)}
                           />
                         );
                       }
@@ -6138,6 +6306,7 @@ export default function App() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+      <Toaster position="top-right" richColors closeButton />
     </>
   );
 }

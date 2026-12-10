@@ -21,5 +21,6 @@ Tedcub is built on top of outstanding open-source projects. We gratefully acknow
 | `Sonner` | MIT | Lightweight toast notifications | https://sonner.emilkowal.ski |
 | `@sinclair/typebox` | MIT | JSON Schema / TypeScript tool parameter typing | https://github.com/sinclairzx81/typebox |
 | `Vite` & `TypeScript` | MIT / Apache-2.0 | Build toolchain & static typing | https://vite.dev |
+| Built-in Sound Effects | CC0 1.0 / Royalty-Free | Notification chimes & instrument icons (`public/sounds/LICENSES.md`) | https://freesound.org |
 
 > External MCP tools (such as browser automation or desktop GUI automation servers) are **not** vendored in this repository; users configure them externally on demand via Tedcub's AI Setup Prompt.

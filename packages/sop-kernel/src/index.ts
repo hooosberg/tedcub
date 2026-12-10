@@ -8,4 +8,5 @@ export * from "./upstream-core.js";
 export * from "./diagnostics.js";
 export * from "./hot-context.js";
 export * from "./rollover.js";
+export * from "./scheduler.js";
 export * from "./kernel.js";

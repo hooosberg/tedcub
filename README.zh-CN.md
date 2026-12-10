@@ -45,8 +45,9 @@
 | **100% 本地优先 + 显式权限闸门** | 无云端账号、无广告追踪；涉及高危文件修改或终端命令时自动弹出本地授权审批闸门，不静默越权执行。 |
 
 <details>
-<summary><strong>近期核心优化演进（v0.1.1 – v0.1.6）</strong></summary>
+<summary><strong>近期核心优化演进（v0.1.1 – v0.1.7）</strong></summary>
 
+- **v0.1.7 — 双模定时调度插件、法器提示音、全量 CJK Markdown 与工作台交互精修**：新增 SQLite 持久化双模 `scheduler` 插件（支持 `once`/`interval`/`cron`、零消耗 `notify` 与唤醒 `execute` 分离及执行后自动清理），内置 CC0 1.0 禅意法器/极简提示音与双场景独立选声；用户气泡全量接入 Markdown 并补齐 `remarkCjkBoldFallback` 修复中文全角标点旁 `**加粗**` 失效；支持 macOS 拖放直传轻量本机路径、聊天流图片紧凑可点击缩略图、自研窄栏高清 `VideoPreviewPlayer` 进度控制条，以及保留工作台与 Chrome 式贴底接缝顶栏单行对齐。
 - **v0.1.6 — 内核运行指纹与升级自动平滑重启**：为 `/api/health` 新增 `runtime` 指纹（`pid`、`startedAtMs`、`codeMtimeMs`、`activeTurnCount`），并在 macOS 原生壳层 `ensureCoreAndLoad` 实现旧版/源码更新自动探测与空闲期平滑重启，杜绝升级后旧进程驻留导致的配置漂移，同时绝不打断正在运行的对话。
 - **v0.1.5 — 内置截屏教程技能、精准防误删策略与降噪执行追踪**：内置零隐私 `app-screenshot-studio` 技能包（支持 Retina/1x 动态缩放的鼠标教程自动化），配套只读技能白名单隔离与 KV 缓存友好的约 40-token 轻索引；修复 `rm -rf /*` 与 `rm -rf ~*` 通配符误伤合法临时目录的问题（仅拦截真正根目录/主目录级毁灭删除）；消除常规“文件不存在”探测导致的刺眼红色「异常」误报；并增强 Markdown 与产物抽屉内联 HTML 及相对路径图片预览。
 

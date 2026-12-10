@@ -31,6 +31,10 @@ import {
   shouldTriggerRollover,
 } from "./rollover.js";
 import {
+  computeNextRunAfterExecution,
+  resolveNormalizedScheduleInput,
+} from "./scheduler.js";
+import {
   formatMessagePreview,
   LocalSopStorage,
   type DatasetQueryOptions,
@@ -44,6 +48,7 @@ import type {
   ChatDatasetRecord,
   ChatMessage,
   ContextStrategyConfig,
+  CreateScheduledTaskInput,
   ConversationSummaryBaton,
   ExecutionStep,
   GlobalMessageSearchResult,
@@ -58,6 +63,8 @@ import type {
   RewindResult,
   RolloverEvent,
   RoomSquadState,
+  ScheduledTask,
+  ScheduledTaskStatus,
   SegmentBookmark,
   SopActivationSummary,
   SopBackpropResult,
@@ -71,6 +78,7 @@ import type {
   TrailSign,
   TrashCharacterItem,
   UndoRewindResult,
+  UpdateScheduledTaskPatch,
   UpstreamCoreStatus,
   UsageSemantics,
   VirtualRoom,
@@ -251,6 +259,7 @@ export class SopKernel {
   private readonly contextConfigPath: string;
   private subWorkspacesCache: { at: number; dirs: Array<{ name: string; dir: string }> } | null = null;
   private readonly lastPreTurnRunStateByRoom = new Map<string, SopRunState>();
+  private readonly scheduleChangeListeners = new Set<() => void>();
 
   constructor(private readonly config: KernelConfig) {
     this.config.autoRolloverBaton = config.autoRolloverBaton ?? true;
@@ -2862,10 +2871,21 @@ export class SopKernel {
     const attachmentContextText = attachments
       ? attachments
           .map((a) => {
+            const pathHint = a.localPath
+              ? isZh
+                ? ` · 本地路径: ${a.localPath}`
+                : ` · Local path: ${a.localPath}`
+              : "";
+            if (a.kind === "folder") {
+              return isZh
+                ? `[附加文件夹: ${a.name}${pathHint}]`
+                : `[Attached folder: ${a.name}${pathHint}]`;
+            }
+            const sizeLabel = a.size > 0 ? `, ${Math.max(1, Math.round(a.size / 1024))}KB` : "";
             if (a.kind === "image") {
               return isZh
-                ? `[附加图片: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))}KB)]`
-                : `[Attached image: ${a.name} (${a.mimeType}, ${Math.max(1, Math.round(a.size / 1024))}KB)]`;
+                ? `[附加图片: ${a.name} (${a.mimeType}${sizeLabel}${pathHint})]`
+                : `[Attached image: ${a.name} (${a.mimeType}${sizeLabel}${pathHint})]`;
             }
             const excerpt = a.textExcerpt?.trim()
               ? isZh
@@ -2873,8 +2893,8 @@ export class SopKernel {
                 : `\nContent excerpt:\n${a.textExcerpt.trim().slice(0, 2400)}`
               : "";
             return isZh
-              ? `[附加文件: ${a.name} (${Math.max(1, Math.round(a.size / 1024))}KB)]${excerpt}`
-              : `[Attached file: ${a.name} (${Math.max(1, Math.round(a.size / 1024))}KB)]${excerpt}`;
+              ? `[附加文件: ${a.name} (${a.size > 0 ? `${Math.max(1, Math.round(a.size / 1024))}KB` : a.mimeType}${pathHint})]${excerpt}`
+              : `[Attached file: ${a.name} (${a.size > 0 ? `${Math.max(1, Math.round(a.size / 1024))}KB` : a.mimeType}${pathHint})]${excerpt}`;
           })
           .join("\n")
       : "";
@@ -3925,6 +3945,297 @@ export class SopKernel {
 
   findLatestSquadRunForRoom(roomId: string): SquadDispatchRunRecord | null {
     return this.storage.findLatestSquadRunForRoom(roomId);
+  }
+
+  // ==================== Scheduled Tasks (Timers & Cron) ====================
+
+  onScheduledTasksChanged(listener: () => void): () => void {
+    this.scheduleChangeListeners.add(listener);
+    return () => {
+      this.scheduleChangeListeners.delete(listener);
+    };
+  }
+
+  private emitScheduleChanged(): void {
+    for (const listener of this.scheduleChangeListeners) {
+      try {
+        listener();
+      } catch {
+        // isolate listener errors
+      }
+    }
+  }
+
+  listScheduledTasks(filter?: { roomId?: string; status?: ScheduledTaskStatus }): ScheduledTask[] {
+    return this.storage.listScheduledTasks(filter);
+  }
+
+  getScheduledTask(id: string): ScheduledTask | null {
+    return this.storage.loadScheduledTask(id);
+  }
+
+  listDueScheduledTasks(nowMs = Date.now()): ScheduledTask[] {
+    return this.storage.listDueScheduledTasks(nowMs);
+  }
+
+  private resolveSchedulePersona(
+    room: VirtualRoom,
+    requestedPersonaId?: string,
+    fallbackName?: string,
+    fallbackAvatar?: string,
+  ): { personaId?: string; personaName?: string; personaAvatar?: string } {
+    const trimmedId = requestedPersonaId?.trim() || undefined;
+    const allPersonas = trimmedId ? this.storage.loadPersonas() : [];
+    const matched =
+      (trimmedId
+        ? room.personas.find((p) => p.id === trimmedId) ||
+          allPersonas.find((p) => p.id === trimmedId)
+        : undefined) ||
+      room.personas.find((p) => p.id === room.primaryPersonaId) ||
+      room.personas.find((p) => p.id === room.activePersonaId) ||
+      room.personas[0];
+    if (matched) {
+      return {
+        personaId: matched.id,
+        personaName: matched.name,
+        personaAvatar: matched.avatar,
+      };
+    }
+    return {
+      personaId: trimmedId,
+      personaName: fallbackName?.trim() || room.name,
+      personaAvatar: fallbackAvatar?.trim() || undefined,
+    };
+  }
+
+  createScheduledTask(input: CreateScheduledTaskInput): ScheduledTask {
+    const room = this.requireRoom(input.roomId);
+    const prompt = String(input.prompt || "").trim();
+    if (!prompt) {
+      throw new Error("Scheduled task prompt is required");
+    }
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const resolved = resolveNormalizedScheduleInput(input, input.kind, nowMs);
+    const cleanTitle =
+      String(input.title || "").trim() ||
+      (prompt.length > 36 ? `${prompt.slice(0, 36).trim()}…` : prompt);
+    const maxRuns =
+      typeof input.maxRuns === "number" && Number.isFinite(input.maxRuns) && input.maxRuns > 0
+        ? Math.round(input.maxRuns)
+        : null;
+    const mode = input.mode === "notify" ? "notify" : "execute";
+    const owner = this.resolveSchedulePersona(
+      room,
+      input.personaId,
+      input.personaName,
+      input.personaAvatar,
+    );
+
+    const task: ScheduledTask = {
+      id: makeId("sched"),
+      title: cleanTitle,
+      mode,
+      roomId: room.id,
+      roomName: room.name,
+      personaId: owner.personaId,
+      personaName: owner.personaName,
+      personaAvatar: owner.personaAvatar,
+      prompt,
+      kind: input.kind,
+      runAt: resolved.runAt,
+      intervalSeconds: resolved.intervalSeconds,
+      cronExpr: resolved.cronExpr,
+      status: "active",
+      maxRuns,
+      runCount: 0,
+      nextRunAt: resolved.nextRunAt,
+      lastRunAt: null,
+      createdBy: input.createdBy === "ai" ? "ai" : "user",
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.storage.saveScheduledTask(task);
+    this.emitScheduleChanged();
+    return task;
+  }
+
+  updateScheduledTask(id: string, patch: UpdateScheduledTaskPatch): ScheduledTask {
+    const existing = this.storage.loadScheduledTask(id);
+    if (!existing) {
+      throw new Error(`Scheduled task not found: ${id}`);
+    }
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextRoomId = patch.roomId?.trim() || existing.roomId;
+    const room = this.requireRoom(nextRoomId);
+    const nextKind = patch.kind || existing.kind;
+
+    const scheduleChanged =
+      patch.kind !== undefined ||
+      patch.runAt !== undefined ||
+      patch.delaySeconds !== undefined ||
+      patch.intervalSeconds !== undefined ||
+      patch.cronExpr !== undefined;
+
+    let nextRunAt = existing.nextRunAt;
+    let runAt = existing.runAt;
+    let intervalSeconds = existing.intervalSeconds;
+    let cronExpr = existing.cronExpr;
+
+    if (scheduleChanged || (patch.status === "active" && existing.status !== "active" && !existing.nextRunAt)) {
+      const resolved = resolveNormalizedScheduleInput(
+        {
+          kind: nextKind,
+          runAt: patch.runAt ?? existing.runAt,
+          delaySeconds: patch.delaySeconds,
+          intervalSeconds: patch.intervalSeconds ?? existing.intervalSeconds,
+          cronExpr: patch.cronExpr ?? existing.cronExpr,
+        },
+        nextKind,
+        nowMs,
+      );
+      nextRunAt = resolved.nextRunAt;
+      runAt = resolved.runAt;
+      intervalSeconds = resolved.intervalSeconds;
+      cronExpr = resolved.cronExpr;
+    } else if (patch.status === "active" && existing.status === "paused") {
+      // If resuming an interval/cron task whose previous nextRunAt already passed, recompute cleanly
+      const prevNextMs = existing.nextRunAt ? Date.parse(existing.nextRunAt) : 0;
+      if (existing.kind !== "once" && (!prevNextMs || prevNextMs <= nowMs)) {
+        const resolved = resolveNormalizedScheduleInput(
+          {
+            kind: nextKind,
+            intervalSeconds: existing.intervalSeconds,
+            cronExpr: existing.cronExpr,
+          },
+          nextKind,
+          nowMs,
+        );
+        nextRunAt = resolved.nextRunAt;
+      }
+    }
+
+    const nextStatus =
+      patch.status ??
+      (scheduleChanged && (existing.status === "completed" || existing.status === "error")
+        ? "active"
+        : existing.status);
+
+    const owner =
+      patch.personaId !== undefined || patch.roomId !== undefined
+        ? this.resolveSchedulePersona(
+            room,
+            patch.personaId !== undefined ? patch.personaId : existing.personaId,
+            patch.personaName ?? existing.personaName,
+            patch.personaAvatar ?? existing.personaAvatar,
+          )
+        : {
+            personaId: existing.personaId,
+            personaName: patch.personaName ?? existing.personaName,
+            personaAvatar: patch.personaAvatar ?? existing.personaAvatar,
+          };
+
+    const updated: ScheduledTask = {
+      ...existing,
+      title: patch.title !== undefined ? patch.title.trim() || existing.title : existing.title,
+      mode:
+        patch.mode === "notify" || patch.mode === "execute"
+          ? patch.mode
+          : existing.mode === "notify"
+            ? "notify"
+            : "execute",
+      roomId: room.id,
+      roomName: room.name,
+      personaId: owner.personaId,
+      personaName: owner.personaName,
+      personaAvatar: owner.personaAvatar,
+      prompt: patch.prompt !== undefined ? patch.prompt.trim() || existing.prompt : existing.prompt,
+      kind: nextKind,
+      runAt,
+      intervalSeconds,
+      cronExpr,
+      status: nextStatus,
+      maxRuns:
+        patch.maxRuns !== undefined
+          ? patch.maxRuns && patch.maxRuns > 0
+            ? Math.round(patch.maxRuns)
+            : null
+          : existing.maxRuns,
+      nextRunAt: nextStatus === "completed" ? null : nextRunAt,
+      updatedAt: now,
+    };
+    this.storage.saveScheduledTask(updated);
+    this.emitScheduleChanged();
+    return updated;
+  }
+
+  recordScheduledTaskRun(
+    id: string,
+    outcome: {
+      status: "ok" | "error" | "skipped";
+      preview?: string;
+      error?: string;
+      executedAtMs?: number;
+      isManualRun?: boolean;
+    },
+  ): ScheduledTask | null {
+    const existing = this.storage.loadScheduledTask(id);
+    if (!existing) return null;
+    const executedAtMs = outcome.executedAtMs ?? Date.now();
+    const executedIso = new Date(executedAtMs).toISOString();
+
+    let nextStatus = existing.status;
+    let nextRunAt = existing.nextRunAt;
+    let runCount = existing.runCount;
+
+    if (outcome.status !== "skipped") {
+      const adv = computeNextRunAfterExecution(existing, executedAtMs);
+      runCount = existing.runCount + 1;
+      // Manual "Run Now" on a paused task shouldn't unexpectedly un-pause recurring schedules
+      if (existing.status === "paused" && outcome.isManualRun && existing.kind !== "once") {
+        nextStatus = "paused";
+      } else {
+        nextStatus = adv.nextStatus;
+        nextRunAt = adv.nextRunAt;
+      }
+    }
+
+    const updated: ScheduledTask = {
+      ...existing,
+      runCount,
+      status: nextStatus,
+      nextRunAt,
+      lastRunAt: executedIso,
+      lastRunStatus: outcome.status,
+      lastResultPreview: outcome.preview !== undefined ? outcome.preview : existing.lastResultPreview,
+      lastError: outcome.status === "error" ? outcome.error : undefined,
+      updatedAt: executedIso,
+    };
+    if (nextStatus === "completed") {
+      // Auto-clean completed tasks (e.g., once timers or maxRuns-reached schedules)
+      this.storage.deleteScheduledTask(id);
+    } else {
+      this.storage.saveScheduledTask(updated);
+    }
+    this.emitScheduleChanged();
+    return updated;
+  }
+
+  purgeCompletedScheduledTasks(): number {
+    const removed = this.storage.purgeCompletedScheduledTasks();
+    if (removed > 0) {
+      this.emitScheduleChanged();
+    }
+    return removed;
+  }
+
+  deleteScheduledTask(id: string): boolean {
+    const deleted = this.storage.deleteScheduledTask(id);
+    if (deleted) {
+      this.emitScheduleChanged();
+    }
+    return deleted;
   }
 
   dispose(): void {

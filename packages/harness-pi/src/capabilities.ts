@@ -177,6 +177,15 @@ export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
     description: "受 SOP [x] 硬抑制门禁与授权策略约束的外部动作通道",
     layer: "pi-core",
   },
+  {
+    name: "tedcub_schedule",
+    label: "定时提醒与执行",
+    category: "sop",
+    capability: "read",
+    description:
+      "按需管理本地持久化定时（单次/间隔/Cron）：支持纯通知提醒（notify）与唤醒角色执行（execute）两种模式",
+    layer: "pi-core",
+  },
 ];
 
 function parseSkillFrontmatter(raw: string): { name?: string; description?: string } {

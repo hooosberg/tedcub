@@ -10,6 +10,7 @@ import {
   ChevronUp,
   Copy,
   FileText,
+  Folder,
   GitBranch,
   History,
   Layers,
@@ -38,7 +39,7 @@ import {
   type SopHubSnapshot,
   type VirtualRoom,
 } from "../api";
-import { handleFramelessTopbarMouseDown } from "../shell-bridge";
+import { handleFramelessTopbarMouseDown, shellBridge } from "../shell-bridge";
 import { ChatComposer } from "./ChatComposer";
 import { ExecutionTimeline } from "./ExecutionTimeline";
 import type { LiveReviewState } from "./GroupReviewStage";
@@ -59,6 +60,7 @@ import {
   FileFormatIcon,
   getCleanFileName,
   InlineFileLink,
+  resolveInlineImageUrl,
 } from "../utils/file-link";
 import {
   extractSquadPlanFromMessage,
@@ -196,89 +198,6 @@ function formatBytes(size: number): string {
   return `${(size / (1024 * 1024)).toFixed(1)}MB`;
 }
 
-function UserPlainTextWithLinks({
-  text,
-  onOpenArtifact,
-}: {
-  text: string;
-  onOpenArtifact?: (path: string, label?: string) => void;
-}) {
-  const parts = useMemo(() => {
-    if (!text) return [];
-    const tokenRe =
-      /(https?:\/\/[^\s<>()]+|(?:file:\/\/\/|\/api\/uploads\/|~\/|\/Users\/|\/private\/tmp\/|\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g;
-    const result: Array<
-      | { kind: "text"; value: string }
-      | { kind: "url"; href: string }
-      | { kind: "file"; path: string }
-    > = [];
-    let lastIdx = 0;
-    let match: RegExpExecArray | null;
-    while ((match = tokenRe.exec(text)) !== null) {
-      const rawToken = match[0];
-      const start = match.index;
-      if (start > lastIdx) {
-        result.push({ kind: "text", value: text.slice(lastIdx, start) });
-      }
-      const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>]+)?$/.exec(rawToken);
-      const core = trimmedMatch ? trimmedMatch[1] : rawToken;
-      const trailing = trimmedMatch?.[2] || "";
-
-      if (/^https?:\/\//i.test(core)) {
-        result.push({ kind: "url", href: core });
-        if (trailing) result.push({ kind: "text", value: trailing });
-      } else {
-        const norm = normalizeArtifactPath(core);
-        if (onOpenArtifact && isLikelyLocalFilePath(norm)) {
-          result.push({ kind: "file", path: norm });
-          if (trailing) result.push({ kind: "text", value: trailing });
-        } else {
-          result.push({ kind: "text", value: rawToken });
-        }
-      }
-      lastIdx = start + rawToken.length;
-    }
-    if (lastIdx < text.length) {
-      result.push({ kind: "text", value: text.slice(lastIdx) });
-    }
-    return result;
-  }, [text, Boolean(onOpenArtifact)]);
-
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (part.kind === "url") {
-          return (
-            <a
-              key={i}
-              href={part.href}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
-              className="break-all font-medium text-white underline decoration-white/70 underline-offset-[3px] transition hover:text-blue-50 hover:decoration-white"
-            >
-              {part.href}
-            </a>
-          );
-        }
-        if (part.kind === "file") {
-          return onOpenArtifact ? (
-            <InlineFileLink
-              key={i}
-              targetPath={part.path}
-              onDark
-              onOpenArtifact={onOpenArtifact}
-            />
-          ) : (
-            <React.Fragment key={i}>{getCleanFileName(part.path)}</React.Fragment>
-          );
-        }
-        return <React.Fragment key={i}>{part.value}</React.Fragment>;
-      })}
-    </>
-  );
-}
-
 /**
  * Mainstream AI-tool style collapsible user bubble body:
  * - Keeps long user prompts compact while always showing an explicit Expand/Collapse pill
@@ -334,11 +253,16 @@ function CollapsibleUserMessage({
               }
             : undefined
         }
-        className={`relative whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[14px] leading-relaxed ${
+        className={`relative break-words [overflow-wrap:anywhere] text-[14px] leading-relaxed ${
           isCollapsible ? "cursor-pointer" : ""
         } ${collapsed ? "overflow-hidden tedcub-user-bubble-collapsed-body" : ""}`}
       >
-        <UserPlainTextWithLinks text={content} onOpenArtifact={onOpenArtifact} />
+        <MarkdownRenderer
+          text={content}
+          onDark
+          preserveLineBreaks
+          onOpenArtifact={onOpenArtifact}
+        />
       </div>
       {isCollapsible && (
         <button
@@ -385,40 +309,69 @@ function MessageAttachments({
   return (
     <div className={`mb-2 flex flex-wrap gap-2 ${isUser ? "justify-end" : "justify-start"}`}>
       {attachments.map((att) => {
-        const cleanName = getCleanFileName(att.url || att.name, att.name);
-        return att.kind === "image" && att.url ? (
+        const targetPath = att.localPath || att.url;
+        const cleanName = getCleanFileName(targetPath || att.name, att.name);
+        if (att.kind === "folder") {
+          return (
+            <button
+              key={att.id}
+              type="button"
+              onClick={() => {
+                if (att.localPath) {
+                  void shellBridge.revealInFileManager(att.localPath);
+                }
+              }}
+              title={att.localPath || cleanName}
+              className={`inline-flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left text-xs transition ${
+                isUser
+                  ? "border-amber-200/85 bg-amber-50/90 text-amber-800 hover:border-amber-300 hover:bg-amber-100/80"
+                  : "border-slate-200 bg-white text-amber-700 hover:border-amber-300 hover:bg-amber-50/50"
+              }`}
+            >
+              <Folder className="h-3.5 w-3.5 shrink-0 text-amber-500" />
+              <span className="truncate font-medium">{cleanName}</span>
+            </button>
+          );
+        }
+        const imageSrc =
+          att.kind === "image"
+            ? att.url || (att.localPath ? resolveInlineImageUrl(att.localPath) : "")
+            : "";
+        return att.kind === "image" && imageSrc ? (
           <div
             key={att.id}
-            className="overflow-hidden rounded-xl border border-slate-200/80 bg-white shadow-2xs"
+            className="overflow-hidden rounded-lg border border-slate-200/85 bg-white/95 shadow-2xs transition hover:border-blue-300/90 hover:shadow-xs"
           >
             <button
               type="button"
-              onClick={() =>
-                onOpenArtifact ? onOpenArtifact(att.url!, cleanName) : onPreviewImage(att.url!, cleanName)
-              }
-              title={cleanName}
-              className="block cursor-pointer transition hover:opacity-95"
+              onClick={() => {
+                const openTarget = att.localPath || imageSrc;
+                if (onOpenArtifact) onOpenArtifact(openTarget, cleanName);
+                else onPreviewImage(imageSrc, cleanName);
+              }}
+              title={att.localPath || cleanName}
+              className="block cursor-pointer transition hover:opacity-90"
             >
               <img
-                src={att.url}
+                src={imageSrc}
                 alt={cleanName}
-                className="block h-auto max-h-64 w-auto max-w-full sm:max-w-[360px] object-contain"
+                className="block h-auto max-h-20 w-auto max-w-[140px] object-contain"
               />
             </button>
           </div>
-        ) : onOpenArtifact && att.url ? (
+        ) : onOpenArtifact && targetPath ? (
           <button
             key={att.id}
             type="button"
-            onClick={() => onOpenArtifact(att.url!, cleanName)}
-            title={cleanName}
+            onClick={() => onOpenArtifact(targetPath, cleanName)}
+            title={att.localPath || cleanName}
             className={`inline-flex max-w-[260px] cursor-pointer items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-left text-xs transition ${
               isUser
                 ? "border-blue-200/85 bg-blue-50/90 text-blue-700 hover:border-blue-300 hover:bg-blue-100/80"
                 : "border-slate-200 bg-white text-blue-600 hover:border-blue-300 hover:bg-blue-50/50"
             }`}
           >
-            <FileFormatIcon pathOrName={att.url || cleanName} onDark={false} className="h-3.5 w-3.5 shrink-0" />
+            <FileFormatIcon pathOrName={targetPath || cleanName} onDark={false} className="h-3.5 w-3.5 shrink-0" />
             <span className="truncate font-medium">{cleanName}</span>
           </button>
         ) : (
@@ -484,9 +437,11 @@ function CopyBubbleButton({
 function GroupOriginContextCard({
   origin,
   onOpenOriginRoom,
+  onOpenArtifact,
 }: {
   origin: GroupOriginContext;
   onOpenOriginRoom?: (roomId: string, leadPersonaId?: string) => void;
+  onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const { language } = useAppPreferences();
   const isEn = language === "en";
@@ -547,7 +502,13 @@ function GroupOriginContextCard({
                     <span className="text-slate-400">{formatClockTime(item.createdAt)}</span>
                   )}
                 </div>
-                <p className="whitespace-pre-wrap break-words text-slate-700">{item.content}</p>
+                <div className="text-slate-700">
+                  <MarkdownRenderer
+                    text={item.content}
+                    preserveLineBreaks
+                    onOpenArtifact={onOpenArtifact}
+                  />
+                </div>
               </div>
             ))}
           </div>
@@ -721,6 +682,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
                   <GroupOriginContextCard
                     origin={originContext}
                     onOpenOriginRoom={onOpenOriginRoom}
+                    onOpenArtifact={onOpenArtifact}
                   />
                 </div>
               ) : (

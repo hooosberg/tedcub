@@ -52,7 +52,7 @@ export function sanitizeDraftAttachments(raw: unknown): ChatAttachment[] {
       typeof rec.mimeType !== "string" ||
       typeof rec.size !== "number" ||
       !Number.isFinite(rec.size) ||
-      (rec.kind !== "image" && rec.kind !== "file")
+      (rec.kind !== "image" && rec.kind !== "file" && rec.kind !== "folder")
     ) {
       continue;
     }
@@ -67,6 +67,9 @@ export function sanitizeDraftAttachments(raw: unknown): ChatAttachment[] {
       ...(typeof rec.url === "string" && rec.url ? { url: rec.url } : {}),
       ...(typeof rec.storageName === "string" && rec.storageName
         ? { storageName: rec.storageName }
+        : {}),
+      ...(typeof rec.localPath === "string" && rec.localPath
+        ? { localPath: rec.localPath }
         : {}),
       ...(typeof rec.textExcerpt === "string" && rec.textExcerpt
         ? { textExcerpt: rec.textExcerpt }

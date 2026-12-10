@@ -1,5 +1,5 @@
 import React from "react";
-import { MessageCircle, Settings, Users } from "lucide-react";
+import { AlarmClock, MessageCircle, Settings, Users } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown, isMacOsFramelessShell } from "../shell-bridge";
@@ -10,8 +10,12 @@ interface ActivityRailProps {
   activeRail: RailSectionId;
   typingCount?: number;
   attentionCount?: number;
+  schedulerEnabled?: boolean;
+  schedulerActive?: boolean;
+  activeScheduleCount?: number;
   health: HealthInfo | null;
   onSelectRail: (rail: RailSectionId) => void;
+  onOpenScheduler?: () => void;
   onOpenSettings: () => void;
 }
 
@@ -20,15 +24,19 @@ interface ActivityRailProps {
  * - Width (76px) symmetrically frames the 3 macOS traffic lights (12..64px), leaving 12px
  *   clearance on both sides so the traffic lights never collide with the unified white card corner.
  * - Top: clean macOS traffic-light clearance (52px) + 36px rounded Tedcub brand avatar
- * - Primary nav: Chats & Contacts
+ * - Primary nav: Chats, Contacts & optional Quick Tools (Schedules)
  * - Bottom: Unified Settings gear icon with live engine status dot
  */
 export const ActivityRail = React.memo(function ActivityRail({
   activeRail,
   typingCount = 0,
   attentionCount = 0,
+  schedulerEnabled = false,
+  schedulerActive = false,
+  activeScheduleCount = 0,
   health,
   onSelectRail,
+  onOpenScheduler,
   onOpenSettings,
 }: ActivityRailProps) {
   const { t, language } = useAppPreferences();
@@ -42,6 +50,12 @@ export const ActivityRail = React.memo(function ActivityRail({
         ? `${t("rail.chats")} (${attentionCount} unread · click to jump)`
         : `${t("rail.chats")}（${attentionCount} 个新回复，点击直达）`
       : t("rail.chats");
+  const schedulesTooltip =
+    activeScheduleCount > 0
+      ? language === "en"
+        ? `${t("rail.schedules")} (${activeScheduleCount} active)`
+        : `${t("rail.schedules")}（${activeScheduleCount} 个待触发）`
+      : t("rail.schedules");
 
   const navBtnCls = (active: boolean) =>
     `tedcub-rail-btn relative flex h-9 w-9 items-center justify-center rounded-[10px] transition outline-none focus:outline-none ${
@@ -67,7 +81,7 @@ export const ActivityRail = React.memo(function ActivityRail({
           title={chatsTooltip}
           aria-label={chatsTooltip}
           aria-pressed={activeRail === "chats"}
-          className={navBtnCls(activeRail === "chats")}
+          className={navBtnCls(activeRail === "chats" && !schedulerActive)}
         >
           <MessageCircle className="h-[19px] w-[19px]" />
           {attentionCount > 0 ? (
@@ -90,10 +104,30 @@ export const ActivityRail = React.memo(function ActivityRail({
           title={t("rail.contacts")}
           aria-label={t("rail.contacts")}
           aria-pressed={activeRail === "contacts"}
-          className={navBtnCls(activeRail === "contacts")}
+          className={navBtnCls(activeRail === "contacts" && !schedulerActive)}
         >
           <Users className="h-[19px] w-[19px]" />
         </button>
+
+        {/* 3. Schedules & Reminders (modular plugin quick entry) */}
+        {schedulerEnabled && onOpenScheduler && (
+          <button
+            type="button"
+            onClick={onOpenScheduler}
+            title={schedulesTooltip}
+            aria-label={schedulesTooltip}
+            aria-pressed={schedulerActive}
+            className={navBtnCls(schedulerActive)}
+          >
+            <AlarmClock className="h-[19px] w-[19px]" />
+            {activeScheduleCount > 0 && (
+              <span
+                className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500"
+                aria-hidden="true"
+              />
+            )}
+          </button>
+        )}
       </div>
 
       {/* Bottom: Settings Gear (only show subtle amber dot when model is offline/demo) */}

@@ -1,8 +1,21 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Check, FileQuestion, FolderOpen, Loader2, Music } from "lucide-react";
+import {
+  Check,
+  ExternalLink,
+  FileQuestion,
+  FolderOpen,
+  Loader2,
+  Maximize2,
+  Music,
+  Pause,
+  Play,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { api, type ArtifactMeta } from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
+import { getFileExt, isImageFilePath } from "../utils/file-link";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 
 export interface PreviewTargetItem {
@@ -54,6 +67,298 @@ function extToFenceLang(ext: string): string {
     ".md": "markdown",
   };
   return map[ext.toLowerCase()] || "text";
+}
+
+function formatMediaClock(sec: number): string {
+  if (!Number.isFinite(sec) || sec < 0) return "00:00";
+  const total = Math.floor(sec);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  if (h > 0) {
+    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  }
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+const VIDEO_PLAYBACK_RATES = [1, 1.25, 1.5, 2, 0.75] as const;
+
+/**
+ * Dedicated crisp video player for the right preview drawer:
+ * Avoids macOS 26+ WebKit Liquid Glass native `<video controls>` translucent
+ * capsules blurring/hiding the progress track & volume slider in narrow panes.
+ */
+function VideoPreviewPlayer({
+  src,
+  isEn,
+  onFailed,
+}: {
+  src: string;
+  isEn: boolean;
+  onFailed: () => void;
+}) {
+  const { resolvedTheme } = useAppPreferences();
+  const isDark = resolvedTheme === "dark";
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [volume, setVolume] = useState(1);
+  const [muted, setMuted] = useState(false);
+  const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [seeking, setSeeking] = useState(false);
+
+  useEffect(() => {
+    setPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setSeeking(false);
+  }, [src]);
+
+  const togglePlay = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.paused || v.ended) {
+      void v.play().catch(() => {});
+    } else {
+      v.pause();
+    }
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    if (v.muted || v.volume === 0) {
+      v.muted = false;
+      if (v.volume === 0) {
+        v.volume = 0.8;
+      }
+    } else {
+      v.muted = true;
+    }
+  }, []);
+
+  const handleVolumeChange = useCallback((nextVal: number) => {
+    const v = videoRef.current;
+    if (!v) return;
+    const clamped = Math.max(0, Math.min(1, nextVal));
+    v.volume = clamped;
+    v.muted = clamped === 0;
+  }, []);
+
+  const handleSeek = useCallback((nextTime: number) => {
+    const v = videoRef.current;
+    setCurrentTime(nextTime);
+    if (v && Number.isFinite(nextTime)) {
+      v.currentTime = nextTime;
+    }
+  }, []);
+
+  const cyclePlaybackRate = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    const idx = VIDEO_PLAYBACK_RATES.indexOf(
+      playbackRate as (typeof VIDEO_PLAYBACK_RATES)[number],
+    );
+    const next = VIDEO_PLAYBACK_RATES[(idx + 1) % VIDEO_PLAYBACK_RATES.length];
+    v.playbackRate = next;
+    setPlaybackRate(next);
+  }, [playbackRate]);
+
+  const handleFullscreen = useCallback(() => {
+    const v = videoRef.current as (HTMLVideoElement & {
+      webkitEnterFullscreen?: () => void;
+      webkitRequestFullscreen?: () => void;
+    }) | null;
+    if (!v) return;
+    if (typeof v.webkitEnterFullscreen === "function") {
+      try {
+        v.webkitEnterFullscreen();
+        return;
+      } catch {
+        // fall through to standard fullscreen
+      }
+    }
+    if (typeof v.requestFullscreen === "function") {
+      void v.requestFullscreen().catch(() => {
+        v.webkitRequestFullscreen?.();
+      });
+      return;
+    }
+    v.webkitRequestFullscreen?.();
+  }, []);
+
+  const progressPct =
+    duration > 0 ? Math.max(0, Math.min(100, (currentTime / duration) * 100)) : 0;
+  const effectiveVolume = muted ? 0 : volume;
+  const volumePct = Math.round(effectiveVolume * 100);
+  const trackBg = isDark ? "rgba(148, 163, 184, 0.28)" : "rgba(148, 163, 184, 0.36)";
+  const progressFill = isDark ? "#3b82f6" : "#2563eb";
+  const volumeFill = isDark ? "#60a5fa" : "#0f172a";
+
+  return (
+    <div
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if (e.target instanceof HTMLInputElement) return;
+        if (e.code === "Space") {
+          e.preventDefault();
+          togglePlay();
+        } else if (e.code === "ArrowLeft" && videoRef.current) {
+          e.preventDefault();
+          videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 5);
+        } else if (e.code === "ArrowRight" && videoRef.current) {
+          e.preventDefault();
+          videoRef.current.currentTime = Math.min(
+            duration || videoRef.current.currentTime + 5,
+            videoRef.current.currentTime + 5,
+          );
+        } else if (e.key.toLowerCase() === "m") {
+          toggleMute();
+        } else if (e.key.toLowerCase() === "f") {
+          handleFullscreen();
+        }
+      }}
+      className="flex min-h-[calc(100%+1px)] flex-col items-center justify-center gap-3 p-4 outline-none"
+    >
+      <div
+        onClick={togglePlay}
+        onDoubleClick={handleFullscreen}
+        className="group relative flex max-w-full cursor-pointer items-center justify-center overflow-hidden rounded-xl bg-black shadow-sm"
+      >
+        <video
+          ref={videoRef}
+          key={src}
+          src={src}
+          playsInline
+          preload="metadata"
+          onError={onFailed}
+          onLoadedMetadata={(e) => {
+            const v = e.currentTarget;
+            setDuration(Number.isFinite(v.duration) ? v.duration : 0);
+            setVolume(v.volume);
+            setMuted(v.muted);
+          }}
+          onTimeUpdate={(e) => {
+            if (!seeking) {
+              setCurrentTime(e.currentTarget.currentTime);
+            }
+          }}
+          onPlay={() => setPlaying(true)}
+          onPause={() => setPlaying(false)}
+          onEnded={() => setPlaying(false)}
+          onVolumeChange={(e) => {
+            setVolume(e.currentTarget.volume);
+            setMuted(e.currentTarget.muted);
+          }}
+          onRateChange={(e) => {
+            setPlaybackRate(e.currentTarget.playbackRate);
+          }}
+          className="block max-h-[calc(78vh-92px)] w-auto max-w-full outline-none"
+        />
+        {!playing && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/15 transition group-hover:bg-black/25">
+            <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/90 text-slate-900 shadow-md transition group-hover:scale-105">
+              <Play className="ml-0.5 h-5 w-5 fill-current" />
+            </span>
+          </div>
+        )}
+      </div>
+
+      {/* Crisp High-Contrast Control Bar (always visible & sharp at any pane width) */}
+      <div className="w-full max-w-3xl rounded-xl border border-slate-200/85 bg-white px-3 py-2.5 shadow-2xs">
+        <div className="flex items-center gap-2">
+          <span className="w-10 shrink-0 text-left font-mono text-[11px] tabular-nums text-slate-600">
+            {formatMediaClock(currentTime)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={duration > 0 ? duration : 0}
+            step={0.05}
+            value={Math.min(currentTime, duration || 0)}
+            disabled={duration <= 0}
+            onPointerDown={() => setSeeking(true)}
+            onPointerUp={() => setSeeking(false)}
+            onBlur={() => setSeeking(false)}
+            onChange={(e) => handleSeek(Number(e.target.value))}
+            aria-label={isEn ? "Playback progress" : "播放进度"}
+            style={{
+              background: `linear-gradient(to right, ${progressFill} 0%, ${progressFill} ${progressPct}%, ${trackBg} ${progressPct}%, ${trackBg} 100%)`,
+            }}
+            className="tedcub-sound-slider min-w-0 flex-1 disabled:cursor-default disabled:opacity-50"
+          />
+          <span className="w-10 shrink-0 text-right font-mono text-[11px] tabular-nums text-slate-500">
+            {formatMediaClock(duration)}
+          </span>
+        </div>
+
+        <div className="mt-2 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={togglePlay}
+              title={playing ? (isEn ? "Pause" : "暂停") : isEn ? "Play" : "播放"}
+              aria-label={playing ? (isEn ? "Pause" : "暂停") : isEn ? "Play" : "播放"}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg bg-slate-900 text-white transition hover:bg-slate-800 active:scale-95"
+            >
+              {playing ? (
+                <Pause className="h-3.5 w-3.5 fill-current" />
+              ) : (
+                <Play className="ml-0.5 h-3.5 w-3.5 fill-current" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={cyclePlaybackRate}
+              title={isEn ? "Playback speed" : "切换播放倍速"}
+              className="h-7 cursor-pointer rounded-lg border border-slate-200/90 bg-slate-50 px-2 font-mono text-[11px] font-medium tabular-nums text-slate-600 transition hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+            >
+              {playbackRate}x
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleMute}
+              title={muted || volume === 0 ? (isEn ? "Unmute" : "取消静音") : isEn ? "Mute" : "静音"}
+              aria-label={muted || volume === 0 ? (isEn ? "Unmute" : "取消静音") : isEn ? "Mute" : "静音"}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+            >
+              {muted || volume === 0 ? (
+                <VolumeX className="h-3.5 w-3.5" />
+              ) : (
+                <Volume2 className="h-3.5 w-3.5" />
+              )}
+            </button>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={effectiveVolume}
+              onChange={(e) => handleVolumeChange(Number(e.target.value))}
+              aria-label={isEn ? "Volume" : "音量"}
+              style={{
+                background: `linear-gradient(to right, ${volumeFill} 0%, ${volumeFill} ${volumePct}%, ${trackBg} ${volumePct}%, ${trackBg} 100%)`,
+              }}
+              className="tedcub-sound-slider w-16 sm:w-20"
+            />
+            <button
+              type="button"
+              onClick={handleFullscreen}
+              title={isEn ? "Fullscreen" : "全屏播放"}
+              aria-label={isEn ? "Fullscreen" : "全屏播放"}
+              className="ml-0.5 flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-slate-100 hover:text-slate-900"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -345,14 +650,42 @@ export function ArtifactTabContent({
   const [revealError, setRevealError] = useState<string | null>(null);
   const [zoomed, setZoomed] = useState(false);
 
+  const trimmedTarget = targetPath.trim();
+  const isDataImageTarget = /^data:image\//i.test(trimmedTarget);
+  const isRemoteHttpImageTarget =
+    /^https?:\/\//i.test(trimmedTarget) && isImageFilePath(trimmedTarget);
+  const isExternalImageTarget = isDataImageTarget || isRemoteHttpImageTarget;
+
   useEffect(() => {
     let cancelled = false;
-    setLoading(true);
     setArtifact(null);
     setFailed(false);
     setFailReason(null);
     setRevealError(null);
     setZoomed(false);
+
+    if (isExternalImageTarget) {
+      const ext = getFileExt(trimmedTarget) || ".png";
+      const urlName = isDataImageTarget
+        ? `image${ext}`
+        : decodeURIComponent(trimmedTarget.split(/[?#]/)[0].split("/").pop() || `image${ext}`);
+      setArtifact({
+        name: urlName,
+        path: trimmedTarget,
+        dirPath: "",
+        ext,
+        isDirectory: false,
+        size: 0,
+        mtime: "",
+        mimeType: ext === ".svg" ? "image/svg+xml" : "image/*",
+        previewKind: ext === ".svg" ? "svg" : "image",
+        rawUrl: trimmedTarget,
+      });
+      setLoading(false);
+      return;
+    }
+
+    setLoading(true);
 
     void (async () => {
       try {
@@ -391,9 +724,14 @@ export function ArtifactTabContent({
     return () => {
       cancelled = true;
     };
-  }, [targetPath, isEn]);
+  }, [targetPath, isEn, isExternalImageTarget, isDataImageTarget, trimmedTarget]);
 
   const displayPath = artifact?.path || targetPath;
+  const toolbarPathText = isDataImageTarget
+    ? isEn
+      ? "Inline Image"
+      : "内联图片"
+    : displayPath;
 
   const handleOpenFolder = async () => {
     if (openingFolder) return;
@@ -451,7 +789,7 @@ export function ArtifactTabContent({
           className="group flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left outline-none"
         >
           <code className="min-w-0 truncate font-mono text-[11px] text-slate-500 transition group-hover:text-slate-900">
-            {displayPath}
+            {toolbarPathText}
           </code>
           {copiedPath && (
             <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600">
@@ -461,20 +799,33 @@ export function ArtifactTabContent({
           )}
         </button>
 
-        <button
-          type="button"
-          disabled={openingFolder}
-          onClick={() => void handleOpenFolder()}
-          title={isEn ? "Show in Finder" : "打开所在文件夹"}
-          aria-label={isEn ? "Show in Finder" : "打开所在文件夹"}
-          className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-wait disabled:opacity-60"
-        >
-          {openingFolder ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-          ) : (
-            <FolderOpen className="h-3.5 w-3.5" />
-          )}
-        </button>
+        {isRemoteHttpImageTarget ? (
+          <a
+            href={displayPath}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={isEn ? "Open image in browser" : "在浏览器中打开原图"}
+            aria-label={isEn ? "Open image in browser" : "在浏览器中打开原图"}
+            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+          </a>
+        ) : !isDataImageTarget ? (
+          <button
+            type="button"
+            disabled={openingFolder}
+            onClick={() => void handleOpenFolder()}
+            title={isEn ? "Show in Finder" : "打开所在文件夹"}
+            aria-label={isEn ? "Show in Finder" : "打开所在文件夹"}
+            className="flex h-6 w-6 shrink-0 cursor-pointer items-center justify-center rounded-md text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 disabled:cursor-wait disabled:opacity-60"
+          >
+            {openingFolder ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <FolderOpen className="h-3.5 w-3.5" />
+            )}
+          </button>
+        ) : null}
       </div>
       {revealError && !failed && (
         <div className="shrink-0 border-b border-rose-100 bg-rose-50/80 px-3 py-1.5 text-[11px] text-rose-600">
@@ -514,17 +865,11 @@ export function ArtifactTabContent({
             />
           </div>
         ) : artifact.previewKind === "video" ? (
-          <div className="flex min-h-[calc(100%+1px)] items-center justify-center p-4">
-            <video
-              key={artifact.path}
-              src={artifact.rawUrl}
-              controls
-              playsInline
-              preload="metadata"
-              onError={handleRenderFailure}
-              className="max-h-[78vh] w-full max-w-3xl rounded-xl bg-black shadow-sm outline-none"
-            />
-          </div>
+          <VideoPreviewPlayer
+            src={artifact.rawUrl}
+            isEn={isEn}
+            onFailed={handleRenderFailure}
+          />
         ) : artifact.previewKind === "audio" ? (
           <div className="flex min-h-[calc(100%+1px)] flex-col items-center justify-center gap-4 p-6">
             <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white text-cyan-600 shadow-xs ring-1 ring-slate-200/80">

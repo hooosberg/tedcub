@@ -12,6 +12,7 @@ import {
 } from "@chat-sop/sop-kernel";
 import { normalizeInteractivePromptPayload } from "./interactive-prompt-parser.js";
 import { normalizePlanPayload } from "./plan-parser.js";
+import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
 
 function expandLocalPath(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -174,20 +175,63 @@ const AskUserQuestionSchema = Type.Object({
   ),
 });
 
+const ScheduleTaskSchema = Type.Object({
+  action: Type.Union([
+    Type.Literal("create"),
+    Type.Literal("list"),
+    Type.Literal("pause"),
+    Type.Literal("resume"),
+    Type.Literal("update"),
+    Type.Literal("delete"),
+  ]),
+  taskId: Type.Optional(Type.String({ description: "任务 ID（pause/resume/update/delete 必填）" })),
+  title: Type.Optional(Type.String({ description: "简短任务名称" })),
+  mode: Type.Optional(
+    Type.Union([Type.Literal("notify"), Type.Literal("execute")], {
+      description:
+        "触发方式：notify（仅定时提醒/备忘通知，到点直接推送提醒消息，不唤醒 AI，零 Token 消耗）；execute（到点唤醒指定角色 AI 实际执行检查或操作任务）",
+    }),
+  ),
+  prompt: Type.Optional(Type.String({ description: "提醒正文（notify 模式）或到点发给 AI 的执行指令（execute 模式），create 必填" })),
+  kind: Type.Optional(
+    Type.Union([Type.Literal("once"), Type.Literal("interval"), Type.Literal("cron")], {
+      description: "定时类型：once（单次）、interval（每隔N秒）、cron（5段本地时间表达式）",
+    }),
+  ),
+  delaySeconds: Type.Optional(
+    Type.Number({ description: "单次延后秒数（例如 300 表示 5 分钟后，相对延时优先用此参数）" }),
+  ),
+  runAt: Type.Optional(
+    Type.String({ description: "单次绝对触发时间（带时区的 ISO 时间，如 2026-12-12T09:00:00+08:00）" }),
+  ),
+  intervalSeconds: Type.Optional(Type.Number({ description: "循环间隔秒数（>= 10）" })),
+  cronExpr: Type.Optional(
+    Type.String({ description: "5段本地时间 Cron（如 '0 9 * * *' 表示每天 09:00）" }),
+  ),
+  maxRuns: Type.Optional(Type.Number({ description: "可选最大执行次数" })),
+  roomId: Type.Optional(Type.String({ description: "可选目标会话 ID，默认当前会话" })),
+  personaId: Type.Optional(Type.String({ description: "可选负责/执行该定时的角色 ID（不填则自动归属当前对话角色）" })),
+  allRooms: Type.Optional(Type.Boolean({ description: "list 时是否列出全部会话的定时任务" })),
+});
+
 export type ToolProfile = "chat" | "work" | "full";
 
 export interface NativeSopToolHooks {
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
-  /** Tool loading tier for Tedcub-owned harness runtimes ("chat" = 3 tools, "work" = 11 tools, "full" = 17 tools). Defaults to "full". */
+  /** Active speaker persona ID for attributing created scheduled tasks/reminders */
+  personaId?: string;
+  /** Tool loading tier for Tedcub-owned harness runtimes ("chat" = 3 tools, "work" = 12 tools, "full" = 18 tools). Defaults to "full". */
   profile?: ToolProfile;
+  /** Whether the modular scheduler tool is enabled for this turn (defaults to true). */
+  enableScheduler?: boolean;
 }
 
 const FULL_PROFILE_RE =
   /(?:\bsop\b|trails?|避坑|冷却|抑制|封号|渠道|推广|发布|上架|提审|全库|跨房|审计|校验图|backprop|validate|channel|campaign|dataset|syndicat)/i;
 
 const WORK_PROFILE_RE =
-  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture)/i;
+  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|定时|提醒|备忘|记一下|闹钟|日程|到时候|每天|每周|每月|明天|后天|下周|点钟|几点|分钟后|小时后|周期|轮询|cron|schedule|timer|remind|memo|alarm|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture)/i;
 
 /**
  * Classifies a turn into a 3-tier tool loading profile for Tedcub-owned runtimes (API / ZenGate / Ollama).
@@ -656,6 +700,27 @@ export function createNativeSopTools(
     },
   };
 
+  const scheduleTool: AgentTool<typeof ScheduleTaskSchema> = {
+    name: "tedcub_schedule",
+    label: "定时提醒与定时执行",
+    description:
+      "按需创建、查看、启停或删除本地持久化定时任务（支持单次/间隔/Cron，重启不丢失）。请按场景区分 mode：纯提醒/备忘/通知用 mode=\"notify\"（零 AI 消耗）；需要到点唤醒角色干活/检查/汇总用 mode=\"execute\"。",
+    parameters: ScheduleTaskSchema,
+    execute: async (_id, params: Static<typeof ScheduleTaskSchema>) => {
+      const res = executeTedcubScheduleTool(
+        kernel,
+        roomId,
+        params as TedcubScheduleParams,
+        hooks?.personaId,
+      );
+      return {
+        content: [{ type: "text", text: res.text }],
+        details: { ok: res.ok, ...(res.data || {}) },
+      };
+    },
+  };
+
+  const enableScheduler = hooks?.enableScheduler !== false;
   const profile: ToolProfile = hooks?.profile || "full";
   if (profile === "chat") {
     return [askUserQuestionTool, searchChatHistory, updateSopState];
@@ -673,6 +738,7 @@ export function createNativeSopTools(
       sopHubReadNode,
       updateSopState,
       registerLogicalAsset,
+      ...(enableScheduler ? [scheduleTool] : []),
     ];
   }
 
@@ -694,5 +760,6 @@ export function createNativeSopTools(
     registerLogicalAsset,
     appendTrail,
     runChannelAction,
+    ...(enableScheduler ? [scheduleTool] : []),
   ];
 }

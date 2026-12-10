@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlarmClock,
   Clock,
   FileCode2,
   FileImage,
@@ -32,6 +33,7 @@ export interface RightPaneQuickPanelItem {
   pluginId: string;
   title: string;
   subtitle: string;
+  badge?: string;
 }
 
 function inferIcon(targetPath?: string, pluginId?: string) {
@@ -40,6 +42,9 @@ function inferIcon(targetPath?: string, pluginId?: string) {
   }
   if (pluginId === "squad-board") {
     return <GitBranch className="h-3.5 w-3.5 shrink-0 text-indigo-600" />;
+  }
+  if (pluginId === "scheduler") {
+    return <AlarmClock className="h-3.5 w-3.5 shrink-0 text-amber-600" />;
   }
   if (pluginId && pluginId !== "artifact-preview") {
     return <Puzzle className="h-3.5 w-3.5 shrink-0 text-indigo-500" />;
@@ -90,6 +95,7 @@ export const RightPaneHost = React.memo(function RightPaneHost({
   width,
   expanded = false,
   hibernateHeavyContent = false,
+  revealSeq = 0,
   headerRightOffsetPx = 0,
   headerRightAnimate = false,
   onSelectTab,
@@ -110,6 +116,8 @@ export const RightPaneHost = React.memo(function RightPaneHost({
   expanded?: boolean;
   /** When right pane stays hidden past idle threshold, unmount heavy file preview body (PDF/video/image/xlsx) to free memory while keeping the lightweight shell warm */
   hibernateHeavyContent?: boolean;
+  /** Incremented by external launchers to dismiss Workspace home overlay and reveal the target tab */
+  revealSeq?: number;
   /** Counter-translation (px) keeping top-right controls pinned during pure-GPU fullscreen slide */
   headerRightOffsetPx?: number;
   headerRightAnimate?: boolean;
@@ -129,10 +137,10 @@ export const RightPaneHost = React.memo(function RightPaneHost({
   const tabItemRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const prevTabCountRef = useRef<number>(tabs.length);
 
-  // Whenever an external trigger activates or opens a tab, automatically reveal the tab
+  // Whenever an external trigger activates, opens, or re-focuses a tab, automatically reveal the tab
   useEffect(() => {
     setShowHomeOverlay(false);
-  }, [activeTabId, tabs.length]);
+  }, [activeTabId, tabs.length, revealSeq]);
 
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) || tabs[0] || null,
@@ -191,12 +199,16 @@ export const RightPaneHost = React.memo(function RightPaneHost({
         expanded ? "w-full flex-1" : width ? "shrink-0" : "w-full flex-1"
       }`}
     >
-      {/* Browser-Style Seamless 52px Top Tab Bar */}
+      {/* Browser-Style Seamless 52px Top Tab Bar (Chrome-style active tab + single aligned icon/label row) */}
       <div
         onMouseDown={handleFramelessTopbarMouseDown}
-        className="flex h-[52px] shrink-0 select-none items-end justify-between gap-1.5 border-b border-slate-200/75 bg-slate-100/75 pl-2.5 pr-3"
+        className="relative flex h-[52px] shrink-0 select-none items-center justify-between gap-1.5 bg-slate-100/75 pl-2.5 pr-3"
       >
-        <div className="flex min-w-0 flex-1 items-end gap-1 overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-0 border-b border-slate-200/75"
+        />
+        <div className="relative z-10 flex h-full min-w-0 flex-1 items-end gap-1.5">
           <div
             ref={tabListRef}
             role="tablist"
@@ -209,10 +221,10 @@ export const RightPaneHost = React.memo(function RightPaneHost({
                 el.scrollLeft += e.deltaY;
               }
             }}
-            className="flex min-w-0 flex-1 items-end gap-1 overflow-x-auto pt-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            className="flex h-full min-w-0 items-end gap-1 overflow-x-auto px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             {tabs.length === 0 ? (
-              <div className="-mb-px flex h-[34px] max-w-[160px] shrink-0 items-center gap-1.5 rounded-t-[9px] border-x border-t border-slate-200/80 bg-white px-3 text-[12px] font-medium text-slate-800 shadow-[0_-1px_2px_rgba(15,23,42,0.03)]">
+              <div className="flex h-[40px] max-w-[160px] shrink-0 items-center gap-1.5 rounded-t-[10px] border-x border-t border-slate-200/85 bg-white px-3 pb-[11px] text-[12px] font-medium text-slate-800 shadow-[0_-1px_2px_rgba(15,23,42,0.03)]">
                 <LayoutGrid className="h-3.5 w-3.5 shrink-0 text-slate-500" />
                 <span className="truncate">{isEn ? "Workspace" : "工作台"}</span>
               </div>
@@ -233,10 +245,10 @@ export const RightPaneHost = React.memo(function RightPaneHost({
                         onCloseTab(tab.id);
                       }
                     }}
-                    className={`group relative flex h-[34px] min-w-[78px] max-w-[168px] shrink-0 items-center rounded-t-[9px] pr-1 text-[12px] transition ${
+                    className={`group relative flex min-w-[78px] max-w-[168px] shrink-0 items-center rounded-t-[10px] border-x border-t pr-1 text-[12px] transition ${
                       isActive
-                        ? "-mb-px z-10 border-x border-t border-slate-200/85 bg-white font-medium text-slate-900 shadow-[0_-1px_2px_rgba(15,23,42,0.04)]"
-                        : "border-x border-t border-transparent text-slate-500 hover:bg-white/60 hover:text-slate-800"
+                        ? "z-10 h-[40px] border-slate-200/85 bg-white pb-[11px] font-medium text-slate-900 shadow-[0_-1px_2px_rgba(15,23,42,0.04)]"
+                        : "mb-px h-[39px] border-transparent pb-[10px] text-slate-500 hover:bg-white/60 hover:text-slate-800"
                     }`}
                   >
                     <button
@@ -272,9 +284,9 @@ export const RightPaneHost = React.memo(function RightPaneHost({
             )}
           </div>
 
-          {/* Pinned `+` New Tab / Tools & Recent Launcher (always stays visible on the right edge) */}
+          {/* Pinned `+` New Tab / Tools & Recent Launcher (sits cleanly beside tabs at the exact button centerline) */}
           {tabs.length > 0 && (
-            <div className="flex h-[34px] shrink-0 items-center pl-0.5">
+            <div className="flex h-[52px] shrink-0 items-center">
               <button
                 type="button"
                 onClick={() => setShowHomeOverlay((v) => !v)}
@@ -288,10 +300,10 @@ export const RightPaneHost = React.memo(function RightPaneHost({
                       : "新标签 · 常用工具与最近文件"
                 }
                 aria-label={isEn ? "New tab" : "打开新标签"}
-                className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+                className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg transition ${
                   showHomeOverlay
                     ? "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/80"
-                    : "text-slate-500 hover:bg-white/70 hover:text-slate-900"
+                    : "text-slate-500 hover:bg-white/80 hover:text-slate-900"
                 }`}
               >
                 <Plus className="h-3.5 w-3.5" />
@@ -327,7 +339,7 @@ export const RightPaneHost = React.memo(function RightPaneHost({
               aria-label={expanded ? (isEn ? "Restore" : "还原") : isEn ? "Expand" : "全幅展开"}
               className={`flex h-7 w-7 items-center justify-center rounded-lg transition ${
                 expanded
-                  ? "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/70"
+                  ? "bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/80"
                   : "text-slate-500 hover:bg-white/80 hover:text-slate-900"
               }`}
             >
@@ -345,7 +357,7 @@ export const RightPaneHost = React.memo(function RightPaneHost({
               title={t("chat.closeRightPane")}
               aria-label={t("chat.closeRightPane")}
               aria-pressed={true}
-              className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/75 transition hover:bg-slate-50"
+              className="flex h-7 w-7 items-center justify-center rounded-lg bg-white text-slate-900 shadow-2xs ring-1 ring-slate-200/80 transition hover:bg-slate-50"
             >
               <PanelRight className="h-[15px] w-[15px]" />
             </button>
@@ -376,29 +388,41 @@ export const RightPaneHost = React.memo(function RightPaneHost({
                   )}
                 </div>
                 <div className="grid grid-cols-2 gap-2">
-                  {quickPanels.map((panel) => (
-                    <button
-                      key={panel.pluginId}
-                      type="button"
-                      onClick={() => {
-                        setShowHomeOverlay(false);
-                        onOpenPluginTab(panel.pluginId);
-                      }}
-                      className="flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 text-left transition hover:border-slate-300 hover:shadow-[0_2px_8px_rgba(15,23,42,0.04)]"
-                    >
-                      <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-50 ring-1 ring-slate-200/70">
-                        {inferIcon(undefined, panel.pluginId)}
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12.5px] font-medium text-slate-800">
-                          {panel.title}
+                  {quickPanels.map((panel, idx) => {
+                    const spanFull = quickPanels.length % 2 === 1 && idx === quickPanels.length - 1;
+                    return (
+                      <button
+                        key={panel.pluginId}
+                        type="button"
+                        onClick={() => {
+                          setShowHomeOverlay(false);
+                          onOpenPluginTab(panel.pluginId);
+                        }}
+                        className={`flex items-center gap-2.5 rounded-xl border border-slate-200/80 bg-white px-3 py-2.5 text-left transition hover:border-slate-300 hover:shadow-[0_2px_8px_rgba(15,23,42,0.04)] ${
+                          spanFull ? "col-span-2" : ""
+                        }`}
+                      >
+                        <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-50 ring-1 ring-slate-200/70">
+                          {inferIcon(undefined, panel.pluginId)}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            <span className="truncate text-[12.5px] font-medium text-slate-800">
+                              {panel.title}
+                            </span>
+                            {panel.badge && (
+                              <span className="shrink-0 rounded-full bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200/70">
+                                {panel.badge}
+                              </span>
+                            )}
+                          </div>
+                          <div className="truncate text-[10.5px] text-slate-400">
+                            {panel.subtitle}
+                          </div>
                         </div>
-                        <div className="truncate text-[10.5px] text-slate-400">
-                          {panel.subtitle}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
+                      </button>
+                    );
+                  })}
                 </div>
               </section>
             )}

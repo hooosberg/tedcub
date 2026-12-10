@@ -277,16 +277,21 @@ function buildPromptTextWithAttachments(
 ): string {
   if (!attachments || attachments.length === 0) return userText;
   const blocks = attachments.map((a) => {
-    const kb = Math.max(1, Math.round(a.size / 1024));
-    const localPath = a.storageName && resolveUploadPath ? resolveUploadPath(a.storageName) : null;
+    const localPath =
+      (typeof a.localPath === "string" && a.localPath.trim() ? a.localPath.trim() : null) ||
+      (a.storageName && resolveUploadPath ? resolveUploadPath(a.storageName) : null);
     const pathHint = localPath ? ` · 本地路径: ${localPath}` : "";
+    if (a.kind === "folder") {
+      return `[文件夹路径: ${a.name}${pathHint}]`;
+    }
+    const kbPart = a.size > 0 ? `, ${Math.max(1, Math.round(a.size / 1024))}KB` : "";
     if (a.kind === "image") {
-      return `[图片附件: ${a.name} (${a.mimeType}, ${kb}KB${pathHint})]`;
+      return `[图片附件: ${a.name} (${a.mimeType}${kbPart}${pathHint})]`;
     }
     const excerpt = a.textExcerpt?.trim()
       ? `\n--- 文件内容摘录 (${a.name}) ---\n${a.textExcerpt.trim().slice(0, 3000)}\n--- 结束 ---`
       : "";
-    return `[文件附件: ${a.name} (${a.mimeType || "file"}, ${kb}KB${pathHint})]${excerpt}`;
+    return `[文件附件: ${a.name} (${a.mimeType || "file"}${kbPart}${pathHint})]${excerpt}`;
   });
   return [userText, "", ...blocks].filter(Boolean).join("\n");
 }
@@ -380,11 +385,14 @@ export class ChatSopEngine {
     return this.localMcpEndpoint;
   }
 
-  private buildAcpMcpServers(roomId: string): AcpMcpServerConfig[] {
+  private buildAcpMcpServers(roomId: string, personaId?: string): AcpMcpServerConfig[] {
     if (!this.localMcpEndpoint?.url) return [];
     const headers: Array<{ name: string; value: string }> = [
       { name: "X-Tedcub-Room-Id", value: roomId },
     ];
+    if (personaId) {
+      headers.push({ name: "X-Tedcub-Persona-Id", value: personaId });
+    }
     if (this.localMcpEndpoint.authToken) {
       headers.push({
         name: "Authorization",
@@ -1589,7 +1597,7 @@ export class ChatSopEngine {
       };
 
       const resolvedTurnCwd = this.kernel.resolveDefaultWorkDir(roomId, userText);
-      const acpMcpServers = this.buildAcpMcpServers(roomId);
+      const acpMcpServers = this.buildAcpMcpServers(roomId, context.persona.id);
       const runSelectedCli = (promptStr: string, sessionIdOverride?: string) =>
         cliProviderMode === "gemini-cli"
           ? runAgyCliTurn({
@@ -1709,9 +1717,24 @@ export class ChatSopEngine {
         Boolean(this.llmConfig.baseUrl) &&
         Boolean(this.llmConfig.apiKey);
 
+      const schedulerEnabled = !options?.disabledContextPlugins?.includes("scheduler");
       const piInteractiveHint = isZhTurn
-        ? "【交互确认工具】当需求存在关键分叉需要用户从 2–4 个选项中选择、需要「是/否」执行前确认、或在计划模式下需要分步收集多个确认项时，优先调用 `ask_user_question` 工具，调用后简洁说明即可结束本轮等待用户选择。"
-        : "[Interactive Prompt Tool] When a task has key ambiguities requiring 2-4 choices, a Yes/No confirmation before execution, or multi-step plan clarifications, prefer calling `ask_user_question`, then conclude concisely and wait for the user's answer.";
+        ? [
+            "【交互确认工具】当需求存在关键分叉需要用户从 2–4 个选项中选择、需要「是/否」执行前确认、或在计划模式下需要分步收集多个确认项时，优先调用 `ask_user_question` 工具，调用后简洁说明即可结束本轮等待用户选择。",
+            ...(schedulerEnabled
+              ? [
+                  "【定时提醒与执行工具】仅当用户明确提出提醒/备忘或定时自动执行需求时再按需调用 `tedcub_schedule`：纯提醒或记事用 `mode=\"notify\"`（到点直接发通知不耗 AI），需要到点干活检查用 `mode=\"execute\"`；日常对话无需调用。",
+                ]
+              : []),
+          ].join("\n")
+        : [
+            "[Interactive Prompt Tool] When a task has key ambiguities requiring 2-4 choices, a Yes/No confirmation before execution, or multi-step plan clarifications, prefer calling `ask_user_question`, then conclude concisely and wait for the user's answer.",
+            ...(schedulerEnabled
+              ? [
+                  "[Scheduled Tasks & Reminders] Call `tedcub_schedule` only when the user actually asks for a reminder, memo, or scheduled job: pick `mode=\"notify\"` for lightweight notifications/memos (0 token cost at trigger) or `mode=\"execute\"` to wake the AI partner to act.",
+                ]
+              : []),
+          ].join("\n");
 
       // Keep piSystemPrompt 100% static across turns within a segment to preserve Prefix KV Cache;
       // inject per-turn dynamic runtime state & context plugin blocks at turn tail.
@@ -1778,7 +1801,9 @@ export class ChatSopEngine {
           tools: createNativeSopTools(this.kernel, roomId, {
             onPlanUpdate: emitPlan,
             onInteractivePrompt: emitInteractivePrompt,
+            personaId: context.persona.id,
             profile: resolvedToolProfile,
+            enableScheduler: schedulerEnabled,
           }),
           messages: toPiHistory(
             context.windowMessages,

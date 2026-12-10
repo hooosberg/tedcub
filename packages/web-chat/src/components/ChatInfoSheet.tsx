@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlarmClock,
   ArrowLeft,
   Check,
   ChevronDown,
@@ -41,6 +42,7 @@ export function ChatInfoSheet({
   onOpenSummaryBaton,
   onTriggerGroupReview,
   onOpenSquadBoard,
+  onOpenScheduler,
   focusNameRequestSeq = 0,
 }: {
   open?: boolean;
@@ -69,6 +71,8 @@ export function ChatInfoSheet({
   onTriggerGroupReview: () => void;
   /** Provided only when the removable `squad-board` UI plugin is enabled */
   onOpenSquadBoard?: () => void;
+  /** Provided only when the removable `scheduler` UI plugin is enabled */
+  onOpenScheduler?: () => void;
 }) {
   const [subView, setSubView] = useState<InfoSubView>("overview");
   const [removingMode, setRemovingMode] = useState(false);
@@ -814,6 +818,22 @@ export function ChatInfoSheet({
                 </span>
                 <ChevronRight className="h-4 w-4 shrink-0 text-slate-300" />
               </button>
+
+              {onOpenScheduler && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenScheduler();
+                  }}
+                  className="flex w-full items-center justify-between px-4 py-3 text-left text-[13px] text-slate-800 transition hover:bg-slate-50"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <AlarmClock className="h-4 w-4 text-amber-500" />
+                    <span>定时提醒与执行</span>
+                  </span>
+                  <ChevronRight className="h-4 w-4 text-slate-300" />
+                </button>
+              )}
             </div>
 
             {/* 4. WeChat Switches: Save to Contacts (1v1) + Pin Chat */}

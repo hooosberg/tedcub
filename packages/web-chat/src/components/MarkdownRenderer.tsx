@@ -283,6 +283,116 @@ function splitStreamingMarkdownBlocks(markdown: string): string[] {
 }
 
 const STATIC_REHYPE_PLUGINS = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+
+interface MdastNodeLike {
+  type: string;
+  value?: string;
+  children?: MdastNodeLike[];
+}
+
+const CJK_BOLD_FALLBACK_RE = /\*\*([^\s*\n](?:[^*\n]*?[^\s*\n])?)\*\*/g;
+const MDAST_SKIP_TYPES = new Set(["code", "inlineCode", "html", "strong"]);
+
+/**
+ * CommonMark refuses to parse `**...**` when flanked by CJK text + full-width punctuation
+ * (e.g. `**「阅读原文」**已真实键入`, `轮**“YouTube”**`). This lightweight MDAST pass upgrades
+ * leftover unparsed `**...**` inside text nodes without injecting zero-width chars or raw HTML.
+ */
+function remarkCjkBoldFallback() {
+  return (tree: MdastNodeLike) => {
+    const visit = (node: MdastNodeLike) => {
+      if (!node.children || node.children.length === 0) return;
+      if (MDAST_SKIP_TYPES.has(node.type)) return;
+
+      const nextChildren: MdastNodeLike[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string" && child.value.includes("**")) {
+          CJK_BOLD_FALLBACK_RE.lastIndex = 0;
+          let lastIdx = 0;
+          let match: RegExpExecArray | null;
+          let matchedInNode = false;
+
+          while ((match = CJK_BOLD_FALLBACK_RE.exec(child.value)) !== null) {
+            matchedInNode = true;
+            changed = true;
+            if (match.index > lastIdx) {
+              nextChildren.push({ type: "text", value: child.value.slice(lastIdx, match.index) });
+            }
+            nextChildren.push({
+              type: "strong",
+              children: [{ type: "text", value: match[1] }],
+            });
+            lastIdx = match.index + match[0].length;
+          }
+
+          if (matchedInNode) {
+            if (lastIdx < child.value.length) {
+              nextChildren.push({ type: "text", value: child.value.slice(lastIdx) });
+            }
+            continue;
+          }
+        }
+        visit(child);
+        nextChildren.push(child);
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    visit(tree);
+  };
+}
+
+/**
+ * Preserves single `\n` line breaks inside user chat bubbles (like `whitespace-pre-wrap`)
+ * while still supporting full GFM Markdown blocks, headings, lists, and code fences.
+ */
+function remarkPreserveLineBreaks() {
+  return (tree: MdastNodeLike) => {
+    const visit = (node: MdastNodeLike) => {
+      if (!node.children || node.children.length === 0) return;
+      if (node.type === "code" || node.type === "inlineCode" || node.type === "html") return;
+
+      const nextChildren: MdastNodeLike[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string" && child.value.includes("\n")) {
+          const parts = child.value.split("\n");
+          changed = true;
+          parts.forEach((part, idx) => {
+            if (part.length > 0) {
+              nextChildren.push({ type: "text", value: part });
+            }
+            if (idx < parts.length - 1) {
+              nextChildren.push({ type: "break" });
+            }
+          });
+          continue;
+        }
+        visit(child);
+        nextChildren.push(child);
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    visit(tree);
+  };
+}
+
+const DEFAULT_REMARK_PLUGINS = [remarkGfm, remarkCjkBoldFallback] as never;
+const PRESERVE_BREAKS_REMARK_PLUGINS = [
+  remarkGfm,
+  remarkCjkBoldFallback,
+  remarkPreserveLineBreaks,
+] as never;
 const DOC_SANITIZE_SCHEMA = {
   ...defaultSchema,
   protocols: {
@@ -512,7 +622,10 @@ function MarkdownLink({
     containsImage &&
       onOpenArtifact &&
       resolvedHref &&
-      (isLikelyLocalFilePath(resolvedHref) || isRelativeLocalFromDoc),
+      (isLikelyLocalFilePath(resolvedHref) ||
+        isRelativeLocalFromDoc ||
+        (/^https?:\/\//i.test(resolvedHref) && isImageFilePath(resolvedHref)) ||
+        /^data:image\//i.test(resolvedHref)),
   );
 
   return (
@@ -593,7 +706,7 @@ function MarkdownImage({
         alt={alt || ""}
         loading="lazy"
         decoding="async"
-        className="inline-block max-w-full h-auto align-middle"
+        className="inline-block max-h-20 w-auto max-w-[140px] rounded-lg border border-slate-200/85 bg-white/90 object-contain align-middle shadow-2xs"
       />
     );
   }
@@ -614,6 +727,7 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
   streaming,
   softWrap,
   allowHtml,
+  preserveLineBreaks,
   baseDir,
   onDark,
   onOpenArtifact,
@@ -622,6 +736,7 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
   streaming: boolean;
   softWrap: boolean;
   allowHtml: boolean;
+  preserveLineBreaks: boolean;
   baseDir?: string;
   onDark: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
@@ -702,7 +817,7 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
 
   return (
     <ReactMarkdown
-      remarkPlugins={[remarkGfm]}
+      remarkPlugins={preserveLineBreaks ? PRESERVE_BREAKS_REMARK_PLUGINS : DEFAULT_REMARK_PLUGINS}
       rehypePlugins={rehypePlugins}
       urlTransform={safeMarkdownUrlTransform}
       components={components}
@@ -717,6 +832,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   streaming = false,
   softWrap = false,
   allowHtml = false,
+  preserveLineBreaks = false,
   baseDir,
   onDark = false,
   onOpenArtifact,
@@ -725,6 +841,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   streaming?: boolean;
   softWrap?: boolean;
   allowHtml?: boolean;
+  preserveLineBreaks?: boolean;
   baseDir?: string;
   onDark?: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
@@ -752,6 +869,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
           streaming={streaming}
           softWrap={softWrap}
           allowHtml={allowHtml}
+          preserveLineBreaks={preserveLineBreaks}
           baseDir={baseDir}
           onDark={onDark}
           onOpenArtifact={onOpenArtifact}

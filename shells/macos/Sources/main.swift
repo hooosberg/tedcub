@@ -43,6 +43,134 @@ final class TedcubWebView: WKWebView {
             idx -= 1
         }
     }
+
+    private static let imageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "heic", "heif", "tiff", "tif",
+    ]
+
+    private static func inferMimeType(ext: String, isDirectory: Bool) -> String {
+        if isDirectory { return "inode/directory" }
+        switch ext.lowercased() {
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "bmp": return "image/bmp"
+        case "ico": return "image/x-icon"
+        case "avif": return "image/avif"
+        case "heic": return "image/heic"
+        case "heif": return "image/heif"
+        case "svg": return "image/svg+xml"
+        case "pdf": return "application/pdf"
+        case "md", "markdown": return "text/markdown"
+        case "txt", "log": return "text/plain"
+        case "json": return "application/json"
+        case "mp4": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        case "wav": return "audio/wav"
+        default: return "application/octet-stream"
+        }
+    }
+
+    static func buildLocalPathItems(from urls: [URL], limit: Int = 12) -> [[String: Any]] {
+        let fm = FileManager.default
+        var items: [[String: Any]] = []
+        var seen = Set<String>()
+        for url in urls {
+            guard url.isFileURL else { continue }
+            let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if resolved.isEmpty || seen.contains(resolved) { continue }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: resolved, isDirectory: &isDir) else { continue }
+            seen.insert(resolved)
+            let ext = URL(fileURLWithPath: resolved).pathExtension.lowercased()
+            let kind: String
+            if isDir.boolValue {
+                kind = "folder"
+            } else if imageExtensions.contains(ext) {
+                kind = "image"
+            } else {
+                kind = "file"
+            }
+            let sizeBytes: Int = {
+                if isDir.boolValue { return 0 }
+                let vals = try? URL(fileURLWithPath: resolved).resourceValues(forKeys: [.fileSizeKey])
+                return vals?.fileSize ?? 0
+            }()
+            let name = URL(fileURLWithPath: resolved).lastPathComponent
+            items.append([
+                "path": resolved,
+                "name": name.isEmpty ? resolved : name,
+                "kind": kind,
+                "size": sizeBytes,
+                "mimeType": inferMimeType(ext: ext, isDirectory: isDir.boolValue),
+            ])
+            if items.count >= limit { break }
+        }
+        return items
+    }
+
+    private static func extractDroppedFileURLs(from sender: NSDraggingInfo) -> [URL] {
+        let pb = sender.draggingPasteboard
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return urls
+        }
+        return []
+    }
+
+    private func emitDragState(_ active: Bool) {
+        evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:native-drag-state', { detail: { active: \(active ? "true" : "false") } }));",
+            completionHandler: nil
+        )
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !Self.extractDroppedFileURLs(from: sender).isEmpty {
+            emitDragState(true)
+            return .copy
+        }
+        return super.draggingEntered(sender)
+    }
+
+    override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        if !Self.extractDroppedFileURLs(from: sender).isEmpty {
+            return .copy
+        }
+        return super.draggingUpdated(sender)
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        emitDragState(false)
+        super.draggingExited(sender)
+    }
+
+    override func prepareForDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        if !Self.extractDroppedFileURLs(from: sender).isEmpty {
+            return true
+        }
+        return super.prepareForDragOperation(sender)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        emitDragState(false)
+        let urls = Self.extractDroppedFileURLs(from: sender)
+        let items = Self.buildLocalPathItems(from: urls)
+        guard !items.isEmpty else {
+            return super.performDragOperation(sender)
+        }
+        if let data = try? JSONSerialization.data(withJSONObject: ["items": items], options: []),
+           let json = String(data: data, encoding: .utf8) {
+            evaluateJavaScript(
+                "window.dispatchEvent(new CustomEvent('tedcub:native-file-drop', { detail: \(json) }));",
+                completionHandler: nil
+            )
+        }
+        return true
+    }
 }
 
 final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
@@ -413,6 +541,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
           window.TedcubNativeShell = {
             getShellInfo: () => invoke('getShellInfo'),
             pickDirectory: (prompt) => invoke('pickDirectory', { prompt: prompt || '' }),
+            pickLocalPaths: (prompt) => invoke('pickLocalPaths', { prompt: prompt || '' }),
             checkOsPermissions: () => invoke('checkOsPermissions'),
             requestFolderPermissions: () => invoke('requestFolderPermissions'),
             openPermissionAssistant: (pane) => invoke('openPermissionAssistant', { pane: pane || 'full_disk_access' }),
@@ -437,6 +566,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
+        if #available(macOS 12.3, *) {
+            config.preferences.isElementFullscreenEnabled = true
+        }
         if ProcessInfo.processInfo.environment["TEDCUB_DEVTOOLS"] == "1" {
             config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         }
@@ -1098,6 +1230,29 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                         self.resolveBridge(id: id, ok: true, payload: path)
                     } else {
                         self.resolveBridge(id: id, ok: true, payload: NSNull())
+                    }
+                }
+            }
+
+        case "pickLocalPaths":
+            let promptText = args["prompt"] as? String ?? "选择文件、图片或文件夹（仅传本地路径，零上传）"
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = true
+                panel.allowsMultipleSelection = true
+                panel.resolvesAliases = true
+                panel.prompt = "添加"
+                if !promptText.isEmpty {
+                    panel.message = promptText
+                }
+                panel.beginSheetModal(for: self.window) { response in
+                    if response == .OK {
+                        let items = TedcubWebView.buildLocalPathItems(from: panel.urls)
+                        self.resolveBridge(id: id, ok: true, payload: items)
+                    } else {
+                        self.resolveBridge(id: id, ok: true, payload: [])
                     }
                 }
             }

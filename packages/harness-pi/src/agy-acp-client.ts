@@ -43,6 +43,7 @@ const TEDCUB_ISOLATED_GEMINI_MD = [
   "- Native Collaboration Hygiene: Inside Tedcub chats, never spawn rogue hidden `define_subagent` loops; collaborate cleanly within Tedcub's own conversation and squad flow.",
   "- Long-Running Command Discipline: For heavy multi-chapter renders, builds, or batch jobs (>2 min), prefer running sequential/chunked commands that write verifiable checkpoints to disk (and emit concise progress logs) rather than piling all heavy jobs into one silent mega-command.",
   "- Stigmergic SOP Memory Writeback: When discovering a hard block (`x`), cooldown (`~`), precondition (`!`), or verified operational pitfall, persist it via `tedcub_append_trail` or `tedcub_sop_backprop`. When locating core files/scripts or confirming key decisions, persist them via `tedcub_register_asset` / `tedcub_update_sop_state` so future sessions gain compound speed.",
+  "- Persistent Scheduled Tasks: Only when the user asks to set a reminder, dated memo, or scheduled job, call `tedcub_schedule` (once/interval/cron across restarts). Pick `mode=\"notify\"` for pure reminders/memos (0 AI token at trigger) or `mode=\"execute\"` to wake the partner to run tasks; never call it unnecessarily.",
   "",
 ].join("\n");
 

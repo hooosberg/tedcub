@@ -26,6 +26,10 @@ import type {
   RewindResult,
   RolloverEvent,
   RoomSquadState,
+  ScheduledTask,
+  ScheduledTaskKind,
+  ScheduledTaskMode,
+  ScheduledTaskStatus,
   SegmentBookmark,
   SopActivationSummary,
   SopBackpropResult,
@@ -91,6 +95,10 @@ export type {
   RewindResult,
   RolloverEvent,
   RoomSquadState,
+  ScheduledTask,
+  ScheduledTaskKind,
+  ScheduledTaskMode,
+  ScheduledTaskStatus,
   SegmentBookmark,
   SopActivationSummary,
   SopBackpropResult,
@@ -440,6 +448,7 @@ export interface RoomTurnStatusEvent {
   type: "turn_status";
   roomId: string;
   runId: string;
+  source?: "chat" | "schedule";
   status: "running" | "waiting_approval" | "completed" | "aborted" | "error";
   startedAt?: number;
   room?: VirtualRoom;
@@ -449,9 +458,26 @@ export interface RoomTurnStatusEvent {
   timestamp: number;
 }
 
+export interface SchedulerTriggeredEvent {
+  type: "scheduler_triggered";
+  taskId: string;
+  mode: ScheduledTaskMode;
+  title: string;
+  prompt: string;
+  preview?: string;
+  roomId: string;
+  roomName: string;
+  personaId?: string;
+  personaName?: string;
+  personaAvatar?: string;
+  triggeredAt: string;
+}
+
 export interface GlobalTurnEventsHandlers {
   onSnapshot?: (payload: { runningRoomIds: string[]; statuses: ActiveTurnStatusItem[] }) => void;
   onStatus?: (ev: RoomTurnStatusEvent) => void;
+  onSchedulerUpdated?: () => void;
+  onSchedulerTriggered?: (ev: SchedulerTriggeredEvent) => void;
 }
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -1107,11 +1133,28 @@ export const api = {
         // Ignore malformed frame
       }
     };
+    const onSchedulerUpdated = () => {
+      handlers.onSchedulerUpdated?.();
+    };
+    const onSchedulerTriggered = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as SchedulerTriggeredEvent;
+        if (data && data.taskId) {
+          handlers.onSchedulerTriggered?.(data);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
     es.addEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
     es.addEventListener("turn_status", onTurnStatus as EventListener);
+    es.addEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
+    es.addEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
     return () => {
       es.removeEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
       es.removeEventListener("turn_status", onTurnStatus as EventListener);
+      es.removeEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
+      es.removeEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
       es.close();
     };
   },
@@ -1483,4 +1526,64 @@ export const api = {
         body: JSON.stringify({ path: filePath }),
       },
     ),
+
+  listSchedules: (roomId?: string) =>
+    jsonFetch<{ tasks: ScheduledTask[] }>(
+      `/api/schedules${roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""}`,
+    ),
+
+  createSchedule: (payload: {
+    title?: string;
+    mode?: ScheduledTaskMode;
+    roomId: string;
+    personaId?: string;
+    personaName?: string;
+    personaAvatar?: string;
+    prompt: string;
+    kind: ScheduledTaskKind;
+    runAt?: string;
+    delaySeconds?: number;
+    intervalSeconds?: number;
+    cronExpr?: string;
+    maxRuns?: number | null;
+  }) =>
+    jsonFetch<{ task: ScheduledTask }>("/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updateSchedule: (
+    id: string,
+    patch: {
+      title?: string;
+      mode?: ScheduledTaskMode;
+      roomId?: string;
+      personaId?: string;
+      personaName?: string;
+      personaAvatar?: string;
+      prompt?: string;
+      kind?: ScheduledTaskKind;
+      runAt?: string;
+      delaySeconds?: number;
+      intervalSeconds?: number;
+      cronExpr?: string;
+      status?: ScheduledTaskStatus;
+      maxRuns?: number | null;
+    },
+  ) =>
+    jsonFetch<{ task: ScheduledTask }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+
+  runScheduleNow: (id: string) =>
+    jsonFetch<{ started: boolean; task: ScheduledTask; reason?: string }>(
+      `/api/schedules/${encodeURIComponent(id)}/run`,
+      { method: "POST" },
+    ),
+
+  deleteSchedule: (id: string) =>
+    jsonFetch<{ ok: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }),
 };

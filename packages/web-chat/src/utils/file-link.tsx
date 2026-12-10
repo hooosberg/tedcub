@@ -148,7 +148,10 @@ export function FileFormatIcon({
 }) {
   const ext = getFileExt(pathOrName);
 
-  if (/\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(ext)) {
+  if (
+    /^data:image\//i.test(pathOrName.trim()) ||
+    /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i.test(ext)
+  ) {
     return (
       <FileImage
         className={`${className} ${onDark ? "text-emerald-100" : "text-emerald-600"}`}
@@ -321,18 +324,27 @@ export function InlineArtifactImage({
     );
   }
 
-  const canOpenDrawer = Boolean(!isExternal && onOpenArtifact);
+  const isPreviewableExternalImage =
+    isExternal &&
+    (/^data:image\//i.test(trimmed) ||
+      (/^https?:\/\//i.test(trimmed) && isImageFilePath(trimmed)));
+  const canOpenDrawer = Boolean(
+    onOpenArtifact && (!isExternal || isPreviewableExternalImage),
+  );
   const frameClass = inTable
-    ? "chat-inline-image-frame chat-inline-image-frame--table inline-flex max-w-[196px] flex-col items-start gap-1 align-top"
-    : "chat-inline-image-frame my-1.5 inline-flex max-w-full flex-col items-start gap-1.5 align-top";
+    ? "chat-inline-image-frame chat-inline-image-frame--table inline-flex max-w-[116px] flex-col items-start gap-1 align-top"
+    : "chat-inline-image-frame my-1 inline-flex max-w-[144px] flex-col items-start gap-1 align-top";
   const imgClass = inTable
-    ? "chat-inline-image-img block h-auto max-h-32 w-auto max-w-[192px] rounded-lg border border-slate-200/85 bg-white/90 object-contain shadow-2xs transition group-hover/img:opacity-95"
-    : "chat-inline-image-img block h-auto max-h-[380px] w-auto max-w-full rounded-xl border border-slate-200/85 bg-white/90 object-contain shadow-[0_1px_3px_rgba(15,23,42,0.06)] transition group-hover/img:opacity-95";
+    ? "chat-inline-image-img block h-auto max-h-16 w-auto max-w-[112px] rounded-md border border-slate-200/85 bg-white/90 object-contain shadow-2xs transition duration-150 group-hover/img:border-blue-300/90 group-hover/img:opacity-90"
+    : "chat-inline-image-img block h-auto max-h-20 w-auto max-w-[140px] rounded-lg border border-slate-200/85 bg-white/90 object-contain shadow-[0_1px_2px_rgba(15,23,42,0.06)] transition duration-150 group-hover/img:border-blue-300/90 group-hover/img:opacity-90 group-hover/img:shadow-xs";
+  const captionLabel = /^data:image\//i.test(captionText)
+    ? "Image"
+    : captionText;
 
   const imageElement = (
     <img
       src={resolvedSrc}
-      alt={captionText || "image"}
+      alt={captionLabel || "image"}
       loading="lazy"
       decoding="async"
       onError={() => setLoadError(true)}
@@ -347,9 +359,9 @@ export function InlineArtifactImage({
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            onOpenArtifact!(norm, captionText || fallbackName);
+            onOpenArtifact!(norm, captionLabel || fallbackName || undefined);
           }}
-          title={captionText || fallbackName}
+          title={captionLabel || fallbackName || "Click to preview"}
           className="group/img block max-w-full cursor-pointer text-left outline-none"
         >
           {imageElement}
@@ -360,7 +372,7 @@ export function InlineArtifactImage({
           target="_blank"
           rel="noopener noreferrer"
           onClick={(e) => e.stopPropagation()}
-          title={captionText || resolvedSrc}
+          title={captionLabel || resolvedSrc}
           className="group/img block max-w-full"
         >
           {imageElement}
@@ -368,15 +380,15 @@ export function InlineArtifactImage({
       ) : (
         <span className="block max-w-full">{imageElement}</span>
       )}
-      {captionText && (
+      {captionLabel && (
         <span
           className={`chat-inline-image-caption inline-flex items-center gap-1 truncate text-[11px] leading-tight ${
-            inTable ? "max-w-[192px]" : "max-w-full"
+            inTable ? "max-w-[112px]" : "max-w-[140px]"
           } ${onDark ? "text-white/80" : "text-slate-500"}`}
-          title={captionText}
+          title={captionLabel}
         >
           <FileImage className="h-3 w-3 shrink-0 opacity-75" />
-          <span className="truncate">{captionText}</span>
+          <span className="truncate">{captionLabel}</span>
         </span>
       )}
     </span>
@@ -413,8 +425,8 @@ export function rewriteBareLocalPathsForDisplay(rawText: string): string {
           if (protectedToken) return protectedToken;
           if (!barePath) return full;
 
-          // Trim trailing punctuation stuck to the path
-          const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>]+)?$/.exec(barePath);
+          // Trim trailing punctuation or markdown emphasis delimiters stuck to the path
+          const trimmedMatch = /^(.+?)([.,;:!?)'"\]}>*~]+)?$/.exec(barePath);
           const candidate = trimmedMatch ? trimmedMatch[1] : barePath;
           const trailing = trimmedMatch?.[2] || "";
 

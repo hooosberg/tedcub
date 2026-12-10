@@ -3,6 +3,7 @@ import { CalendarDays, Check, Globe, Monitor, Moon, Sun } from "lucide-react";
 import type { AppLanguage } from "../i18n";
 import { useAppPreferences, type AppThemeMode } from "../preferences";
 import { formatBubbleTimestamp, formatDayDividerLabel } from "../utils/chat-time";
+import { SoundSettingsSection } from "./SoundSettingsSection";
 
 export function GeneralSettingsPanel() {
   const { theme, resolvedTheme, language, setTheme, setLanguage, t } = useAppPreferences();
@@ -246,6 +247,11 @@ export function GeneralSettingsPanel() {
 
         <p className="text-[11px] text-slate-400">{t("general.language.note")}</p>
       </section>
+
+      <div className="border-t border-slate-100" />
+
+      {/* Notification Sounds & Chimes Section */}
+      <SoundSettingsSection />
 
       <div className="border-t border-slate-100" />
 
