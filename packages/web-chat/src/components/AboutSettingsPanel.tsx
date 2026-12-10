@@ -21,8 +21,8 @@ import { useAppPreferences } from "../preferences";
 import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bridge";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.3";
-const APP_FALLBACK_BUILD = "004";
+const APP_FALLBACK_VERSION = "0.1.6";
+const APP_FALLBACK_BUILD = "007";
 
 const ABOUT_LINKS = {
   website: "https://hooosberg.com",

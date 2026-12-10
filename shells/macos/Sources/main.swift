@@ -494,7 +494,11 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    private func loadStartupSplash() {
+    private func loadStartupSplash(subtitle: String = "正在连接本地核心服务…") {
+        let escapedSub = subtitle
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
         let html = """
         <!doctype html>
         <html lang="zh-CN">
@@ -518,7 +522,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         <body>
           <div class="box">
             <div class="title">Tedcub</div>
-            <div class="sub">正在连接本地核心服务…</div>
+            <div class="sub">\(escapedSub)</div>
           </div>
         </body>
         </html>
@@ -526,34 +530,110 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    // MARK: - Local Core Server Auto-Attach / Auto-Spawn
+    // MARK: - Local Core Server Auto-Attach / Auto-Spawn / Stale Core Auto-Replace
+
+    private struct CoreHealthSnapshot {
+        let appName: String?
+        let version: String?
+        let build: String?
+        let runtimePid: pid_t?
+        let runtimeStartedAtMs: Double?
+        let runtimePrototypeRoot: String?
+        let runtimeCodeMtimeMs: Double?
+        let activeTurnCount: Int?
+    }
 
     private func ensureCoreAndLoad() {
-        checkHealth { [weak self] alive in
+        fetchCoreHealth { [weak self] health in
             guard let self = self else { return }
-            if alive {
+            if let health = health {
+                if let expectedRoot = self.findPrototypeRoot(),
+                   self.findNodeBinary() != nil,
+                   let staleReason = self.staleCoreReason(for: health, expectedRoot: expectedRoot) {
+                    self.resolveActiveTurnCount(health: health) { activeCount in
+                        if activeCount > 0 {
+                            NSLog("[Tedcub] Stale core (%@) has %d active turn(s); attaching without interrupting.", staleReason, activeCount)
+                            DispatchQueue.main.async {
+                                self.webView.load(URLRequest(url: self.targetAppURL))
+                            }
+                            return
+                        }
+                        NSLog("[Tedcub] Stale core detected (%@); restarting local core service cleanly.", staleReason)
+                        DispatchQueue.main.async {
+                            self.loadStartupSplash(subtitle: "检测到内核更新，正在平滑重启本地核心服务…")
+                        }
+                        self.terminateStaleCoreProcess(pidHint: health.runtimePid)
+                        self.waitForHealthDown(attemptsLeft: 16) { stopped in
+                            if !stopped {
+                                NSLog("[Tedcub] Stale core did not exit in time; attaching to existing core.")
+                                DispatchQueue.main.async {
+                                    self.webView.load(URLRequest(url: self.targetAppURL))
+                                }
+                                return
+                            }
+                            self.spawnAndWaitForCore()
+                        }
+                    }
+                    return
+                }
+
                 DispatchQueue.main.async {
                     self.webView.load(URLRequest(url: self.targetAppURL))
                 }
                 return
             }
 
-            if self.spawnLocalCoreServer() {
-                self.waitForHealth(attemptsLeft: 40) { ready in
-                    DispatchQueue.main.async {
-                        if ready {
-                            self.webView.load(URLRequest(url: self.targetAppURL))
-                        } else {
-                            self.showBootError("本地核心服务启动超时（端口 \(self.defaultPort)）。请检查 ~/Library/Logs/Tedcub/core.log 或先运行 npm run dev。")
-                        }
+            self.spawnAndWaitForCore()
+        }
+    }
+
+    private func spawnAndWaitForCore() {
+        if self.spawnLocalCoreServer() {
+            self.waitForHealth(attemptsLeft: 40) { ready in
+                DispatchQueue.main.async {
+                    if ready {
+                        self.webView.load(URLRequest(url: self.targetAppURL))
+                    } else {
+                        self.showBootError("本地核心服务启动超时（端口 \(self.defaultPort)）。请检查 ~/Library/Logs/Tedcub/core.log 或先运行 npm run dev。")
                     }
                 }
-            } else {
-                DispatchQueue.main.async {
-                    self.showBootError("未找到可用的 Tedcub 核心目录或 Node.js 运行时。请先在项目目录执行 npm run build:web 后重新打开，或先运行 npm run dev。")
-                }
+            }
+        } else {
+            DispatchQueue.main.async {
+                self.showBootError("未找到可用的 Tedcub 核心目录或 Node.js 运行时。请先在项目目录执行 npm run build:web 后重新打开，或先运行 npm run dev。")
             }
         }
+    }
+
+    private func fetchCoreHealth(completion: @escaping (CoreHealthSnapshot?) -> Void) {
+        var req = URLRequest(url: healthURL)
+        req.timeoutInterval = 1.2
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                completion(nil)
+                return
+            }
+            let appDict = json["app"] as? [String: Any]
+            let runtimeDict = json["runtime"] as? [String: Any]
+            let pidNum = runtimeDict?["pid"] as? NSNumber
+            let startedNum = runtimeDict?["startedAtMs"] as? NSNumber
+            let codeMtimeNum = runtimeDict?["codeMtimeMs"] as? NSNumber
+            let activeTurnNum = runtimeDict?["activeTurnCount"] as? NSNumber
+            completion(CoreHealthSnapshot(
+                appName: appDict?["name"] as? String,
+                version: appDict?["version"] as? String,
+                build: appDict?["build"] as? String,
+                runtimePid: pidNum.map { pid_t($0.intValue) },
+                runtimeStartedAtMs: startedNum?.doubleValue,
+                runtimePrototypeRoot: runtimeDict?["prototypeRoot"] as? String,
+                runtimeCodeMtimeMs: codeMtimeNum?.doubleValue,
+                activeTurnCount: activeTurnNum?.intValue
+            ))
+        }.resume()
     }
 
     private func checkHealth(completion: @escaping (Bool) -> Void) {
@@ -582,6 +662,172 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 self?.waitForHealth(attemptsLeft: attemptsLeft - 1, completion: completion)
             }
         }
+    }
+
+    private func waitForHealthDown(attemptsLeft: Int, completion: @escaping (Bool) -> Void) {
+        checkHealth { [weak self] alive in
+            if !alive {
+                completion(true)
+                return
+            }
+            if attemptsLeft <= 1 {
+                completion(false)
+                return
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.18) {
+                self?.waitForHealthDown(attemptsLeft: attemptsLeft - 1, completion: completion)
+            }
+        }
+    }
+
+    private func resolveActiveTurnCount(health: CoreHealthSnapshot, completion: @escaping (Int) -> Void) {
+        if let count = health.activeTurnCount {
+            completion(count)
+            return
+        }
+        guard let url = URL(string: "http://127.0.0.1:\(defaultPort)/api/rooms/active-turns") else {
+            completion(0)
+            return
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 1.0
+        URLSession.shared.dataTask(with: req) { data, response, error in
+            guard error == nil,
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200,
+                  let data = data,
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let running = json["runningRoomIds"] as? [Any] else {
+                completion(0)
+                return
+            }
+            completion(running.count)
+        }.resume()
+    }
+
+    private func readExpectedVersionMeta(expectedRoot: String) -> (version: String, build: String) {
+        var ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1"
+        var bld = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "001"
+        let pkgPath = (expectedRoot as NSString).appendingPathComponent("package.json")
+        if let data = FileManager.default.contents(atPath: pkgPath),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let v = json["version"] as? String, !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ver = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let b = json["tedcubBuild"] as? String, !b.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                bld = b.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return (ver, bld)
+    }
+
+    private func computeExpectedBackendCodeMtimeMs(rootDir: String) -> Double {
+        let fm = FileManager.default
+        var latestMs: Double = 0
+        func record(_ path: String) {
+            if let attrs = try? fm.attributesOfItem(atPath: path),
+               let date = attrs[.modificationDate] as? Date {
+                let ms = date.timeIntervalSince1970 * 1000.0
+                if ms > latestMs { latestMs = ms }
+            }
+        }
+        func walk(_ dir: String) {
+            guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
+            for name in entries {
+                if name.hasPrefix(".") || name == "node_modules" || name == "dist" { continue }
+                let full = (dir as NSString).appendingPathComponent(name)
+                var isDir: ObjCBool = false
+                guard fm.fileExists(atPath: full, isDirectory: &isDir) else { continue }
+                if isDir.boolValue {
+                    walk(full)
+                } else if !name.hasPrefix("verify-") && !name.hasPrefix("bench-") &&
+                          (name.hasSuffix(".ts") || name.hasSuffix(".mts") || name.hasSuffix(".mjs") || name.hasSuffix(".json")) {
+                    record(full)
+                }
+            }
+        }
+        record((rootDir as NSString).appendingPathComponent("package.json"))
+        for pkg in ["sop-kernel", "harness-auth", "provider-plugins", "harness-pi", "server"] {
+            walk((rootDir as NSString).appendingPathComponent("packages/\(pkg)/src"))
+        }
+        return latestMs
+    }
+
+    private func staleCoreReason(for health: CoreHealthSnapshot, expectedRoot: String) -> String? {
+        guard health.appName == "Tedcub" else { return nil }
+        guard health.runtimeStartedAtMs != nil else {
+            return "missing_runtime_fingerprint"
+        }
+        let expectedMeta = readExpectedVersionMeta(expectedRoot: expectedRoot)
+        if health.version != expectedMeta.version || health.build != expectedMeta.build {
+            return "version_mismatch(\(health.version ?? "?"):\(health.build ?? "?") != \(expectedMeta.version):\(expectedMeta.build))"
+        }
+        let stdExpectedRoot = URL(fileURLWithPath: expectedRoot).standardizedFileURL.resolvingSymlinksInPath().path
+        if let runningRoot = health.runtimePrototypeRoot {
+            let stdRunningRoot = URL(fileURLWithPath: runningRoot).standardizedFileURL.resolvingSymlinksInPath().path
+            if stdRunningRoot != stdExpectedRoot {
+                return "prototype_root_mismatch"
+            }
+        }
+        if let runningMtime = health.runtimeCodeMtimeMs {
+            let expectedMtime = computeExpectedBackendCodeMtimeMs(rootDir: expectedRoot)
+            if expectedMtime > runningMtime + 1500.0 {
+                return "backend_code_updated"
+            }
+        }
+        return nil
+    }
+
+    private func findListeningPid(port: Int) -> pid_t? {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        proc.arguments = ["-nP", "-t", "-iTCP:\(port)", "-sTCP:LISTEN"]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
+        for line in text.split(separator: "\n") {
+            if let pid = pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 {
+                return pid
+            }
+        }
+        return nil
+    }
+
+    private func readProcessInfo(pid: pid_t) -> (ppid: pid_t?, command: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/ps")
+        proc.arguments = ["-p", "\(pid)", "-o", "ppid=,command="]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        guard (try? proc.run()) != nil else { return (nil, "") }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if line.isEmpty { return (nil, "") }
+        let parts = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+        let ppid = parts.first.flatMap { pid_t($0) }
+        let cmd = parts.count > 1 ? String(parts[1]) : ""
+        return (ppid, cmd)
+    }
+
+    private func terminateStaleCoreProcess(pidHint: pid_t?) {
+        guard let targetPid = pidHint ?? findListeningPid(port: defaultPort), targetPid > 1 else {
+            return
+        }
+        var rootPid = targetPid
+        let info = readProcessInfo(pid: targetPid)
+        if let ppid = info.ppid, ppid > 1 {
+            let parentInfo = readProcessInfo(pid: ppid)
+            if parentInfo.command.contains("tsx") && parentInfo.command.contains("packages/server/src/index.ts") {
+                rootPid = ppid
+            }
+        }
+        terminateProcessTree(rootPid: rootPid)
     }
 
     private func findPrototypeRoot() -> String? {

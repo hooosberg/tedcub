@@ -61,6 +61,50 @@ function readAppVersionMeta(): {
   };
 }
 
+function computeBackendCodeMtimeMs(rootDir: string): number {
+  let latestMs = 0;
+  const checkFile = (filePath: string) => {
+    try {
+      const st = fs.statSync(filePath);
+      if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+    } catch {
+      // ignore missing paths
+    }
+  };
+  const walkSrc = (dirPath: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "dist") {
+        continue;
+      }
+      const fullPath = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        walkSrc(fullPath);
+      } else if (
+        entry.isFile() &&
+        !entry.name.startsWith("verify-") &&
+        !entry.name.startsWith("bench-") &&
+        (entry.name.endsWith(".ts") || entry.name.endsWith(".mts") || entry.name.endsWith(".mjs") || entry.name.endsWith(".json"))
+      ) {
+        checkFile(fullPath);
+      }
+    }
+  };
+  checkFile(path.join(rootDir, "package.json"));
+  for (const pkg of ["sop-kernel", "harness-auth", "provider-plugins", "harness-pi", "server"]) {
+    walkSrc(path.join(rootDir, "packages", pkg, "src"));
+  }
+  return Math.round(latestMs);
+}
+
+const serverStartedAtMs = Date.now();
+const serverBootCodeMtimeMs = computeBackendCodeMtimeMs(prototypeRoot);
+
 dotenv.config({ path: path.join(prototypeRoot, ".env") });
 
 const appVersionMeta = readAppVersionMeta();
@@ -402,6 +446,14 @@ app.get("/api/health", (c) => {
   return c.json({
     ok: true,
     app: appVersionMeta,
+    runtime: {
+      pid: process.pid,
+      startedAtMs: serverStartedAtMs,
+      prototypeRoot,
+      dataDir: defaultDataDir,
+      codeMtimeMs: serverBootCodeMtimeMs,
+      activeTurnCount: activeTurnHub.listRunningRoomIds().length,
+    },
     kernelConfig: kernel.getContextConfig(),
     llm: engine.getLlmPublicConfig(),
     providers: engine.listProviderPlugins(),
