@@ -4,7 +4,7 @@
   <p><strong>Bring-Your-Own-AI, Local-First Desktop Chat OS — The Flagship Reference App of <a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong></p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/download/v0.1.0/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Powered%20by-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Language-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="Bilingual EN / 中文" />

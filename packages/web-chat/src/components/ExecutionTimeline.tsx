@@ -1,4 +1,4 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as Collapsible from "@radix-ui/react-collapsible";
 import {
   AlertCircle,
@@ -12,6 +12,7 @@ import {
 import type { ExecutionStep, SopActivationSummary } from "../api";
 import { useAppPreferences } from "../preferences";
 import type { AppLanguage } from "../i18n";
+import { splitStreamTokens, useFramePacedText } from "../utils/streaming-motion";
 
 function localizeStepTitle(title: string, language: AppLanguage): string {
   if (language === "zh-CN") {
@@ -98,9 +99,9 @@ function buildWaterfallLines(steps: ExecutionStep[], language: AppLanguage): Wat
           .split(/\r?\n/)
           .map((l) => l.trim())
           .filter(Boolean);
-        // Preserve original line indices in React keys so streaming tokens update in-place
-        // without unmounting/re-triggering rise animations on every delta.
-        const startOffset = Math.max(0, thoughtLines.length - 16);
+        // Keep a generous rolling window so mid-stream lines aren't dropped from the top
+        // (dropping top lines shifts track scrollHeight and causes visual jumps).
+        const startOffset = Math.max(0, thoughtLines.length - 150);
         const recentLines = thoughtLines.slice(startOffset);
         recentLines.forEach((line, idx) => {
           lines.push({
@@ -191,61 +192,81 @@ function buildWaterfallLines(steps: ExecutionStep[], language: AppLanguage): Wat
   return lines;
 }
 
-/**
- * Smoothly paces bursty thinking chunks (e.g. 200~350 char blocks arriving every 2~3s)
- * into a calm, readable typewriter stream so the 4~5 line window glides upward organically
- * instead of freezing and jumping.
- */
-function usePacedThinkingText(targetText: string, active: boolean): string {
-  const [shownLen, setShownLen] = useState(targetText.length);
-  const targetRef = useRef(targetText);
-  const prevTargetRef = useRef(targetText);
-  targetRef.current = targetText;
+const MAX_WATERFALL_HEIGHT_PX = 88;
+const SOFT_TAIL_CHARS = 24;
+
+function LiveElapsedTimer({ startedAt }: { startedAt: number | null }) {
+  const [elapsedMs, setElapsedMs] = useState(0);
 
   useEffect(() => {
-    if (!active) {
-      setShownLen(targetText.length);
-      prevTargetRef.current = targetText;
-      return;
-    }
-    // Reset smoothly if a brand-new thinking step replaces an unrelated earlier string
-    if (
-      targetText.length < prevTargetRef.current.length ||
-      (prevTargetRef.current && !targetText.startsWith(prevTargetRef.current.slice(0, 24)))
-    ) {
-      setShownLen(0);
-    }
-    prevTargetRef.current = targetText;
-  }, [targetText, active]);
-
-  useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(() => {
-      setShownLen((prev) => {
-        const total = targetRef.current.length;
-        if (prev >= total) return total;
-        const remaining = total - prev;
-        // Calm reading pace (~5 chars/tick) that accelerates gracefully on large bursts
-        const step = remaining > 240 ? Math.ceil(remaining * 0.08) : remaining > 80 ? 7 : 4;
-        return Math.min(total, prev + step);
-      });
-    }, 26);
+    const origin = startedAt && startedAt > 0 ? startedAt : Date.now();
+    setElapsedMs(Math.max(0, Date.now() - origin));
+    const timer = window.setInterval(() => setElapsedMs(Math.max(0, Date.now() - origin)), 500);
     return () => window.clearInterval(timer);
-  }, [active]);
+  }, [startedAt]);
 
-  if (!active) return targetText;
-  return targetText.slice(0, Math.min(shownLen, targetText.length));
+  if (elapsedMs < 600) return null;
+  return (
+    <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
+      {formatDuration(elapsedMs)}
+    </span>
+  );
+}
+
+/**
+ * Renders an actively streaming plain-text line with prefix-stable token fade-in
+ * so newly revealed words soften into view instead of popping abruptly.
+ */
+function SoftStreamingLineText({
+  text,
+  active,
+}: {
+  text: string;
+  active: boolean;
+}) {
+  const rendered = useMemo(() => {
+    if (!active || !text) return text;
+    const tokens = splitStreamTokens(text);
+    const tailCutoff = Math.max(0, text.length - SOFT_TAIL_CHARS);
+    let prefix = "";
+    const tail: Array<{ start: number; text: string }> = [];
+    let cursor = 0;
+
+    for (const token of tokens) {
+      const start = cursor;
+      cursor += token.length;
+      if (cursor <= tailCutoff) {
+        prefix += token;
+      } else {
+        tail.push({ start, text: token });
+      }
+    }
+
+    return (
+      <>
+        {prefix && <span key="prefix">{prefix}</span>}
+        {tail.map((t) => (
+          <span key={t.start} className="stream-token-fade">
+            {t.text}
+          </span>
+        ))}
+      </>
+    );
+  }, [text, active]);
+
+  return <>{rendered}</>;
 }
 
 /**
  * Codex / Claude-inspired frameless live activity & thinking waterfall:
  * - Provider-agnostic: renders SOP guardrails, model phase, tool invocations (+ 1-line result),
  *   and (whenever the underlying engine provides it) smoothly paced live thinking text.
- * - While live (before final text starts): grows naturally up to ~4.5 lines with zero scrollbar,
- *   glides smoothly upward via rAF scroll interpolation, and softly fades older top lines.
+ * - While live (before final text starts): grows smoothly line-by-line up to ~4.5 lines,
+ *   glides upward with GPU-composited subpixel translate3d damping, softly fades older top lines,
+ *   and folds smoothly away once the main reply begins.
  * - Clicking anywhere expands the full chronological trace on demand.
  */
-export function ExecutionTimeline({
+export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   steps,
   sopActivation,
   live = false,
@@ -261,47 +282,46 @@ export function ExecutionTimeline({
   totalDurationMs?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const [elapsedMs, setElapsedMs] = useState(0);
-  const [isOverflowing, setIsOverflowing] = useState(false);
+  const wantWaterfall = live && !hasStartedText && !open;
+  const [renderWaterfall, setRenderWaterfall] = useState(wantWaterfall);
   const waterfallRef = useRef<HTMLDivElement | null>(null);
-  const rafScrollRef = useRef<number | null>(null);
+  const waterfallTrackRef = useRef<HTMLDivElement | null>(null);
+  const wantWaterfallRef = useRef(wantWaterfall);
+  wantWaterfallRef.current = wantWaterfall;
 
   useEffect(() => {
-    if (!live) {
-      setElapsedMs(0);
-      return;
+    if (wantWaterfall) {
+      setRenderWaterfall(true);
+    } else if (!live || open) {
+      // Collapse immediately when streaming ends or user expands full trace
+      setRenderWaterfall(false);
     }
-    const origin = startedAt && startedAt > 0 ? startedAt : Date.now();
-    setElapsedMs(Math.max(0, Date.now() - origin));
-    const timer = setInterval(() => setElapsedMs(Math.max(0, Date.now() - origin)), 200);
-    return () => clearInterval(timer);
-  }, [live, startedAt]);
-
-  const showLiveWaterfall = live && !hasStartedText && !open;
+  }, [wantWaterfall, live, open]);
 
   // Identify the latest active thinking step with streaming outputPreview for smooth typewriter pacing
   const latestThinkingStep = useMemo(() => {
-    if (!showLiveWaterfall || !steps) return null;
+    if (!renderWaterfall || !steps) return null;
     for (let i = steps.length - 1; i >= 0; i--) {
       const s = steps[i];
       if (s.kind === "thinking" && s.outputPreview?.trim()) return s;
     }
     return null;
-  }, [showLiveWaterfall, steps]);
+  }, [renderWaterfall, steps]);
 
-  const pacedThoughtText = usePacedThinkingText(
+  const pacedThoughtText = useFramePacedText(
     latestThinkingStep?.outputPreview?.trim() || "",
-    showLiveWaterfall && Boolean(latestThinkingStep),
+    wantWaterfall && Boolean(latestThinkingStep),
+    { baseCps: 75, backlogFactor: 3.2, maxCps: 1200, minIntervalMs: 16, resetOnPrefixMismatch: true },
   );
 
   const displaySteps = useMemo(() => {
-    if (!latestThinkingStep || !showLiveWaterfall) return steps || [];
+    if (!latestThinkingStep || !renderWaterfall) return steps || [];
     return (steps || []).map((s) =>
       s.id === latestThinkingStep.id
         ? { ...s, outputPreview: pacedThoughtText || s.outputPreview?.slice(0, 1) }
         : s,
     );
-  }, [steps, latestThinkingStep, pacedThoughtText, showLiveWaterfall]);
+  }, [steps, latestThinkingStep, pacedThoughtText, renderWaterfall]);
 
   const { language } = useAppPreferences();
   const isEn = language === "en";
@@ -309,59 +329,111 @@ export function ExecutionTimeline({
     () => buildWaterfallLines(displaySteps, language),
     [displaySteps, language],
   );
-  const waterfallSignature = useMemo(
-    () => `${waterfallLines.length}:${waterfallLines.reduce((acc, l) => acc + l.text.length, 0)}`,
-    [waterfallLines],
-  );
+  const waterfallLinesCount = waterfallLines.length;
 
-  // Smooth rAF scroll interpolation so wrapped lines glide upward softly into the top fade mask
-  useLayoutEffect(() => {
-    if (!showLiveWaterfall) {
-      setIsOverflowing(false);
-      if (rafScrollRef.current !== null) {
-        cancelAnimationFrame(rafScrollRef.current);
-        rafScrollRef.current = null;
+  // Sub-pixel damped height + translate3d upward glide (no scrollTop integer quantization, no React re-renders per frame)
+  const animStateRef = useRef({
+    height: 0,
+    offset: 0,
+    peakOpenHeight: 24,
+    lastTs: null as number | null,
+    rafId: null as number | null,
+  });
+
+  const ensureLoopRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (!renderWaterfall) {
+      ensureLoopRef.current = null;
+      if (animStateRef.current.rafId !== null) {
+        cancelAnimationFrame(animStateRef.current.rafId);
+        animStateRef.current.rafId = null;
       }
+      animStateRef.current.height = 0;
+      animStateRef.current.offset = 0;
+      animStateRef.current.lastTs = null;
       return;
     }
-    const el = waterfallRef.current;
-    if (!el) return;
 
-    const animateToBottom = () => {
-      const target = Math.max(0, el.scrollHeight - el.clientHeight);
-      setIsOverflowing(target > 2);
-      const diff = target - el.scrollTop;
-      if (Math.abs(diff) <= 0.75) {
-        el.scrollTop = target;
-        rafScrollRef.current = null;
+    const viewportEl = waterfallRef.current;
+    const trackEl = waterfallTrackRef.current;
+    if (!viewportEl || !trackEl) return;
+
+    const stepMotion = (now: number) => {
+      const state = animStateRef.current;
+      const prevTs = state.lastTs;
+      state.lastTs = now;
+      const dt = prevTs === null ? 1 / 60 : Math.min(0.05, Math.max(0.001, (now - prevTs) / 1000));
+
+      const contentH = trackEl.scrollHeight;
+      const isWanting = wantWaterfallRef.current;
+      const targetHeight = isWanting ? Math.min(contentH, MAX_WATERFALL_HEIGHT_PX) : 0;
+      if (isWanting && targetHeight > 0) {
+        state.peakOpenHeight = Math.max(24, targetHeight);
+      }
+      const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+
+      const heightLambda = isWanting ? 15 : 18;
+      const offsetLambda = 11;
+      const alphaH = 1 - Math.exp(-heightLambda * dt);
+      const alphaY = 1 - Math.exp(-offsetLambda * dt);
+
+      const diffH = targetHeight - state.height;
+      const diffY = targetOffset - state.offset;
+
+      state.height = Math.abs(diffH) <= 0.35 ? targetHeight : state.height + diffH * alphaH;
+      state.offset = Math.abs(diffY) <= 0.35 ? targetOffset : state.offset + diffY * alphaY;
+
+      viewportEl.style.height = `${Math.max(0, state.height).toFixed(2)}px`;
+      viewportEl.style.opacity = isWanting
+        ? "1"
+        : Math.max(0, Math.min(1, state.height / Math.max(1, state.peakOpenHeight))).toFixed(3);
+      viewportEl.classList.toggle("thinking-waterfall-viewport--faded", targetOffset > 2);
+      trackEl.style.transform = `translate3d(0, -${Math.max(0, state.offset).toFixed(2)}px, 0)`;
+
+      const settled = Math.abs(targetHeight - state.height) <= 0.35 && Math.abs(targetOffset - state.offset) <= 0.35;
+      if (settled) {
+        state.rafId = null;
+        state.lastTs = null;
+        if (!isWanting && state.height <= 0.4) {
+          setRenderWaterfall(false);
+        }
         return;
       }
-      el.scrollTop += diff * 0.24;
-      rafScrollRef.current = requestAnimationFrame(animateToBottom);
+
+      state.rafId = requestAnimationFrame(stepMotion);
     };
 
-    if (rafScrollRef.current !== null) {
-      cancelAnimationFrame(rafScrollRef.current);
-    }
-    rafScrollRef.current = requestAnimationFrame(animateToBottom);
+    const ensureLoop = () => {
+      if (animStateRef.current.rafId === null) {
+        animStateRef.current.lastTs = null;
+        animStateRef.current.rafId = requestAnimationFrame(stepMotion);
+      }
+    };
+    ensureLoopRef.current = ensureLoop;
+    ensureLoop();
 
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(() => {
-        if (rafScrollRef.current === null) {
-          rafScrollRef.current = requestAnimationFrame(animateToBottom);
-        }
-      });
-      ro.observe(el);
+      ro = new ResizeObserver(() => ensureLoop());
+      ro.observe(trackEl);
     }
+
     return () => {
+      ensureLoopRef.current = null;
       ro?.disconnect();
-      if (rafScrollRef.current !== null) {
-        cancelAnimationFrame(rafScrollRef.current);
-        rafScrollRef.current = null;
+      if (animStateRef.current.rafId !== null) {
+        cancelAnimationFrame(animStateRef.current.rafId);
+        animStateRef.current.rafId = null;
       }
     };
-  }, [showLiveWaterfall, waterfallSignature]);
+  }, [renderWaterfall]);
+
+  useEffect(() => {
+    if (renderWaterfall) {
+      ensureLoopRef.current?.();
+    }
+  }, [renderWaterfall, wantWaterfall, waterfallLinesCount]);
 
   if (!steps || steps.length === 0) return null;
 
@@ -431,11 +503,7 @@ export function ExecutionTimeline({
             {live ? liveLabel : doneLabel}
           </span>
 
-          {live && !hasStartedText && elapsedMs >= 600 && (
-            <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
-              {formatDuration(elapsedMs)}
-            </span>
-          )}
+          {live && !hasStartedText && <LiveElapsedTimer startedAt={startedAt} />}
 
           {live && !hasStartedText && toolCount > 0 && (
             <span className="shrink-0 text-[11px] text-slate-400">
@@ -452,7 +520,7 @@ export function ExecutionTimeline({
       </Collapsible.Trigger>
 
       {/* Frameless 4~5 line max-height plain-text live activity window (zero scrollbar, smooth upward glide) */}
-      {showLiveWaterfall && (
+      {renderWaterfall && (
         <div
           ref={waterfallRef}
           onClick={() => setOpen(true)}
@@ -465,15 +533,13 @@ export function ExecutionTimeline({
             }
           }}
           title={isEn ? "Click to expand full reasoning trace" : "点击展开完整思考与执行过程"}
-          className={`thinking-waterfall-viewport mt-0.5 w-full max-w-full cursor-pointer select-none ${
-            isOverflowing ? "thinking-waterfall-viewport--faded" : ""
-          }`}
+          className="thinking-waterfall-viewport mt-0.5 w-full max-w-full cursor-pointer select-none"
         >
-          <div className="flex flex-col space-y-1">
+          <div ref={waterfallTrackRef} className="thinking-waterfall-track flex flex-col space-y-1">
             {waterfallLines.map((line, idx) => {
               const isLatest = idx === waterfallLines.length - 1;
               const isTypingThought =
-                isLatest && Boolean(latestThinkingStep) && Boolean(pacedThoughtText);
+                wantWaterfall && isLatest && Boolean(latestThinkingStep) && Boolean(pacedThoughtText);
               const colorClass =
                 line.tone === "error"
                   ? "text-rose-600"
@@ -489,13 +555,13 @@ export function ExecutionTimeline({
               return (
                 <div
                   key={line.key}
-                  className={`text-[12.5px] leading-[1.58] transition-colors duration-200 ${
+                  className={`thinking-line-enter text-[12.5px] leading-[1.58] transition-colors duration-200 ${
                     line.wrap
                       ? "whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
                       : "truncate"
                   } ${colorClass}`}
                 >
-                  {line.text}
+                  <SoftStreamingLineText text={line.text} active={isTypingThought} />
                   {isTypingThought && <span className="thinking-caret" aria-hidden="true" />}
                 </div>
               );
@@ -550,4 +616,4 @@ export function ExecutionTimeline({
       </Collapsible.Content>
     </Collapsible.Root>
   );
-}
+});

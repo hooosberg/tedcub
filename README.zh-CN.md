@@ -4,7 +4,7 @@
   <p><strong>自带 AI 的本地优先 SOP 原生桌面聊天操作系统 — <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 开源协议的旗舰参考实例</strong></p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="最新版本" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/download/v0.1.0/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-下载%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-下载%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/底层协议-SOP.md%20v0.3-10b981" alt="底层协议 SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="MIT 开源协议" /></a>
     <img src="https://img.shields.io/badge/双语界面-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="中英双语" />

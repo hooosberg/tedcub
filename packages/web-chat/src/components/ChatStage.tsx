@@ -67,6 +67,7 @@ import {
   type SquadPlanSpec,
   type SquadRemoveSpec,
 } from "../plugins/squad-board";
+import type { AppLanguage } from "../i18n";
 import { useAppPreferences } from "../preferences";
 import {
   formatBubbleTimestamp,
@@ -76,6 +77,7 @@ import {
   shouldShowDayDivider,
   shouldShowWithinDayTimePill,
 } from "../utils/chat-time";
+import { useFramePacedText } from "../utils/streaming-motion";
 
 interface ChatStageProps {
   room: VirtualRoom;
@@ -184,41 +186,6 @@ function formatBytes(size: number): string {
   if (size < 1024) return `${size}B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
   return `${(size / (1024 * 1024)).toFixed(1)}MB`;
-}
-
-/**
- * Throttles incoming SSE deltas on a steady ~36ms frame cadence so fast model bursts
- * render like calm, legible typing instead of flickering every millisecond.
- */
-function useSmoothedStreamingText(rawText: string, active: boolean): string {
-  const [displayed, setDisplayed] = useState(rawText);
-  const latestRef = useRef(rawText);
-  latestRef.current = rawText;
-
-  useEffect(() => {
-    if (!active) {
-      setDisplayed(rawText);
-      return;
-    }
-    if (!rawText) {
-      setDisplayed("");
-      return;
-    }
-    const timer = window.setInterval(() => {
-      setDisplayed((prev) => {
-        const target = latestRef.current;
-        if (prev === target) return prev;
-        // Catch up smoothly in calm chunks when large bursts arrive
-        const gap = target.length - prev.length;
-        if (gap <= 18) return target;
-        const step = Math.max(12, Math.ceil(gap * 0.42));
-        return target.slice(0, prev.length + step);
-      });
-    }, 36);
-    return () => window.clearInterval(timer);
-  }, [active, rawText === ""]);
-
-  return active ? displayed : rawText;
 }
 
 function UserPlainTextWithLinks({
@@ -597,6 +564,62 @@ function GroupOriginContextCard({
     </div>
   );
 }
+
+const LiveStreamingReplyBubble = React.memo(function LiveStreamingReplyBubble({
+  streamingText,
+  sending,
+  roomId,
+  language,
+  enableSquadPlugin,
+  onOpenArtifact,
+}: {
+  streamingText: string;
+  sending: boolean;
+  roomId: string;
+  language: AppLanguage;
+  enableSquadPlugin: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const smoothStreamingText = useFramePacedText(streamingText, sending, {
+    baseCps: 95,
+    backlogFactor: 5.0,
+    maxCps: 2200,
+    minIntervalMs: 28,
+  });
+
+  if (!smoothStreamingText) return null;
+
+  const liveSquad = enableSquadPlugin
+    ? extractSquadPlanFromMessage(smoothStreamingText, language)
+    : { displayMarkdown: smoothStreamingText, plan: null, streamingDraftPending: false };
+
+  return (
+    <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+      {liveSquad.displayMarkdown && (
+        <MarkdownRenderer
+          text={liveSquad.displayMarkdown}
+          streaming
+          onOpenArtifact={onOpenArtifact}
+        />
+      )}
+      {liveSquad.streamingDraftPending && (
+        <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/70">
+          <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
+          <span>
+            {language === "en" ? "Preparing team plan…" : "正在整理群聊分工方案…"}
+          </span>
+        </div>
+      )}
+      {liveSquad.plan && (
+        <SquadDispatchCard
+          recordKey={`${roomId}:streaming`}
+          plan={liveSquad.plan}
+          disabled
+        />
+      )}
+    </div>
+  );
+});
 
 const ChatMessageList = React.memo(function ChatMessageList({
   messages,
@@ -1161,9 +1184,97 @@ export function ChatStage({
     }
   }, [messages.length]);
 
-  const smoothStreamingText = useSmoothedStreamingText(streamingText, sending);
+  const lastScrollTopRef = useRef<number>(0);
+
+  const scrollChaseRef = useRef<{
+    active: boolean;
+    rafId: number | null;
+    virtualTop: number;
+    lastWrittenTop: number;
+    lastTs: number | null;
+  }>({
+    active: false,
+    rafId: null,
+    virtualTop: 0,
+    lastWrittenTop: 0,
+    lastTs: null,
+  });
+
+  const stopAutoChase = useCallback(() => {
+    const chase = scrollChaseRef.current;
+    if (chase.rafId !== null) {
+      cancelAnimationFrame(chase.rafId);
+      chase.rafId = null;
+    }
+    chase.active = false;
+    chase.lastTs = null;
+  }, []);
+
+  const startSmoothBottomChase = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const chase = scrollChaseRef.current;
+    if (!chase.active) {
+      chase.active = true;
+      chase.virtualTop = el.scrollTop;
+      chase.lastWrittenTop = el.scrollTop;
+      chase.lastTs = null;
+    }
+    if (chase.rafId !== null) return;
+
+    const step = (now: number) => {
+      const container = scrollContainerRef.current;
+      if (
+        !container ||
+        !isNearBottomRef.current ||
+        isResizeLockActiveRef.current ||
+        pendingPrependAnchorRef.current !== null ||
+        Boolean(highlightedMessageIdRef.current)
+      ) {
+        stopAutoChase();
+        return;
+      }
+
+      const target = Math.max(0, container.scrollHeight - container.clientHeight);
+      const prevTs = chase.lastTs;
+      chase.lastTs = now;
+      const dt = prevTs === null ? 1 / 60 : Math.min(0.05, Math.max(0.001, (now - prevTs) / 1000));
+
+      if (container.scrollTop > chase.virtualTop + 2) {
+        chase.virtualTop = container.scrollTop;
+      }
+
+      const diff = target - chase.virtualTop;
+      if (diff <= 0.45) {
+        chase.virtualTop = target;
+        chase.lastWrittenTop = target;
+        if (Math.abs(container.scrollTop - target) >= 0.4) {
+          container.scrollTop = target;
+        }
+        lastScrollTopRef.current = container.scrollTop;
+        chase.rafId = null;
+        chase.active = false;
+        chase.lastTs = null;
+        readingAnchorRef.current = { pinnedBottom: true };
+        return;
+      }
+
+      const lambda = diff > 160 ? 16 : 11.5;
+      const alpha = 1 - Math.exp(-lambda * dt);
+      chase.virtualTop += diff * alpha;
+      chase.lastWrittenTop = chase.virtualTop;
+      container.scrollTop = chase.virtualTop;
+      lastScrollTopRef.current = container.scrollTop;
+      readingAnchorRef.current = { pinnedBottom: true };
+
+      chase.rafId = requestAnimationFrame(step);
+    };
+
+    chase.rafId = requestAnimationFrame(step);
+  }, [stopAutoChase]);
 
   const scrollToBottom = (smooth = false) => {
+    stopAutoChase();
     const el = scrollContainerRef.current;
     if (!el) return;
     if (smooth) {
@@ -1171,6 +1282,7 @@ export function ChatStage({
     } else {
       el.scrollTop = el.scrollHeight;
     }
+    lastScrollTopRef.current = el.scrollTop;
     isNearBottomRef.current = true;
     readingAnchorRef.current = { pinnedBottom: true };
     setShowScrollBottomBtn(false);
@@ -1178,6 +1290,7 @@ export function ChatStage({
 
   // Snap to bottom cleanly when switching rooms (with timer fallback when rAF is throttled in background tabs)
   useEffect(() => {
+    stopAutoChase();
     pendingPrependAnchorRef.current = null;
     initialScrollSettledRef.current = false;
     autoLoadLockRef.current = false;
@@ -1295,57 +1408,100 @@ export function ChatStage({
     });
     containerRo.observe(container);
 
-    // Also re-lock if inner bubbles reflow 1 frame after a width change (e.g. collapsible bubbles / images)
+    // Also re-lock on resize, OR smoothly chase bottom when live content grows while pinned near bottom
     let contentRo: ResizeObserver | null = null;
     if (content) {
       contentRo = new ResizeObserver(() => {
-        if (!isResizeLockActiveRef.current) return;
         if (pendingPrependAnchorRef.current !== null) return;
-        restoreReadingAnchor(container);
+        if (isResizeLockActiveRef.current) {
+          restoreReadingAnchor(container);
+          return;
+        }
+        if (
+          initialScrollSettledRef.current &&
+          isNearBottomRef.current &&
+          !isViewingHistoricalSegment &&
+          !highlightedMessageIdRef.current
+        ) {
+          startSmoothBottomChase();
+        }
       });
       contentRo.observe(content);
     }
 
-    // Any deliberate user scroll immediately releases resize-lock so manual scrolling stays 100% responsive
-    const onUserScrollIntent = () => {
+    // Deliberate user scroll releases resize-lock and immediately yields auto-chase when scrolling up
+    const onWheelIntent = (e: WheelEvent) => {
       if (isResizeLockActiveRef.current) {
         releaseResizeLock();
       }
+      if (e.deltaY < -2) {
+        stopAutoChase();
+        if (container.scrollHeight > container.clientHeight + 20) {
+          isNearBottomRef.current = false;
+          readingAnchorRef.current = captureReadingAnchor(container);
+        }
+      }
     };
-    container.addEventListener("wheel", onUserScrollIntent, { passive: true });
-    container.addEventListener("touchstart", onUserScrollIntent, { passive: true });
-    container.addEventListener("pointerdown", onUserScrollIntent, { passive: true });
+    const onTouchIntent = () => {
+      if (isResizeLockActiveRef.current) {
+        releaseResizeLock();
+      }
+      stopAutoChase();
+    };
+    const onPointerDownIntent = (e: PointerEvent) => {
+      if (isResizeLockActiveRef.current) {
+        releaseResizeLock();
+      }
+      if (e.target === container) {
+        stopAutoChase();
+      }
+    };
+    container.addEventListener("wheel", onWheelIntent, { passive: true });
+    container.addEventListener("touchstart", onTouchIntent, { passive: true });
+    container.addEventListener("pointerdown", onPointerDownIntent, { passive: true });
 
     return () => {
       containerRo.disconnect();
       contentRo?.disconnect();
-      container.removeEventListener("wheel", onUserScrollIntent);
-      container.removeEventListener("touchstart", onUserScrollIntent);
-      container.removeEventListener("pointerdown", onUserScrollIntent);
+      container.removeEventListener("wheel", onWheelIntent);
+      container.removeEventListener("touchstart", onTouchIntent);
+      container.removeEventListener("pointerdown", onPointerDownIntent);
       if (pendingRaf !== null) cancelAnimationFrame(pendingRaf);
       releaseResizeLock();
+      stopAutoChase();
     };
-  }, [room.id, restoreReadingAnchor, triggerResizeAnchorLock]);
+  }, [
+    room.id,
+    isViewingHistoricalSegment,
+    captureReadingAnchor,
+    restoreReadingAnchor,
+    triggerResizeAnchorLock,
+    startSmoothBottomChase,
+    stopAutoChase,
+  ]);
 
-  // Smart stick-to-bottom: only follows when user is already near bottom (and not prepending older history or jumping to a search hit)
+  // Smart damped stick-to-bottom: smoothly eases upward when content grows near bottom
   useLayoutEffect(() => {
     if (
+      !initialScrollSettledRef.current ||
       isViewingHistoricalSegment ||
       pendingPrependAnchorRef.current !== null ||
-      Boolean(highlightedMessageIdRef.current)
+      Boolean(highlightedMessageIdRef.current) ||
+      isResizeLockActiveRef.current
     ) {
       return;
     }
     if (isNearBottomRef.current) {
-      scrollToBottom(false);
+      startSmoothBottomChase();
     }
   }, [
     messages.length,
     sending,
     streamingSteps.length,
-    smoothStreamingText,
+    streamingText,
     liveReview?.members.map((m) => m.text.length).join(","),
     isViewingHistoricalSegment,
+    startSmoothBottomChase,
   ]);
 
   // Scroll smoothly to a search-targeted message when highlightedMessageId is present in current feed
@@ -1385,8 +1541,24 @@ export function ChatStage({
       initialScrollSettledRef.current = true;
     }
 
+    const chase = scrollChaseRef.current;
+    if (chase.active) {
+      if (el.scrollTop < chase.lastWrittenTop - 6) {
+        stopAutoChase();
+      } else {
+        lastScrollTopRef.current = el.scrollTop;
+        isNearBottomRef.current = true;
+        readingAnchorRef.current = { pinnedBottom: true };
+        setShowScrollBottomBtn(false);
+        return;
+      }
+    }
+
+    const prevScrollTop = lastScrollTopRef.current;
+    lastScrollTopRef.current = el.scrollTop;
+    const scrolledUp = el.scrollTop < prevScrollTop - 1;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distance < 90;
+    const near = scrolledUp ? distance <= 8 : distance < 90;
     isNearBottomRef.current = near;
     readingAnchorRef.current = captureReadingAnchor(el);
     setShowScrollBottomBtn(!near && distance > 200);
@@ -1611,7 +1783,7 @@ export function ChatStage({
                     }
                     live
                     startedAt={streamingStartedAt}
-                    hasStartedText={Boolean(smoothStreamingText)}
+                    hasStartedText={Boolean(streamingText)}
                   />
 
                   {pendingApprovals.length > 0 && onResolveApproval && (
@@ -1626,37 +1798,14 @@ export function ChatStage({
                     </div>
                   )}
 
-                  {smoothStreamingText && (() => {
-                    const liveSquad = enableSquadPlugin
-                      ? extractSquadPlanFromMessage(smoothStreamingText, language)
-                      : { displayMarkdown: smoothStreamingText, plan: null, streamingDraftPending: false };
-                    return (
-                      <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
-                        {liveSquad.displayMarkdown && (
-                          <MarkdownRenderer
-                            text={liveSquad.displayMarkdown}
-                            streaming
-                            onOpenArtifact={onOpenArtifact}
-                          />
-                        )}
-                        {liveSquad.streamingDraftPending && (
-                          <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/70">
-                            <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
-                            <span>
-                              {language === "en" ? "Preparing team plan…" : "正在整理群聊分工方案…"}
-                            </span>
-                          </div>
-                        )}
-                        {liveSquad.plan && (
-                          <SquadDispatchCard
-                            recordKey={`${room.id}:streaming`}
-                            plan={liveSquad.plan}
-                            disabled
-                          />
-                        )}
-                      </div>
-                    );
-                  })()}
+                  <LiveStreamingReplyBubble
+                    streamingText={streamingText}
+                    sending={sending}
+                    roomId={room.id}
+                    language={language}
+                    enableSquadPlugin={Boolean(enableSquadPlugin)}
+                    onOpenArtifact={onOpenArtifact}
+                  />
                 </div>
               </div>
             );

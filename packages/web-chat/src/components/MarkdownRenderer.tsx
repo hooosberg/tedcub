@@ -9,6 +9,7 @@ import {
   InlineFileLink,
   rewriteBareLocalPathsForDisplay,
 } from "../utils/file-link";
+import { splitStreamTokens } from "../utils/streaming-motion";
 
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = (url || "").trim();
@@ -91,6 +92,302 @@ function CodeBlock({
   );
 }
 
+const FADE_SKIP_TAGS = new Set(["pre", "code", "a", "svg", "math", "script", "style"]);
+
+interface HastNodeLike {
+  type: string;
+  tagName?: string;
+  value?: string;
+  properties?: Record<string, unknown>;
+  children?: HastNodeLike[];
+}
+
+const STREAM_FADE_TAIL_CHARS = 32;
+
+/**
+ * Rehype plugin used strictly while streaming: keeps prefix text as plain nodes
+ * and only splits the trailing ~32 chars into soft-fading inline spans,
+ * preventing O(N) animated DOM span churn inside long streaming paragraphs.
+ */
+function rehypeStreamTokenFade() {
+  return (tree: HastNodeLike) => {
+    let totalChars = 0;
+    const countChars = (node: HastNodeLike) => {
+      if (!node.children || node.children.length === 0) return;
+      if (node.type === "element" && node.tagName && FADE_SKIP_TAGS.has(node.tagName)) return;
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string") {
+          totalChars += child.value.length;
+        } else {
+          countChars(child);
+        }
+      }
+    };
+    countChars(tree);
+
+    const tailCutoff = Math.max(0, totalChars - STREAM_FADE_TAIL_CHARS);
+    let cursor = 0;
+
+    const visit = (node: HastNodeLike) => {
+      if (!node.children || node.children.length === 0) return;
+      if (node.type === "element" && node.tagName && FADE_SKIP_TAGS.has(node.tagName)) {
+        return;
+      }
+
+      const nextChildren: HastNodeLike[] = [];
+      let changed = false;
+
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string") {
+          const start = cursor;
+          const end = start + child.value.length;
+          cursor = end;
+
+          if (end <= tailCutoff || !child.value.trim()) {
+            nextChildren.push(child);
+            continue;
+          }
+
+          changed = true;
+          const localCut = Math.max(0, tailCutoff - start);
+          if (localCut > 0) {
+            nextChildren.push({ type: "text", value: child.value.slice(0, localCut) });
+          }
+          for (const token of splitStreamTokens(child.value.slice(localCut))) {
+            if (!token.trim()) {
+              nextChildren.push({ type: "text", value: token });
+            } else {
+              nextChildren.push({
+                type: "element",
+                tagName: "span",
+                properties: { className: ["stream-token-fade"] },
+                children: [{ type: "text", value: token }],
+              });
+            }
+          }
+        } else {
+          visit(child);
+          nextChildren.push(child);
+        }
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    visit(tree);
+  };
+}
+
+/**
+ * Splits streaming markdown on blank-line block boundaries outside fenced code blocks,
+ * keeping loose lists and blockquotes intact so completed blocks stay memoized (O(1) per frame).
+ */
+function splitStreamingMarkdownBlocks(markdown: string): string[] {
+  if (!markdown) return [];
+  if (/^\[[^\]]+\]:\s/m.test(markdown)) return [markdown];
+
+  const lines = markdown.split("\n");
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+  let sawBlankSinceContent = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        if (sawBlankSinceContent && current.length > 0) {
+          blocks.push(current.join("\n"));
+          current = [];
+          sawBlankSinceContent = false;
+        }
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+      }
+      current.push(line);
+      continue;
+    }
+
+    if (inFence) {
+      current.push(line);
+      continue;
+    }
+
+    if (line.trim() === "") {
+      if (current.length > 0) {
+        sawBlankSinceContent = true;
+      }
+      continue;
+    }
+
+    if (sawBlankSinceContent && current.length > 0) {
+      const isContinuation = /^ {0,3}(?:[-*+]|\d+[.)]|>)\s/.test(line);
+      if (!isContinuation) {
+        blocks.push(current.join("\n"));
+        current = [];
+      } else {
+        current.push("");
+      }
+      sawBlankSinceContent = false;
+    }
+
+    current.push(line);
+  }
+
+  if (current.length > 0) {
+    blocks.push(current.join("\n"));
+  }
+
+  return blocks.length > 0 ? blocks : [markdown];
+}
+
+const STATIC_REHYPE_PLUGINS = [[rehypeHighlight, { detect: false, ignoreMissing: true }]] as never;
+const STREAMING_REHYPE_PLUGINS = [
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
+  rehypeStreamTokenFade,
+] as never;
+
+const MarkdownSegment = React.memo(function MarkdownSegment({
+  text,
+  streaming,
+  softWrap,
+  onDark,
+  onOpenArtifact,
+}: {
+  text: string;
+  streaming: boolean;
+  softWrap: boolean;
+  onDark: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const components = useMemo(
+    () => ({
+      pre({ children }: { children?: React.ReactNode }) {
+        return <>{children}</>;
+      },
+      table({ children }: { children?: React.ReactNode }) {
+        return (
+          <div className="my-2 max-w-full overflow-x-auto">
+            <table>{children}</table>
+          </div>
+        );
+      },
+      code({
+        className,
+        children,
+        ...props
+      }: React.ComponentPropsWithoutRef<"code">) {
+        const rawStr = String(children).trim();
+        const isBlock = Boolean(className) || String(children).includes("\n");
+        if (!isBlock) {
+          if (onOpenArtifact && isLikelyLocalFilePath(rawStr)) {
+            return (
+              <InlineFileLink
+                targetPath={rawStr}
+                onDark={onDark}
+                onOpenArtifact={onOpenArtifact}
+              />
+            );
+          }
+          return (
+            <code className="inline-code break-words [overflow-wrap:anywhere]" {...props}>
+              {children}
+            </code>
+          );
+        }
+        return (
+          <CodeBlock className={className} softWrap={softWrap}>
+            {children}
+          </CodeBlock>
+        );
+      },
+      a({ href, children }: { href?: string; children?: React.ReactNode }) {
+        const labelText = extractNodePlainText(children).trim();
+        if (href && onOpenArtifact && isLikelyLocalFilePath(href)) {
+          return (
+            <InlineFileLink
+              targetPath={href}
+              label={labelText}
+              onDark={onDark}
+              onOpenArtifact={onOpenArtifact}
+            />
+          );
+        }
+        if (onOpenArtifact && isLikelyLocalFilePath(labelText)) {
+          return (
+            <InlineFileLink
+              targetPath={labelText}
+              onDark={onDark}
+              onOpenArtifact={onOpenArtifact}
+            />
+          );
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => e.stopPropagation()}
+            className={`inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
+              onDark
+                ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
+                : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
+            }`}
+          >
+            <span>{children}</span>
+            {href && /^https?:\/\//i.test(href) && (
+              <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
+            )}
+          </a>
+        );
+      },
+      img({ src, alt }: { src?: string; alt?: string }) {
+        if (!src) return null;
+        if (onOpenArtifact && isLikelyLocalFilePath(src)) {
+          const norm = normalizeArtifactPath(src);
+          const cleanLabel = getCleanFileName(norm, alt);
+          return (
+            <InlineFileLink
+              targetPath={norm}
+              label={cleanLabel}
+              onDark={onDark}
+              onOpenArtifact={onOpenArtifact}
+            />
+          );
+        }
+        return (
+          <img
+            src={src}
+            alt={alt || ""}
+            className="my-2 max-h-64 max-w-full rounded-xl border border-slate-200/80 object-contain"
+          />
+        );
+      },
+    }),
+    [softWrap, onDark, onOpenArtifact],
+  );
+
+  return (
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      rehypePlugins={streaming ? STREAMING_REHYPE_PLUGINS : STATIC_REHYPE_PLUGINS}
+      urlTransform={safeMarkdownUrlTransform}
+      components={components}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+});
+
 export const MarkdownRenderer = React.memo(function MarkdownRenderer({
   text,
   streaming = false,
@@ -109,118 +406,27 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
     [text, Boolean(onOpenArtifact)],
   );
 
+  const blocks = useMemo(
+    () => (streaming ? splitStreamingMarkdownBlocks(preparedText) : [preparedText]),
+    [preparedText, streaming],
+  );
+
   return (
     <div
       className={`chat-markdown min-w-0 max-w-full ${
         onDark ? "chat-markdown--on-dark" : ""
       } ${softWrap ? "break-words [overflow-wrap:anywhere]" : ""}`}
     >
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
-        urlTransform={safeMarkdownUrlTransform}
-        components={{
-          pre({ children }) {
-            return <>{children}</>;
-          },
-          table({ children }) {
-            return (
-              <div className="my-2 max-w-full overflow-x-auto">
-                <table>{children}</table>
-              </div>
-            );
-          },
-          code({ className, children, ...props }) {
-            const rawStr = String(children).trim();
-            const isBlock = Boolean(className) || String(children).includes("\n");
-            if (!isBlock) {
-              if (onOpenArtifact && isLikelyLocalFilePath(rawStr)) {
-                return (
-                  <InlineFileLink
-                    targetPath={rawStr}
-                    onDark={onDark}
-                    onOpenArtifact={onOpenArtifact}
-                  />
-                );
-              }
-              return (
-                <code className="inline-code break-words [overflow-wrap:anywhere]" {...props}>
-                  {children}
-                </code>
-              );
-            }
-            return (
-              <CodeBlock className={className} softWrap={softWrap}>
-                {children}
-              </CodeBlock>
-            );
-          },
-          a({ href, children }) {
-            const labelText = extractNodePlainText(children).trim();
-            if (href && onOpenArtifact && isLikelyLocalFilePath(href)) {
-              return (
-                <InlineFileLink
-                  targetPath={href}
-                  label={labelText}
-                  onDark={onDark}
-                  onOpenArtifact={onOpenArtifact}
-                />
-              );
-            }
-            if (onOpenArtifact && isLikelyLocalFilePath(labelText)) {
-              return (
-                <InlineFileLink
-                  targetPath={labelText}
-                  onDark={onDark}
-                  onOpenArtifact={onOpenArtifact}
-                />
-              );
-            }
-            return (
-              <a
-                href={href}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => e.stopPropagation()}
-                className={`inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
-                  onDark
-                    ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
-                    : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
-                }`}
-              >
-                <span>{children}</span>
-                {href && /^https?:\/\//i.test(href) && (
-                  <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
-                )}
-              </a>
-            );
-          },
-          img({ src, alt }) {
-            if (!src) return null;
-            if (onOpenArtifact && isLikelyLocalFilePath(src)) {
-              const norm = normalizeArtifactPath(src);
-              const cleanLabel = getCleanFileName(norm, alt);
-              return (
-                <InlineFileLink
-                  targetPath={norm}
-                  label={cleanLabel}
-                  onDark={onDark}
-                  onOpenArtifact={onOpenArtifact}
-                />
-              );
-            }
-            return (
-              <img
-                src={src}
-                alt={alt || ""}
-                className="my-2 max-h-64 max-w-full rounded-xl border border-slate-200/80 object-contain"
-              />
-            );
-          },
-        }}
-      >
-        {preparedText}
-      </ReactMarkdown>
+      {blocks.map((blockText, idx) => (
+        <MarkdownSegment
+          key={streaming ? `sb_${idx}` : "static"}
+          text={blockText}
+          streaming={streaming}
+          softWrap={softWrap}
+          onDark={onDark}
+          onOpenArtifact={onOpenArtifact}
+        />
+      ))}
       {streaming && <span className="chat-typing-cursor" aria-hidden="true" />}
     </div>
   );
