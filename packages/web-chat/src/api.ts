@@ -441,6 +441,7 @@ export interface RoomTurnStatusEvent {
   roomId: string;
   runId: string;
   status: "running" | "waiting_approval" | "completed" | "aborted" | "error";
+  startedAt?: number;
   room?: VirtualRoom;
   partialSaved?: boolean;
   hasInteractivePrompt?: boolean;

@@ -84,7 +84,7 @@ const INTERNAL_SUBDIR_NAMES = new Set([
 ]);
 const PLACEHOLDER_DECISION_RE = /^初始化协作群，采用 SOP 外置状态/;
 const PLACEHOLDER_OR_FILLER_TOPIC_RE =
-  /^(?:待首轮实质话题自动定型|初始化协作群.*|与「.+」持续协作|我觉得可以|可以|好的|行|收到|没问题|明白了|知道了|嗯+|ok|yes|sure|done|thanks|谢谢|你看到了么什么|你好|嗨|hi|hello)[。！!？?.\s]*$/i;
+  /^(?:待首轮实质话题自动定型|初始化协作群.*|与「.+」持续协作|我觉得可以|可以|好的|好|行|收到|没问题|明白了|知道了|嗯+|继续|直接开始(?:开发|执行|吧)?|直接开工|开始吧|开工吧|全量审核通过|审核通过|通过|同意|赞成|确认|已确认|没意见|按这个来|就这样|ok|okay|yes|yep|sure|done|go|go ahead|lgtm|approved|thanks|thank you|谢谢|你看到了么什么|你好|嗨|hi|hello)[。！!？?.,，、\s]*$/i;
 
 function isProjectRootDir(dir: string): boolean {
   try {
@@ -985,4 +985,104 @@ export function formatHotContextPrompt(
   }
 
   return lines.join("\n");
+}
+
+export interface RecentChatSummary {
+  roomId: string;
+  name: string;
+  kind: "direct" | "group";
+  partner?: string;
+  topic?: string;
+  lastPreview?: string;
+  updatedAt: string;
+  isRunning?: boolean;
+  squadProgress?: string;
+}
+
+/**
+ * Canonical filter for primary user-visible conversations:
+ * - Excludes deleted / archived rooms
+ * - Excludes auto-spawned ephemeral squad sub-rooms (parentGroupId && !userInitiatedDirect)
+ * - Deliberately ignores `pinned` status so pin-for-convenience never skews cross-chat relevance
+ */
+export function isPrimaryVisibleRoom(room: VirtualRoom): boolean {
+  if (!room || room.deletedAt || room.archived) return false;
+  const kind = room.kind || "direct";
+  if (kind === "direct") {
+    if (room.parentGroupId && !room.userInitiatedDirect) {
+      return false;
+    }
+    const primary =
+      room.personas.find((p) => p.id === room.primaryPersonaId) || room.personas[0];
+    if (
+      primary &&
+      primary.inContacts !== true &&
+      !room.userInitiatedDirect &&
+      (primary.id.startsWith("persona_host_") ||
+        (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Builds a compact, recency-sorted (strictly by `updatedAt`, NEVER weighted by `pinned`)
+ * directory of recent visible conversations for on-demand AI tool inspection (0 everyday token cost).
+ */
+export function buildRecentChatsSummary(
+  rooms: VirtualRoom[],
+  options?: {
+    excludeRoomId?: string;
+    limit?: number;
+    runningRoomIds?: ReadonlySet<string>;
+  },
+): RecentChatSummary[] {
+  const limit = Math.max(1, Math.min(15, options?.limit ?? 10));
+  const excludeRoomId = options?.excludeRoomId;
+  const runningRoomIds = options?.runningRoomIds;
+
+  return rooms
+    .filter((r) => {
+      if (excludeRoomId && r.id === excludeRoomId) return false;
+      return isPrimaryVisibleRoom(r);
+    })
+    .sort((a, b) => Date.parse(b.updatedAt || "") - Date.parse(a.updatedAt || ""))
+    .slice(0, limit)
+    .map((r) => {
+      const kind: "direct" | "group" = r.kind === "group" ? "group" : "direct";
+      const primaryPersona =
+        r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
+      const partner =
+        kind === "direct" && primaryPersona?.name && primaryPersona.name !== r.name
+          ? primaryPersona.name
+          : undefined;
+      const topic = sanitizeHotTopic(r.latestTopicSummary);
+      const rawPreview = (r.lastMessagePreview || "").replace(/\s+/g, " ").trim();
+      const lastPreview = rawPreview ? rawPreview.slice(0, 60) : undefined;
+
+      let squadProgress: string | undefined;
+      if (kind === "group" && r.squadState?.nodes && r.squadState.nodes.length > 0) {
+        const total = r.squadState.nodes.length;
+        const done = r.squadState.nodes.filter((n) => n.status === "done").length;
+        const running = r.squadState.nodes.filter((n) => n.status === "running").length;
+        squadProgress = `${done}/${total} done${running > 0 ? `, ${running} running` : ""}`;
+      }
+
+      const isRunning = runningRoomIds?.has(r.id) || r.runState?.status === "running" || undefined;
+
+      const entry: RecentChatSummary = {
+        roomId: r.id,
+        name: r.name,
+        kind,
+        updatedAt: r.updatedAt,
+      };
+      if (partner) entry.partner = partner;
+      if (topic) entry.topic = topic;
+      if (lastPreview) entry.lastPreview = lastPreview;
+      if (isRunning) entry.isRunning = true;
+      if (squadProgress) entry.squadProgress = squadProgress;
+      return entry;
+    });
 }

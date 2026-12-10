@@ -5,6 +5,7 @@ export interface ComposerPluginContext {
   currentRoomId?: string;
   groupMembers: Persona[];
   rooms: VirtualRoom[];
+  runningRoomIds?: string[];
 }
 
 export interface ComposerTriggerMatch {

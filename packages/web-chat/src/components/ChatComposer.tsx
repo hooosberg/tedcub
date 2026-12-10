@@ -107,6 +107,7 @@ export function ChatComposer({
   currentRoomId,
   groupMembers = [],
   rooms = [],
+  runningRoomIds = [],
   health = null,
   pluginRegistry = defaultComposerPluginRegistry,
   enableMentions = true,
@@ -133,6 +134,7 @@ export function ChatComposer({
   currentRoomId?: string;
   groupMembers?: Persona[];
   rooms?: VirtualRoom[];
+  runningRoomIds?: string[];
   hub?: SopHubSnapshot | null;
   health?: HealthInfo | null;
   pluginRegistry?: ComposerPluginRegistry;
@@ -193,8 +195,9 @@ export function ChatComposer({
       currentRoomId,
       groupMembers,
       rooms,
+      runningRoomIds,
     });
-  }, [enableMentions, activeCaret, value, pluginRegistry, isGroup, currentRoomId, groupMembers, rooms]);
+  }, [enableMentions, activeCaret, value, pluginRegistry, isGroup, currentRoomId, groupMembers, rooms, runningRoomIds]);
 
   const suggestions = activeTrigger?.suggestions ?? [];
   const availableModels = useMemo(() => getAvailableModelsForActiveProvider(health), [health]);

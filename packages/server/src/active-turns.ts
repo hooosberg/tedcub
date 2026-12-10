@@ -72,6 +72,7 @@ export interface RoomTurnStatusEvent {
   roomId: string;
   runId: string;
   status: RoomTurnGlobalStatus;
+  startedAt?: number;
   room?: VirtualRoom;
   partialSaved?: boolean;
   hasInteractivePrompt?: boolean;
@@ -249,6 +250,7 @@ export class ActiveTurnHub {
         roomId,
         runId: run.runId,
         status: run.pendingApprovals.length > 0 ? "waiting_approval" : "running",
+        startedAt: run.startedAt,
         room: run.room,
         timestamp: Date.now(),
       });
@@ -302,6 +304,7 @@ export class ActiveTurnHub {
           roomId: run.roomId,
           runId: run.runId,
           status: "waiting_approval",
+          startedAt: run.startedAt,
           room: run.room,
           timestamp: Date.now(),
         });
@@ -319,6 +322,7 @@ export class ActiveTurnHub {
           roomId: run.roomId,
           runId: run.runId,
           status: "running",
+          startedAt: run.startedAt,
           room: run.room,
           timestamp: Date.now(),
         });

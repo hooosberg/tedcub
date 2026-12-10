@@ -25,7 +25,10 @@ import { isAutoConjuredHostPersona, isEphemeralSquadPersona } from "../plugins/s
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
 import { formatBubbleTimestamp, formatSidebarListTime } from "../utils/chat-time";
-import type { RoomActivityStatus } from "../utils/room-status";
+import {
+  sortSidebarRooms,
+  type RoomActivityStatus,
+} from "../utils/room-status";
 import { GroupAvatarGrid, PersonaAvatar } from "./PersonaAvatar";
 import { TedcubLogo } from "./TedcubLogo";
 
@@ -34,6 +37,7 @@ interface SidebarProps {
   activeRoomId: string;
   typingRoomIds?: string[];
   roomStatusMap?: Record<string, RoomActivityStatus>;
+  activeTurnStartedAtByRoom?: Record<string, number>;
   draftMode: boolean;
   health: HealthInfo | null;
   width?: number;
@@ -299,6 +303,7 @@ export const Sidebar = React.memo(function Sidebar({
   activeRoomId,
   typingRoomIds = [],
   roomStatusMap,
+  activeTurnStartedAtByRoom,
   draftMode,
   health,
   width,
@@ -443,39 +448,33 @@ export const Sidebar = React.memo(function Sidebar({
         activeGroupMemberIds.add(p.id);
       }
     }
-    return rooms
-      .filter((r) => {
-        if (r.archived) return false;
-        if (r.kind === "direct" && r.parentGroupId && existingGroupIds.has(r.parentGroupId)) {
-          return false;
-        }
-        // Keep temporary group-spawned roles (delegates & auto-conjured hosts) strictly out of
-        // the outer message sidebar until the user explicitly adds them to Contacts (`inContacts`).
-        if (r.kind === "direct") {
-          const primary =
-            r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
-          const isBackgroundGroupRole =
-            Boolean(primary) &&
-            (isEphemeralSquadPersona(primary!) || isAutoConjuredHostPersona(primary!));
-          if (isBackgroundGroupRole && primary!.inContacts !== true) {
-            if (activeGroupMemberIds.has(primary!.id) || !r.userInitiatedDirect) {
-              return false;
-            }
+    const filtered = rooms.filter((r) => {
+      if (r.archived) return false;
+      if (r.kind === "direct" && r.parentGroupId && existingGroupIds.has(r.parentGroupId)) {
+        return false;
+      }
+      // Keep temporary group-spawned roles (delegates & auto-conjured hosts) strictly out of
+      // the outer message sidebar until the user explicitly adds them to Contacts (`inContacts`).
+      if (r.kind === "direct") {
+        const primary =
+          r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
+        const isBackgroundGroupRole =
+          Boolean(primary) &&
+          (isEphemeralSquadPersona(primary!) || isAutoConjuredHostPersona(primary!));
+        if (isBackgroundGroupRole && primary!.inContacts !== true) {
+          if (activeGroupMemberIds.has(primary!.id) || !r.userInitiatedDirect) {
+            return false;
           }
         }
-        return true;
-      })
-      .sort((a, b) => {
-        const aPin = a.pinned ? 1 : 0;
-        const bPin = b.pinned ? 1 : 0;
-        if (aPin !== bPin) return bPin - aPin;
-        if (a.pinned && b.pinned) {
-          const pinCmp = (b.pinnedAt || b.updatedAt).localeCompare(a.pinnedAt || a.updatedAt);
-          if (pinCmp !== 0) return pinCmp;
-        }
-        return b.updatedAt.localeCompare(a.updatedAt);
-      });
-  }, [rooms]);
+      }
+      return true;
+    });
+    return sortSidebarRooms(filtered, {
+      roomStatusMap,
+      typingRoomSet,
+      activeStartedAtByRoom: activeTurnStartedAtByRoom,
+    });
+  }, [rooms, roomStatusMap, typingRoomSet, activeTurnStartedAtByRoom]);
 
   const roomById = useMemo(() => {
     const map = new Map<string, VirtualRoom>();
@@ -490,9 +489,13 @@ export const Sidebar = React.memo(function Sidebar({
       (r) =>
         r.name.toLowerCase().includes(q) ||
         (r.latestTopicSummary || "").toLowerCase().includes(q) ||
+        (r.lastMessagePreview || "").toLowerCase().includes(q) ||
+        (r.runState?.goal || "").toLowerCase().includes(q) ||
         r.personas.some(
           (p) =>
-            p.name.toLowerCase().includes(q) || (p.role || "").toLowerCase().includes(q),
+            p.name.toLowerCase().includes(q) ||
+            (p.role || "").toLowerCase().includes(q) ||
+            (p.bio || "").toLowerCase().includes(q),
         ),
     );
   }, [mainRooms, trimmedQuery]);

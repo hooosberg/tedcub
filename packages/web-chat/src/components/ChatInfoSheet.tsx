@@ -501,6 +501,14 @@ export function ChatInfoSheet({
                       autoFocus
                       value={groupNameDraft}
                       onChange={(e) => setGroupNameDraft(e.target.value)}
+                      onBlur={() => {
+                        if (groupNameDraft.trim() && groupNameDraft.trim() !== room.name) {
+                          void handleSaveGroupName();
+                        } else {
+                          setEditingGroupName(false);
+                          setGroupNameDraft(room.name);
+                        }
+                      }}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" && !e.nativeEvent.isComposing) {
                           e.preventDefault();
@@ -516,6 +524,7 @@ export function ChatInfoSheet({
                     />
                     <button
                       type="button"
+                      onMouseDown={(e) => e.preventDefault()}
                       onClick={() => void handleSaveGroupName()}
                       title="保存名称"
                       className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-slate-900 text-white transition hover:bg-slate-800"
@@ -524,6 +533,11 @@ export function ChatInfoSheet({
                     </button>
                     <button
                       type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setEditingGroupName(false);
+                        setGroupNameDraft(room.name);
+                      }}
                       onClick={() => {
                         setEditingGroupName(false);
                         setGroupNameDraft(room.name);

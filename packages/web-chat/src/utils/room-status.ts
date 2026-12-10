@@ -80,3 +80,71 @@ export function buildRoomActivityStatusMap(
 
   return result;
 }
+
+export function isActiveRoomStatus(status?: RoomActivityStatus): boolean {
+  return status === "typing" || status === "waiting_approval";
+}
+
+function parseIsoMs(iso?: string): number {
+  if (!iso) return 0;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+/**
+ * Deterministic 3-tier sidebar comparator:
+ * 1. Pinned rooms stay anchored at the top (ordered by pinnedAt desc, then updatedAt desc).
+ * 2. Among unpinned rooms, in-progress rooms ("typing" / "waiting_approval") ALWAYS rank ahead
+ *    of finished/idle rooms ("idle" / "awaiting_reply" / "error") so long-running turns never
+ *    sink behind completed chats before their final reply timestamp is written.
+ * 3. Within in-progress rooms: ordered by max(updatedAt, activeStartedAt) desc.
+ * 4. Within finished rooms: ordered by updatedAt desc.
+ */
+export function sortSidebarRooms<
+  T extends { id: string; pinned?: boolean; pinnedAt?: string; updatedAt: string },
+>(
+  rooms: T[],
+  options?: {
+    roomStatusMap?: Record<string, RoomActivityStatus>;
+    typingRoomSet?: Set<string>;
+    activeStartedAtByRoom?: Record<string, number>;
+  },
+): T[] {
+  const roomStatusMap = options?.roomStatusMap;
+  const typingRoomSet = options?.typingRoomSet;
+  const activeStartedAtByRoom = options?.activeStartedAtByRoom;
+
+  const isRunning = (roomId: string): boolean => {
+    const status =
+      roomStatusMap?.[roomId] ?? (typingRoomSet?.has(roomId) ? "typing" : "idle");
+    return isActiveRoomStatus(status);
+  };
+
+  return [...rooms].sort((a, b) => {
+    const aPin = a.pinned ? 1 : 0;
+    const bPin = b.pinned ? 1 : 0;
+    if (aPin !== bPin) return bPin - aPin;
+    if (a.pinned && b.pinned) {
+      const pinCmp = (b.pinnedAt || b.updatedAt).localeCompare(a.pinnedAt || a.updatedAt);
+      if (pinCmp !== 0) return pinCmp;
+    }
+
+    const aActive = isRunning(a.id) ? 1 : 0;
+    const bActive = isRunning(b.id) ? 1 : 0;
+    if (aActive !== bActive) return bActive - aActive;
+
+    const aUpdated = parseIsoMs(a.updatedAt);
+    const bUpdated = parseIsoMs(b.updatedAt);
+
+    if (aActive === 1 && bActive === 1) {
+      const aSortTs = Math.max(aUpdated, activeStartedAtByRoom?.[a.id] ?? 0);
+      const bSortTs = Math.max(bUpdated, activeStartedAtByRoom?.[b.id] ?? 0);
+      if (bSortTs !== aSortTs) return bSortTs - aSortTs;
+    }
+
+    if (bUpdated !== aUpdated) return bUpdated - aUpdated;
+    const rawCmp = b.updatedAt.localeCompare(a.updatedAt);
+    if (rawCmp !== 0) return rawCmp;
+    return a.id.localeCompare(b.id);
+  });
+}

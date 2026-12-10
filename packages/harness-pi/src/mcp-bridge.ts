@@ -1,4 +1,4 @@
-import type { SopKernel, TrailSign } from "@chat-sop/sop-kernel";
+import { buildRecentChatsSummary, type SopKernel, type TrailSign } from "@chat-sop/sop-kernel";
 
 export interface McpJsonRpcRequest {
   jsonrpc?: string;
@@ -53,7 +53,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_get_hot_context",
     description:
-      "Read the shared cross-client working-focus ledger (hot-context.yaml: active project roots, reusable scripts, recent decisions) plus expanded SOP hub mounts.",
+      "Read the shared cross-client working-focus ledger (hot-context.yaml: active project roots, reusable scripts, recent decisions), expanded SOP hub mounts, AND recentChats (top recent visible rooms sorted strictly by updatedAt with roomId, name, topic, and lastPreview so you can selectively inspect neighbor chats via tedcub_query_chat_dataset).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -345,6 +345,10 @@ export function handleTedcubMcpRequest(
           const projects = hot.projects.slice(0, 10);
           const scripts = hot.scripts.slice(0, 8);
           const decisions = hot.decisions.slice(0, 8);
+          const recentChats = buildRecentChatsSummary(kernel.listRooms(), {
+            excludeRoomId: targetRoomId || undefined,
+            limit: 10,
+          });
           const payloadOut = {
             hotContextPath: kernel.getHotContextPath(),
             defaultWorkDir: kernel.resolveDefaultWorkDir(targetRoomId || undefined),
@@ -352,6 +356,7 @@ export function handleTedcubMcpRequest(
             projects,
             scripts,
             decisions,
+            recentChats,
             activeProjects: projects,
             recentAssets: scripts,
             recentDecisions: decisions,

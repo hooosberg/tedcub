@@ -3,11 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { Type, type Static } from "@mariozechner/pi-ai";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
-import type {
-  InteractivePromptPayload,
-  SopKernel,
-  TaskPlanStep,
-  TrailSign,
+import {
+  buildRecentChatsSummary,
+  type InteractivePromptPayload,
+  type SopKernel,
+  type TaskPlanStep,
+  type TrailSign,
 } from "@chat-sop/sop-kernel";
 import { normalizeInteractivePromptPayload } from "./interactive-prompt-parser.js";
 import { normalizePlanPayload } from "./plan-parser.js";
@@ -301,11 +302,15 @@ export function createNativeSopTools(
     name: "get_hot_context",
     label: "读取跨会话热焦点",
     description:
-      "读取跨会话共享工作焦点账本（hot-context.yaml：近期活跃项目根路径、可复用脚本、已拍板决策）及已展开的 SOP 挂载目录映射。",
+      "读取跨会话共享工作焦点账本（hot-context.yaml：近期活跃项目根路径、可复用脚本、已拍板决策）、SOP 挂载目录映射，以及按最近活跃时间倒序的邻近会话目录（recentChats，含 roomId/人名/主题/最新预览；需要查阅隔壁聊天细节时可按 roomId 调用 query_chat_dataset）。",
     parameters: GetHotContextSchema,
     execute: async () => {
       const hot = kernel.getHotContext();
       const hub = kernel.getHubSnapshot();
+      const recentChats = buildRecentChatsSummary(kernel.listRooms(), {
+        excludeRoomId: roomId,
+        limit: 10,
+      });
       const payload = {
         hotContextPath: kernel.getHotContextPath(),
         defaultWorkDir: kernel.resolveDefaultWorkDir(roomId),
@@ -313,6 +318,7 @@ export function createNativeSopTools(
         projects: hot.projects.slice(0, 10),
         scripts: hot.scripts.slice(0, 8),
         decisions: hot.decisions.slice(0, 8),
+        recentChats,
       };
       return {
         content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],

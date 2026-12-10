@@ -1,6 +1,7 @@
 import {
   inferProjectRoot,
   isPlaceholderHotDecision,
+  isPrimaryVisibleRoom,
   type Persona,
   type VirtualRoom,
 } from "@chat-sop/sop-kernel";
@@ -16,27 +17,28 @@ export function extractPersonaShortName(fullName: string): string {
   return head || cleaned;
 }
 
-interface IndexedPersonaSource {
-  persona: Persona;
+interface IndexedMentionSource {
+  kind: "direct" | "group";
+  persona?: Persona;
   room: VirtualRoom;
   fullName: string;
   shortName: string;
   matchTokens: string[];
 }
 
-function findMentionedPersonas(
+function findMentionedSources(
   userText: string,
-  sources: IndexedPersonaSource[],
+  sources: IndexedMentionSource[],
   excludeRoomId: string,
   excludePersonaId: string,
-): IndexedPersonaSource[] {
+): IndexedMentionSource[] {
   if (!userText.includes("@")) return [];
 
   // Build candidate token lookup sorted longest-first so full names match before prefixes
-  const tokenPairs: Array<{ token: string; tokenLower: string; source: IndexedPersonaSource }> = [];
+  const tokenPairs: Array<{ token: string; tokenLower: string; source: IndexedMentionSource }> = [];
   for (const src of sources) {
     if (src.room.id === excludeRoomId) continue;
-    if (src.persona.id === excludePersonaId) continue;
+    if (src.kind === "direct" && src.persona?.id === excludePersonaId) continue;
     for (const tok of src.matchTokens) {
       if (!tok || RESERVED_MENTIONS.has(tok.toLowerCase())) continue;
       tokenPairs.push({ token: tok, tokenLower: tok.toLowerCase(), source: src });
@@ -44,7 +46,7 @@ function findMentionedPersonas(
   }
   tokenPairs.sort((a, b) => b.token.length - a.token.length);
 
-  const matched: IndexedPersonaSource[] = [];
+  const matched: IndexedMentionSource[] = [];
   const seenRoomIds = new Set<string>();
 
   // Find every `@` boundary (start of text or preceded by whitespace / CJK punctuation)
@@ -96,10 +98,25 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
     const { kernel, summaryService, roomId, activePersona, userText } = input;
     if (!userText.includes("@")) return null;
 
-    const allRooms = kernel.listRooms();
-    const sources: IndexedPersonaSource[] = [];
+    const allRooms = kernel.listRooms().filter((r) => isPrimaryVisibleRoom(r));
+    const sources: IndexedMentionSource[] = [];
 
     for (const r of allRooms) {
+      if (r.kind === "group") {
+        const groupName = (r.name || "").trim();
+        const groupShort = extractPersonaShortName(groupName);
+        const tokens = Array.from(new Set([groupName, groupShort].filter((t) => t.length >= 2)));
+        if (tokens.length === 0) continue;
+        sources.push({
+          kind: "group",
+          room: r,
+          fullName: groupName,
+          shortName: groupShort,
+          matchTokens: tokens,
+        });
+        continue;
+      }
+
       if (r.kind !== "direct") continue;
       const primary =
         r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
@@ -116,6 +133,7 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
       if (tokens.length === 0) continue;
 
       sources.push({
+        kind: "direct",
         persona: primary,
         room: r,
         fullName,
@@ -126,7 +144,7 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
 
     if (sources.length === 0) return null;
 
-    const mentioned = findMentionedPersonas(userText, sources, roomId, activePersona.id);
+    const mentioned = findMentionedSources(userText, sources, roomId, activePersona.id);
     if (mentioned.length === 0) return null;
 
     const blocks: string[] = [];
@@ -162,15 +180,32 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
         !isPlaceholderHotDecision(target.room.runState.lastDecision)
           ? target.room.runState.lastDecision.trim()
           : "";
+
+      const squadNodes = target.kind === "group" ? target.room.squadState?.nodes || [] : [];
+      const squadLines: string[] = [];
+      if (squadNodes.length > 0) {
+        const doneCount = squadNodes.filter((n) => n.status === "done").length;
+        squadLines.push(`- 协作群任务进度：${doneCount}/${squadNodes.length} 已完成（阶段：${target.room.squadState?.phase || "idle"}）`);
+        for (const n of squadNodes.slice(0, 6)) {
+          squadLines.push(`  - [${n.status}] ${n.name}：${n.task}`);
+        }
+      }
+
       const lines: string[] = [
-        `### 被提及搭档：${target.persona.name}`,
-        target.persona.role ? `- 角色定位：${target.persona.role}` : "",
-        target.persona.bio ? `- 搭档简介：${target.persona.bio}` : "",
+        target.kind === "group"
+          ? `### 被提及协作群：${target.fullName}`
+          : `### 被提及搭档：${target.persona?.name || target.fullName}`,
+        target.kind === "direct" && target.persona?.role ? `- 角色定位：${target.persona.role}` : "",
+        target.kind === "direct" && target.persona?.bio ? `- 搭档简介：${target.persona.bio}` : "",
+        target.kind === "group" && target.room.personas.length > 0
+          ? `- 群成员：${target.room.personas.map((p) => p.name).join("、")}`
+          : "",
         target.room.latestTopicSummary
           ? `- 最近主题：${target.room.latestTopicSummary}`
           : "",
         activeProjectRoot ? `- 活跃项目根目录：${activeProjectRoot}` : "",
         realDecision ? `- 已确认决策：${realDecision}` : "",
+        ...squadLines,
         ...(targetAssets.length > 0
           ? [
               `- 已定位文件/目录路径：`,
@@ -188,16 +223,16 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
     if (blocks.length === 0) return null;
 
     const promptBlock = [
-      "=== 轻量化跨会话搭档摘要接入（由 @ 触发 · 无需压缩上下文） ===",
-      "用户在当前消息中通过 @ 引入了以下已有搭档的基本信息与近期对话摘要。",
+      "=== 轻量化跨会话搭档/群聊摘要接入（由 @ 触发 · 无需压缩上下文） ===",
+      "用户在当前消息中通过 @ 引入了以下已有搭档或协作群的基本信息与近期摘要。",
       "请直接基于这些一手摘要内容承接回答或协作（不要说“看不到该搭档动态”或“会话隔离”）；若摘要未覆盖更细的原始文件细节，再坦诚说明或按需查证。",
       "",
       ...blocks.map((b) => `${b}\n`),
-      "=== 轻量化搭档摘要结束 ===",
+      "=== 轻量化搭档/群聊摘要结束 ===",
     ].join("\n");
 
     const title = `轻量化接入 ${labels.join("、")} 的对话摘要`;
-    const detail = `已接入 ${blocks.length} 位搭档（覆盖 ${totalMsgs} 条历史记录 · 无损直连）`;
+    const detail = `已接入 ${blocks.length} 个对象（覆盖 ${totalMsgs} 条历史记录 · 无损直连）`;
 
     return {
       pluginId: this.id,
@@ -210,10 +245,11 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
       },
       meta: {
         mentionedPersonas: mentioned.map((m) => ({
-          personaId: m.persona.id,
-          name: m.persona.name,
+          personaId: m.persona?.id || m.room.id,
+          name: m.fullName,
           shortName: m.shortName,
           roomId: m.room.id,
+          kind: m.kind,
         })),
       },
     };

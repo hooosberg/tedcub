@@ -607,23 +607,70 @@ export class LocalSopStorage {
   }
 
   /**
-   * Keeps embedded `room.personas[i].inContacts` strictly synchronized with the authoritative
-   * `personas.in_contacts` column so UI lists never drift from SQLite truth.
+   * Keeps embedded `room.personas[i]` (and 1-on-1 `room.name` / `room.icon`) strictly synchronized
+   * with the authoritative `personas` table so reloads never revert manual renames or contact flags.
    */
   private syncLiveInContacts(rooms: VirtualRoom[]): void {
     if (rooms.length === 0) return;
     const rows = this.db
-      .prepare("SELECT id, in_contacts FROM personas")
-      .all() as Array<{ id: string; in_contacts: number | null }>;
+      .prepare(
+        "SELECT id, name, avatar, role, bio, profile_initialized, in_contacts FROM personas",
+      )
+      .all() as Array<{
+      id: string;
+      name: string | null;
+      avatar: string | null;
+      role: string | null;
+      bio: string | null;
+      profile_initialized: number | null;
+      in_contacts: number | null;
+    }>;
     if (rows.length === 0) return;
-    const map = new Map<string, boolean>();
+    const map = new Map<
+      string,
+      {
+        name?: string;
+        avatar?: string;
+        role?: string;
+        bio?: string;
+        profileInitialized?: boolean;
+        inContacts: boolean;
+      }
+    >();
     for (const r of rows) {
-      map.set(String(r.id), Boolean(r.in_contacts));
+      map.set(String(r.id), {
+        name: r.name?.trim() || undefined,
+        avatar: r.avatar?.trim() || undefined,
+        role: typeof r.role === "string" ? r.role : undefined,
+        bio: typeof r.bio === "string" ? r.bio : undefined,
+        profileInitialized:
+          r.profile_initialized === null || r.profile_initialized === undefined
+            ? undefined
+            : Boolean(r.profile_initialized),
+        inContacts: Boolean(r.in_contacts),
+      });
     }
     for (const room of rooms) {
       for (const p of room.personas) {
-        if (map.has(p.id)) {
-          p.inContacts = map.get(p.id)!;
+        const live = map.get(p.id);
+        if (!live) continue;
+        p.inContacts = live.inContacts;
+        if (live.name) p.name = live.name;
+        if (live.avatar) p.avatar = live.avatar;
+        if (live.role !== undefined) p.role = live.role;
+        if (live.bio !== undefined) p.bio = live.bio;
+        if (live.profileInitialized !== undefined) {
+          p.profileInitialized = live.profileInitialized;
+        }
+      }
+      if ((room.kind || "direct") === "direct") {
+        const primaryId = room.primaryPersonaId || room.personas[0]?.id;
+        const livePrimary = primaryId ? map.get(primaryId) : undefined;
+        if (livePrimary?.name) {
+          room.name = livePrimary.name;
+        }
+        if (livePrimary?.avatar) {
+          room.icon = livePrimary.avatar;
         }
       }
     }

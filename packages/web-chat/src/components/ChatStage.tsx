@@ -115,6 +115,7 @@ interface ChatStageProps {
   streamingStartedAt?: number | null;
   allPersonas?: Persona[];
   allRooms?: VirtualRoom[];
+  runningRoomIds?: string[];
   reviewRunning: boolean;
   liveReview: LiveReviewState | null;
   composerRef?: React.RefObject<HTMLTextAreaElement | null>;
@@ -1030,6 +1031,7 @@ export function ChatStage({
   streamingStartedAt = null,
   allPersonas = [],
   allRooms = [],
+  runningRoomIds = [],
   reviewRunning,
   liveReview,
   composerRef,
@@ -2148,6 +2150,7 @@ export function ChatStage({
               currentRoomId={room.id}
               groupMembers={room.personas}
               rooms={allRooms}
+              runningRoomIds={runningRoomIds}
               hub={hub}
               health={health}
               enableMentions={enableMentions}

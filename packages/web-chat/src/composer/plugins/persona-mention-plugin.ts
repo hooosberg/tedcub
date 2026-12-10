@@ -12,23 +12,56 @@ function extractShortName(fullName: string): string {
   return (parts[0] || cleaned).trim() || cleaned;
 }
 
-interface RecentPersonaEntry {
-  persona: Persona;
+interface RecentMentionEntry {
+  kind: "direct" | "group";
+  persona?: Persona;
   room: VirtualRoom;
+  fullName: string;
   shortName: string;
   updatedTs: number;
+  isRunning: boolean;
 }
 
-function collectRecentRealPersonas(rooms: VirtualRoom[]): RecentPersonaEntry[] {
+function collectRecentMentionTargets(
+  rooms: VirtualRoom[],
+  runningRoomIds?: string[],
+): RecentMentionEntry[] {
+  const runningSet = new Set(runningRoomIds || []);
   const seenPersonaIds = new Set<string>();
-  const entries: RecentPersonaEntry[] = [];
+  const seenRoomIds = new Set<string>();
+  const entries: RecentMentionEntry[] = [];
 
   for (const room of rooms) {
-    if (room.kind !== "direct" || room.archived) continue;
+    if (room.archived || room.deletedAt) continue;
+    if (seenRoomIds.has(room.id)) continue;
+
+    const updatedTs = Date.parse(room.updatedAt || room.createdAt || "") || 0;
+    const isRunning = runningSet.has(room.id) || room.runState?.status === "running";
+
+    if (room.kind === "group") {
+      const groupName = (room.name || "").trim();
+      if (!groupName) continue;
+      seenRoomIds.add(room.id);
+      entries.push({
+        kind: "group",
+        room,
+        fullName: groupName,
+        shortName: extractShortName(groupName),
+        updatedTs,
+        isRunning,
+      });
+      continue;
+    }
+
+    if (room.kind !== "direct") continue;
+    // Exclude auto-spawned ephemeral squad sub-rooms
+    if (room.parentGroupId && !room.userInitiatedDirect) continue;
     const primary =
       room.personas.find((p) => p.id === room.primaryPersonaId) || room.personas[0];
     if (!primary) continue;
-    if (primary.profileInitialized === false || primary.name === "新搭档") continue;
+    if (primary.profileInitialized === false || primary.name === "新搭档" || primary.name === "New Partner") {
+      continue;
+    }
     if (
       primary.id.startsWith("persona_host_") ||
       (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->")
@@ -37,28 +70,35 @@ function collectRecentRealPersonas(rooms: VirtualRoom[]): RecentPersonaEntry[] {
     }
     if (seenPersonaIds.has(primary.id)) continue;
     seenPersonaIds.add(primary.id);
+    seenRoomIds.add(room.id);
 
-    const updatedTs = Date.parse(room.updatedAt || room.createdAt || "") || 0;
     entries.push({
+      kind: "direct",
       persona: primary,
       room,
+      fullName: primary.name,
       shortName: extractShortName(primary.name),
       updatedTs,
+      isRunning,
     });
   }
 
-  entries.sort((a, b) => b.updatedTs - a.updatedTs);
+  // Running rooms first, then strictly by recent activity (updatedAt DESC) — NEVER weighted by pinned
+  entries.sort((a, b) => {
+    if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+    return b.updatedTs - a.updatedTs;
+  });
   return entries;
 }
 
 export const personaMentionPlugin: ComposerTriggerPlugin = {
   id: "persona-mention",
   trigger: "@",
-  headerText: "选择要提及的搭档（自动轻量化接入 TA 的近期摘要）",
+  headerText: "选择要提及的搭档或群聊（自动轻量化接入近期摘要与进度）",
   emptyText: (query) =>
     query
-      ? `未找到名为「${query}」的已有搭档`
-      : "先聊出几位搭档后，输入 @ 即可随时引入 TA 的近期摘要",
+      ? `未找到名为「${query}」的搭档或群聊`
+      : "先聊出几位搭档或协作群后，输入 @ 即可随时引入近期摘要",
 
   match(beforeCaret: string, caretIndex: number): ComposerTriggerMatch | null {
     const m = beforeCaret.match(/(?:^|[\s，。！？,.;:：()（）])@([^\s@]{0,24})$/);
@@ -78,7 +118,7 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
     const list: ComposerSuggestion[] = [];
     const addedPersonaIds = new Set<string>();
 
-    const recentEntries = collectRecentRealPersonas(ctx.rooms);
+    const recentEntries = collectRecentMentionTargets(ctx.rooms, ctx.runningRoomIds);
     const shortNameCounts = new Map<string, number>();
     for (const e of recentEntries) {
       const k = e.shortName.toLowerCase();
@@ -115,33 +155,56 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
       }
     }
 
-    // 2. Recently created real personas from direct chats (lightweight cross-session summary bridge)
+    // 2. Recent visible personas & collaboration groups (running first, then recency — never pin-weighted)
     for (const entry of recentEntries) {
-      if (addedPersonaIds.has(entry.persona.id)) continue;
-      // In a 1-on-1 direct chat, skip the room's own active speaker (already in current context)
-      if (!ctx.isGroup && ctx.currentRoomId && entry.room.id === ctx.currentRoomId) {
+      if (ctx.currentRoomId && entry.room.id === ctx.currentRoomId) {
         continue;
       }
-      addedPersonaIds.add(entry.persona.id);
+      if (entry.kind === "direct" && entry.persona) {
+        if (addedPersonaIds.has(entry.persona.id)) continue;
+        addedPersonaIds.add(entry.persona.id);
 
-      const insertName = pickInsertName(entry.persona.name);
-      const topicHint =
-        entry.room.latestTopicSummary?.trim() ||
-        entry.persona.bio?.trim() ||
-        entry.persona.role ||
-        "近期搭档";
+        const insertName = pickInsertName(entry.persona.name);
+        const topicHint =
+          entry.room.latestTopicSummary?.trim() ||
+          entry.persona.bio?.trim() ||
+          entry.persona.role ||
+          "近期搭档";
 
-      list.push({
-        id: `persona_${entry.persona.id}`,
-        label: entry.persona.name,
-        insertText: `@${insertName} `,
-        sublabel: topicHint,
-        avatar: entry.persona.avatar || "🤖",
-        badge: "接入摘要",
-      });
+        list.push({
+          id: `persona_${entry.persona.id}`,
+          label: entry.persona.name,
+          insertText: `@${insertName} `,
+          sublabel: topicHint,
+          avatar: entry.persona.avatar || "🤖",
+          badge: entry.isRunning ? "运行中" : "接入摘要",
+        });
+      } else if (entry.kind === "group") {
+        const insertName = pickInsertName(entry.fullName);
+        let groupHint =
+          entry.room.latestTopicSummary?.trim() ||
+          entry.room.description?.trim() ||
+          `协作群（${entry.room.personas.length} 人）`;
+        const squadNodes = entry.room.squadState?.nodes || [];
+        if (squadNodes.length > 0) {
+          const doneCount = squadNodes.filter((n) => n.status === "done").length;
+          const runCount = squadNodes.filter((n) => n.status === "running").length;
+          const progressTag = `进度 ${doneCount}/${squadNodes.length}${runCount > 0 ? ` · ${runCount}运行中` : ""}`;
+          groupHint = `${progressTag}${entry.room.latestTopicSummary ? ` · ${entry.room.latestTopicSummary}` : ""}`;
+        }
+
+        list.push({
+          id: `group_${entry.room.id}`,
+          label: entry.fullName,
+          insertText: `@${insertName} `,
+          sublabel: groupHint,
+          avatar: entry.room.icon || "👥",
+          badge: entry.isRunning ? "群·运行中" : "群聊摘要",
+        });
+      }
     }
 
-    if (!q) return list.slice(0, 10);
+    if (!q) return list.slice(0, 12);
     return list
       .filter(
         (c) =>
@@ -149,6 +212,6 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
           c.sublabel.toLowerCase().includes(q) ||
           c.insertText.toLowerCase().includes(q),
       )
-      .slice(0, 10);
+      .slice(0, 12);
   },
 };

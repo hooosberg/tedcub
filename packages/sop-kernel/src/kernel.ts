@@ -9,6 +9,7 @@ import {
   formatHotContextPrompt,
   HotContextStore,
   inferProjectRoot,
+  sanitizeHotTopic,
   type HotContextData,
   type HotDecisionEntry,
   type HotProjectEntry,
@@ -1909,7 +1910,28 @@ export class SopKernel {
     const now = new Date().toISOString();
 
     if (patch.name !== undefined && patch.name.trim()) {
-      room.name = patch.name.trim();
+      const nextName = patch.name.trim();
+      room.name = nextName;
+      // Keep authoritative `personas` table in sync when renaming a 1-on-1 direct chat
+      if ((room.kind || "direct") === "direct") {
+        const primaryId = room.primaryPersonaId || room.personas[0]?.id;
+        if (primaryId) {
+          room.personas = room.personas.map((p) =>
+            p.id === primaryId ? { ...p, name: nextName, profileInitialized: true, updatedAt: now } : p,
+          );
+          const allPersonas = this.storage.loadPersonas();
+          const pIdx = allPersonas.findIndex((p) => p.id === primaryId);
+          if (pIdx >= 0) {
+            allPersonas[pIdx] = {
+              ...allPersonas[pIdx],
+              name: nextName,
+              profileInitialized: true,
+              updatedAt: now,
+            };
+            this.storage.savePersonas(allPersonas);
+          }
+        }
+      }
     }
     if (patch.icon !== undefined && patch.icon.trim()) {
       room.icon = patch.icon.trim();
@@ -2930,14 +2952,15 @@ export class SopKernel {
     }
     room.updatedAt = now;
 
-    // Dynamic topic summary & active segment bookmark seed
+    // Dynamic topic summary & active segment bookmark seed (guard against pure confirmation/filler lines)
     const substantive = !options?.skipPersistUserMessage && isSubstantiveTopic(userText);
     if (substantive) {
-      const topic = buildTopicSummary(userText, 30);
+      const rawTopic = buildTopicSummary(userText, 30);
+      const topic = sanitizeHotTopic(rawTopic);
       if (topic) {
         room.latestTopicSummary = topic;
         if (!activeSeg.topicSummary) {
-          activeSeg.topicSummary = buildTopicSummary(userText, 26);
+          activeSeg.topicSummary = sanitizeHotTopic(buildTopicSummary(userText, 26)) || topic.slice(0, 26);
         }
       }
       // Upgrade initial placeholder goal/step once user moves past greetings into a real topic

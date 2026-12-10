@@ -307,6 +307,7 @@ export default function App() {
   const [liveRoomTurnStatuses, setLiveRoomTurnStatuses] = useState<
     Record<string, LiveRoomTurnStatus>
   >({});
+  const [liveRoomStartedAt, setLiveRoomStartedAt] = useState<Record<string, number>>({});
   const [unreadRoomStatuses, setUnreadRoomStatuses] = useState<Record<string, UnreadRoomStatus>>(
     () => loadUnreadRoomStatuses(),
   );
@@ -872,9 +873,29 @@ export default function App() {
     });
   }, []);
 
+  const markLiveRoomTurnStarted = useCallback(
+    (roomId: string, startedAt?: number) => {
+      if (!roomId) return;
+      const ts = typeof startedAt === "number" && Number.isFinite(startedAt) && startedAt > 0
+        ? startedAt
+        : Date.now();
+      setLiveRoomStartedAt((prev) => {
+        if (prev[roomId] === ts) return prev;
+        return { ...prev, [roomId]: ts };
+      });
+    },
+    [],
+  );
+
   const clearLiveRoomTurnStatus = useCallback((roomId: string) => {
     if (!roomId) return;
     setLiveRoomTurnStatuses((prev) => {
+      if (!(roomId in prev)) return prev;
+      const next = { ...prev };
+      delete next[roomId];
+      return next;
+    });
+    setLiveRoomStartedAt((prev) => {
       if (!(roomId in prev)) return prev;
       const next = { ...prev };
       delete next[roomId];
@@ -1264,14 +1285,21 @@ export default function App() {
         setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
         if (activeTurns.statuses && activeTurns.statuses.length > 0) {
           const initialLive: Record<string, LiveRoomTurnStatus> = {};
+          const initialStartedAt: Record<string, number> = {};
           for (const item of activeTurns.statuses) {
             initialLive[item.roomId] =
               item.status === "waiting_approval" ? "waiting_approval" : "typing";
+            if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
+              initialStartedAt[item.roomId] = item.startedAt;
+            }
             if (item.runId) {
               liveRoomRunIdsRef.current[item.roomId] = item.runId;
             }
           }
           setLiveRoomTurnStatuses(initialLive);
+          if (Object.keys(initialStartedAt).length > 0) {
+            setLiveRoomStartedAt(initialStartedAt);
+          }
         }
         const persisted = initialWorkspaceRef.current;
 
@@ -1359,12 +1387,16 @@ export default function App() {
         setBackgroundRunningRoomIds(runningRoomIds);
         const next: Record<string, LiveRoomTurnStatus> = {};
         const nextRunIds: Record<string, string> = {};
+        const nextStartedAt: Record<string, number> = {};
         for (const id of runningRoomIds) {
           next[id] = "typing";
         }
         for (const item of statuses) {
           next[item.roomId] =
             item.status === "waiting_approval" ? "waiting_approval" : "typing";
+          if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
+            nextStartedAt[item.roomId] = item.startedAt;
+          }
           if (item.runId) {
             nextRunIds[item.roomId] = item.runId;
           }
@@ -1393,6 +1425,7 @@ export default function App() {
         liveRoomTurnStatusesRef.current = next;
         liveRoomRunIdsRef.current = nextRunIds;
         setLiveRoomTurnStatuses(next);
+        setLiveRoomStartedAt(nextStartedAt);
         if (finishedWhileAway.length > 0 || finishedViewingRooms.length > 0) {
           for (const rid of finishedWhileAway) {
             markUnreadRoomStatus(rid, "awaiting_reply");
@@ -1429,6 +1462,7 @@ export default function App() {
           activeRoomIdRef.current === ev.roomId;
 
         if (ev.status === "running" || ev.status === "waiting_approval") {
+          const isNewRun = Boolean(ev.runId && liveRoomRunIdsRef.current[ev.roomId] !== ev.runId);
           if (ev.runId) {
             liveRoomRunIdsRef.current[ev.roomId] = ev.runId;
           }
@@ -1437,6 +1471,15 @@ export default function App() {
           setLiveRoomTurnStatuses((prev) =>
             prev[ev.roomId] === liveState ? prev : { ...prev, [ev.roomId]: liveState },
           );
+          setLiveRoomStartedAt((prev) => {
+            const nextTs =
+              typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt)
+                ? ev.startedAt
+                : isNewRun || !(ev.roomId in prev)
+                  ? ev.timestamp
+                  : prev[ev.roomId];
+            return prev[ev.roomId] === nextTs ? prev : { ...prev, [ev.roomId]: nextTs };
+          });
           setBackgroundRunningRoomIds((prev) =>
             prev.includes(ev.roomId) ? prev : [...prev, ev.roomId],
           );
@@ -2488,6 +2531,7 @@ export default function App() {
     setLiveRoomTurnStatuses((prev) =>
       prev[groupRoom.id] === "typing" ? prev : { ...prev, [groupRoom.id]: "typing" },
     );
+    markLiveRoomTurnStarted(groupRoom.id);
     setBackgroundRunningRoomIds((prev) =>
       prev.includes(groupRoom.id) ? prev : [...prev, groupRoom.id],
     );
@@ -2967,6 +3011,7 @@ export default function App() {
           ? prev
           : { ...prev, [targetRoomForTurn.id]: "typing" },
       );
+      markLiveRoomTurnStarted(targetRoomForTurn.id);
       setBackgroundRunningRoomIds((prev) =>
         prev.includes(targetRoomForTurn.id) ? prev : [...prev, targetRoomForTurn.id],
       );
@@ -3079,6 +3124,7 @@ export default function App() {
         liveRoomRunIdsRef.current[newRoom.id] = currentRunId;
         setRooms((prev) => [newRoom, ...prev.filter((r) => r.id !== newRoom.id)]);
         setLiveRoomTurnStatuses((prev) => ({ ...prev, [newRoom.id]: "typing" }));
+        markLiveRoomTurnStarted(newRoom.id);
         setBackgroundRunningRoomIds((prev) =>
           prev.includes(newRoom.id) ? prev : [...prev, newRoom.id],
         );
@@ -3159,7 +3205,12 @@ export default function App() {
       }) => {
         handledTerminalEvent = true;
         if (targetRoomId) {
-          clearLiveRoomTurnStatus(targetRoomId);
+          const isSuperseded =
+            Boolean(liveRoomRunIdsRef.current[targetRoomId]) &&
+            liveRoomRunIdsRef.current[targetRoomId] !== currentRunId;
+          if (!isSuperseded) {
+            clearLiveRoomTurnStatus(targetRoomId);
+          }
           invalidateRoomMessagesCache(targetRoomId);
         }
         if (ev.room) {
@@ -3204,7 +3255,12 @@ export default function App() {
         trace: TurnTrace;
       }) => {
         handledTerminalEvent = true;
-        clearLiveRoomTurnStatus(res.room.id);
+        const isSupersededOnDone =
+          Boolean(liveRoomRunIdsRef.current[res.room.id]) &&
+          liveRoomRunIdsRef.current[res.room.id] !== currentRunId;
+        if (!isSupersededOnDone) {
+          clearLiveRoomTurnStatus(res.room.id);
+        }
         invalidateRoomMessagesCache(res.room.id);
 
         setRooms((prev) => {
@@ -3277,7 +3333,12 @@ export default function App() {
       onError: async (msg: string) => {
         handledTerminalEvent = true;
         if (targetRoomId) {
-          clearLiveRoomTurnStatus(targetRoomId);
+          const isSuperseded =
+            Boolean(liveRoomRunIdsRef.current[targetRoomId]) &&
+            liveRoomRunIdsRef.current[targetRoomId] !== currentRunId;
+          if (!isSuperseded) {
+            clearLiveRoomTurnStatus(targetRoomId);
+          }
           invalidateRoomMessagesCache(targetRoomId);
         }
         if (isDetached()) return;
@@ -4205,6 +4266,20 @@ export default function App() {
     try {
       const res = await api.updateRoom(roomId, payload);
       setRooms(res.rooms);
+      if (payload.name !== undefined) {
+        const updatedRoom = res.rooms.find((r) => r.id === roomId);
+        if (updatedRoom && (updatedRoom.kind || "direct") === "direct") {
+          const primaryId = updatedRoom.primaryPersonaId || updatedRoom.personas[0]?.id;
+          const nextName = payload.name.trim();
+          if (primaryId && nextName) {
+            setPersonas((prev) =>
+              prev.map((p) =>
+                p.id === primaryId ? { ...p, name: nextName, profileInitialized: true } : p,
+              ),
+            );
+          }
+        }
+      }
     } catch (err) {
       appendSystemNotice(`更新失败：${(err as Error).message}`, roomId);
     }
@@ -4957,6 +5032,26 @@ export default function App() {
     activeRoomId,
   ]);
 
+  const projectedLiveTurnStartedAt = useMemo(() => {
+    const merged: Record<string, number> = { ...liveRoomStartedAt };
+    for (const room of rooms) {
+      if (room.kind === "direct" && room.parentGroupId) {
+        const childTs = liveRoomStartedAt[room.id];
+        if (typeof childTs === "number" && childTs > (merged[room.parentGroupId] ?? 0)) {
+          merged[room.parentGroupId] = childTs;
+        }
+      }
+    }
+    for (const [squadGroupId, flow] of Object.entries(liveSquadFlowsByGroup)) {
+      const childTs = flow.activeBackendRoomId ? liveRoomStartedAt[flow.activeBackendRoomId] ?? 0 : 0;
+      const bestTs = Math.max(merged[squadGroupId] ?? 0, flow.startedAt || 0, childTs);
+      if (bestTs > 0) {
+        merged[squadGroupId] = bestTs;
+      }
+    }
+    return merged;
+  }, [liveRoomStartedAt, rooms, liveSquadFlowsByGroup]);
+
   const roomStatusMap = useMemo(
     () =>
       buildRoomActivityStatusMap(
@@ -5196,6 +5291,7 @@ export default function App() {
                 activeRoomId={activeRoomId}
                 typingRoomIds={typingRoomIds}
                 roomStatusMap={roomStatusMap}
+                activeTurnStartedAtByRoom={projectedLiveTurnStartedAt}
                 draftMode={draftMode}
                 health={health}
                 showBrandAndSettings
@@ -5254,6 +5350,7 @@ export default function App() {
                       activeRoomId={activeRoomId}
                       typingRoomIds={typingRoomIds}
                       roomStatusMap={roomStatusMap}
+                      activeTurnStartedAtByRoom={projectedLiveTurnStartedAt}
                       draftMode={draftMode}
                       health={health}
                       width={effectiveLeftWidth}
@@ -5351,6 +5448,7 @@ export default function App() {
                 ) : (
                   <ChatStage
                     room={selectedRoom}
+                    runningRoomIds={backgroundRunningRoomIds}
                     layoutWidthPx={centerSlotWidth}
                     messages={viewingSegmentRoomId === selectedRoom.id ? messages : []}
                     messagesReady={viewingSegmentRoomId === selectedRoom.id}

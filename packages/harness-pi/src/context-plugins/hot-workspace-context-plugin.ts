@@ -3,6 +3,7 @@ import {
   computeHotContextDigest,
   computeHotScore,
   estimateTokens,
+  isPrimaryVisibleRoom,
   type VirtualRoom,
 } from "@chat-sop/sop-kernel";
 import type {
@@ -38,49 +39,44 @@ const DOMAIN_SYNONYMS: Array<[RegExp, string[]]> = [
   [/上架|提审|苹果|app\s*store|ios/i, ["上架", "apple", "asc", "ios", "compliance"]],
 ];
 
-function extractSearchTerms(query: string): string[] {
+function extractHighSignalTerms(query: string): {
+  strongTerms: string[];
+  domainTerms: string[];
+} {
   const cleaned = (query || "").trim().toLowerCase();
-  if (!cleaned) return [];
+  if (!cleaned) return { strongTerms: [], domainTerms: [] };
 
-  const terms = new Set<string>();
+  const strongTerms = new Set<string>();
+  const domainTerms = new Set<string>();
 
-  // 1. High-priority ASCII words & identifiers first (never evicted by CJK n-gram explosion)
-  const asciiMatches = cleaned.match(/[a-z0-9][a-z0-9._-]{1,32}/g) || [];
+  // 1. High-signal ASCII identifiers / product names / file names (length >= 3)
+  const asciiMatches = cleaned.match(/[a-z0-9][a-z0-9._-]{2,32}/g) || [];
   for (const w of asciiMatches) {
-    if (!STOP_WORDS.has(w)) terms.add(w);
+    if (!STOP_WORDS.has(w)) strongTerms.add(w);
   }
 
-  // 2. High-priority domain synonyms BEFORE CJK n-grams so synonyms are never sliced off
+  // 2. Explicit domain synonyms (only when user explicitly mentions a domain keyword)
   for (const [re, extras] of DOMAIN_SYNONYMS) {
     if (re.test(cleaned)) {
-      for (const ex of extras) terms.add(ex.toLowerCase());
+      for (const ex of extras) domainTerms.add(ex.toLowerCase());
     }
   }
 
-  // 3. Split CJK runs at structural particles (的/了/在/里/呢/吗/吧/把/给) to avoid noisy cross-boundary n-grams
+  // 3. Compact CJK phrases (2-4 chars ONLY, NO blind sliding 2-gram/3-gram explosion)
   const rawCjkRuns = cleaned.match(/[\u4e00-\u9fff]{2,}/g) || [];
-  const subRuns: string[] = [];
   for (const r of rawCjkRuns) {
-    const parts = r.split(/[的了着过呢吗吧啊哦嘛在把被给向往从到里]/).filter((p) => p.length >= 2);
-    if (parts.length > 0) subRuns.push(...parts);
-    else subRuns.push(r);
-  }
-
-  for (const run of subRuns) {
-    if (run.length <= 4 && !STOP_WORDS.has(run)) {
-      terms.add(run);
-    }
-    for (let i = 0; i <= run.length - 2; i += 1) {
-      const bi = run.slice(i, i + 2);
-      if (!STOP_WORDS.has(bi)) terms.add(bi);
-    }
-    for (let i = 0; i <= run.length - 3; i += 1) {
-      const tri = run.slice(i, i + 3);
-      if (!STOP_WORDS.has(tri)) terms.add(tri);
+    const parts = r
+      .split(/[的了着过呢吗吧啊哦嘛在把被给向往从到里和与跟及]/)
+      .filter((p) => p.length >= 2 && p.length <= 4 && !STOP_WORDS.has(p));
+    for (const part of parts) {
+      domainTerms.add(part);
     }
   }
 
-  return Array.from(terms).slice(0, 48);
+  return {
+    strongTerms: Array.from(strongTerms).slice(0, 12),
+    domainTerms: Array.from(domainTerms).slice(0, 16),
+  };
 }
 
 interface ScoredRoomRecall {
@@ -91,8 +87,12 @@ interface ScoredRoomRecall {
   matchedSnippet?: string;
 }
 
-function scoreRoomForQuery(room: VirtualRoom, terms: string[]): ScoredRoomRecall | null {
-  if (terms.length === 0) return null;
+function scoreRoomForQuery(
+  room: VirtualRoom,
+  strongTerms: string[],
+  domainTerms: string[],
+): ScoredRoomRecall | null {
+  if (strongTerms.length === 0 && domainTerms.length === 0) return null;
   const partnerName =
     room.personas.find((p) => p.id === room.primaryPersonaId)?.name ||
     room.personas[0]?.name ||
@@ -105,7 +105,6 @@ function scoreRoomForQuery(room: VirtualRoom, terms: string[]): ScoredRoomRecall
     room.name,
     partnerName,
     room.latestTopicSummary || "",
-    room.runState?.goal || "",
     realDecision,
     room.sharedBrief || "",
   ]
@@ -113,14 +112,21 @@ function scoreRoomForQuery(room: VirtualRoom, terms: string[]): ScoredRoomRecall
     .toLowerCase();
 
   let score = 0;
+  let hasStrongHit = false;
   const matchedAssets: Array<{ label: string; location: string }> = [];
 
   for (const asset of room.assets || []) {
     const assetText = `${asset.label} ${asset.location}`.toLowerCase();
     let assetScore = 0;
-    for (const t of terms) {
+    for (const t of strongTerms) {
       if (assetText.includes(t)) {
-        assetScore += t.length >= 3 ? 4 : 2;
+        assetScore += 5;
+        hasStrongHit = true;
+      }
+    }
+    for (const t of domainTerms) {
+      if (assetText.includes(t)) {
+        assetScore += t.length >= 3 ? 3 : 2;
       }
     }
     if (assetScore > 0) {
@@ -129,27 +135,27 @@ function scoreRoomForQuery(room: VirtualRoom, terms: string[]): ScoredRoomRecall
     }
   }
 
-  for (const t of terms) {
+  for (const t of strongTerms) {
     if (metaHaystack.includes(t)) {
-      score += t.length >= 3 ? 2.5 : 1.2;
+      score += 4.5;
+      hasStrongHit = true;
+    }
+  }
+  for (const t of domainTerms) {
+    if (metaHaystack.includes(t)) {
+      score += t.length >= 3 ? 2 : 1;
     }
   }
 
   const hasAnchorValue =
     matchedAssets.length > 0 ||
     (room.assets && room.assets.length > 0) ||
-    Boolean(realDecision) ||
-    Boolean(room.sharedBrief?.trim());
-  const minRequiredScore = hasAnchorValue ? 3.5 : 7.0;
+    Boolean(realDecision);
+  // High-confidence gate: prevent noisy cross-room dumps on everyday chat turns
+  const minRequiredScore = hasStrongHit && hasAnchorValue ? 5.0 : 8.5;
   if (score < minRequiredScore) return null;
 
-  // Recency boost (slight preference for rooms touched within last 7 days)
-  const ageHours = Math.max(0, (Date.now() - Date.parse(room.updatedAt || "")) / (1000 * 60 * 60));
-  if (Number.isFinite(ageHours) && ageHours < 168) {
-    score += Math.max(0, 2 * (1 - ageHours / 168));
-  }
-
-  // If the room itself matched via topic/decision/name, also carry its top 3 assets as path anchors
+  // If the room itself matched via topic/decision/name, carry its top 3 assets as path anchors
   if (matchedAssets.length === 0 && room.assets && room.assets.length > 0) {
     for (const a of room.assets.slice(-3).reverse()) {
       matchedAssets.push({ label: a.label, location: a.location });
@@ -165,7 +171,7 @@ function scoreRoomForQuery(room: VirtualRoom, terms: string[]): ScoredRoomRecall
     room,
     partnerName,
     score,
-    matchedAssets: matchedAssets.slice(0, 4),
+    matchedAssets: matchedAssets.slice(0, 3),
     matchedSnippet: snippetParts.join(" | ") || undefined,
   };
 }
@@ -198,64 +204,73 @@ export const hotWorkspaceContextPlugin: TurnContextPlugin = {
     );
 
     const isOverview = OVERVIEW_QUERY_RE.test(trimmed);
-    const terms = extractSearchTerms(trimmed);
+    const { strongTerms, domainTerms } = extractHighSignalTerms(trimmed);
 
     const sections: string[] = [];
     const hitLabels: string[] = [];
 
-    // 1. Cross-room fuzzy recall (assets + topic + decisions across all other rooms)
-    const allRooms = kernel.listRooms();
+    // 1. High-confidence cross-room recall (primary visible rooms only; everyday chat stays silent = 0 tokens)
+    const allRooms = kernel.listRooms().filter((r) => isPrimaryVisibleRoom(r));
     const roomRecalls: ScoredRoomRecall[] = [];
-    if (terms.length > 0) {
+    if (strongTerms.length > 0 || domainTerms.length > 0) {
       for (const r of allRooms) {
         if (r.id === roomId) continue;
-        const scored = scoreRoomForQuery(r, terms);
+        const scored = scoreRoomForQuery(r, strongTerms, domainTerms);
         if (scored) roomRecalls.push(scored);
       }
       roomRecalls.sort((a, b) => b.score - a.score);
     }
 
-    // 2. Match hot-context projects & scripts directly against query terms
+    // 2. Match hot-context projects & scripts only on high-confidence hits
     const matchedHotProjects = hotData.projects
       .map((p) => {
         const hay = `${p.label} ${p.root} ${p.topic || ""} ${p.keyFiles.join(" ")} ${p.partners.join(" ")}`.toLowerCase();
         let sc = 0;
-        for (const t of terms) {
-          if (hay.includes(t)) sc += t.length >= 3 ? 4 : 2;
+        for (const t of strongTerms) {
+          if (hay.includes(t)) sc += 5;
+        }
+        for (const t of domainTerms) {
+          if (hay.includes(t)) sc += t.length >= 3 ? 2.5 : 1.5;
         }
         return { project: p, score: sc };
       })
-      .filter((x) => x.score >= 3)
+      .filter((x) => x.score >= 5)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 3);
+      .slice(0, 2);
 
     const matchedScripts = hotData.scripts
       .map((s) => {
         const hay = `${s.label} ${s.path} ${s.purpose || ""}`.toLowerCase();
         let sc = 0;
-        for (const t of terms) {
-          if (hay.includes(t)) sc += t.length >= 3 ? 4 : 2;
+        for (const t of strongTerms) {
+          if (hay.includes(t)) sc += 5;
+        }
+        for (const t of domainTerms) {
+          if (hay.includes(t)) sc += t.length >= 3 ? 2.5 : 1.5;
         }
         return { script: s, score: sc };
       })
-      .filter((x) => x.score >= 3)
+      .filter((x) => x.score >= 5)
       .sort((a, b) => b.score - a.score)
       .slice(0, 2);
 
-    // 2b. Match declared SOP hub @mounts directly against query terms (helps even when no room asset exists yet)
+    // 2b. Match declared SOP hub @mounts only on explicit strong/mount name hit
     const hubMounts = typeof kernel.getHubSnapshot === "function" ? kernel.getHubSnapshot().mounts : [];
     const matchedMounts = hubMounts
       .map((m) => {
         const hay = `${m.name} ${m.relPath} ${m.absPath}`.toLowerCase();
         let sc = 0;
-        for (const t of terms) {
-          if (hay.includes(t)) sc += t.length >= 3 ? 3 : 2;
+        for (const t of strongTerms) {
+          if (hay.includes(t)) sc += 4;
+        }
+        for (const t of domainTerms) {
+          if (hay.includes(t)) sc += t.length >= 3 ? 2 : 1;
         }
         return { mount: m, score: sc };
       })
-      .filter((x) => x.score >= 2)
+      .filter((x) => x.score >= 4)
       .sort((a, b) => b.score - a.score)
-      .slice(0, 2);
+      .slice(0, 1);
 
     if (
       matchedHotProjects.length > 0 ||
