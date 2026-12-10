@@ -41,7 +41,10 @@ export function DraftStage({
   rooms?: VirtualRoom[];
   enableMentions?: boolean;
   onInputChange: (val: string) => void;
-  onAttachmentsChange: (next: ChatAttachment[]) => void;
+  onAttachmentsChange: (
+    next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
+    targetRoomKey?: string,
+  ) => void;
   onSend: (overrideText?: string) => void;
   onStop?: () => void;
   onSelectModel?: (modelId: string) => Promise<void> | void;
@@ -168,7 +171,7 @@ export function DraftStage({
             </div>
           </div>
         ) : (
-        <div className="my-auto w-full max-w-2xl min-w-0">
+        <div className="my-auto w-full max-w-3xl min-w-0">
           <div className="mb-7 text-center">
             <div className="mx-auto mb-3.5 inline-flex overflow-hidden rounded-2xl shadow-md ring-1 ring-slate-900/10">
               <TedcubLogo className="h-16 w-16" title="Tedcub" />

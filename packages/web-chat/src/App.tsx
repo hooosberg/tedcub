@@ -97,6 +97,16 @@ import {
   type UnreadRoomStatus,
 } from "./utils/room-status";
 import {
+  clearDraftForKey,
+  DRAFT_FALLBACK_KEY,
+  getComposerDraftKey,
+  isSystemSquadDispatchText,
+  readDraftAttachments,
+  readDraftText,
+  writeDraftAttachments,
+  writeDraftText,
+} from "./utils/composer-drafts";
+import {
   DEFAULT_SETTINGS_SUB_TABS,
   LEGACY_LAST_ROOM_STORAGE_KEY,
   loadPersistedWorkspaceState,
@@ -107,27 +117,8 @@ import {
   type SettingsSubTabState,
 } from "./workspace-state";
 
-const DRAFT_TEXT_PREFIX = "chat_sop_draft_text_";
 const LAYOUT_STORAGE_KEY = "tedcub_layout_v2";
 const DISMISSED_PROMPTS_STORAGE_KEY = "tedcub_dismissed_prompts_v1";
-
-function isSystemSquadDispatchText(raw: string | null | undefined): boolean {
-  if (!raw) return false;
-  return /^\[(主线派单|Task Dispatch)(?=[\s·:\]]|$)/i.test(raw.trim());
-}
-
-/**
- * Reads an unsent composer draft while automatically purging any leaked internal
- * `[主线派单 · ...]` / `[Task Dispatch · ...]` system dispatch prompt.
- */
-function readCleanDraftStorage(key: string): string {
-  const val = readStorage(key);
-  if (isSystemSquadDispatchText(val)) {
-    writeStorage(key, "");
-    return "";
-  }
-  return val;
-}
 
 function loadDismissedPromptIds(): Record<string, boolean> {
   if (typeof window === "undefined") return {};
@@ -294,18 +285,22 @@ export default function App() {
   const [trails, setTrails] = useState<TrailEntry[]>([]);
   const [traces, setTraces] = useState<TurnTrace[]>([]);
 
-  // Composer & live streaming state
-  const [inputText, setInputText] = useState<string>(() => {
-    if (initialWorkspace?.stage.kind === "draft") {
-      return readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`);
-    }
-    if (initialWorkspace?.stage.kind === "room" && initialWorkspace.stage.roomId) {
-      return readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${initialWorkspace.stage.roomId}`);
-    }
-    return "";
-  });
+  // Composer & live streaming state (per-room/role independent text & attachments)
+  const draftTextMemoryRef = useRef<Record<string, string>>({});
+  const draftAttachmentsMemoryRef = useRef<Record<string, ChatAttachment[]>>({});
+  const initialDraftKey =
+    initialWorkspace?.stage.kind === "draft"
+      ? DRAFT_FALLBACK_KEY
+      : initialWorkspace?.stage.kind === "room" && initialWorkspace.stage.roomId
+        ? initialWorkspace.stage.roomId
+        : "";
+  const [inputText, setInputText] = useState<string>(() =>
+    initialDraftKey ? readDraftText(initialDraftKey, draftTextMemoryRef.current) : "",
+  );
   const [preferredSquadGroupId, setPreferredSquadGroupId] = useState<string | null>(null);
-  const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
+  const [attachments, setAttachments] = useState<ChatAttachment[]>(() =>
+    initialDraftKey ? readDraftAttachments(initialDraftKey, draftAttachmentsMemoryRef.current) : [],
+  );
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [backgroundRunningRoomIds, setBackgroundRunningRoomIds] = useState<string[]>([]);
@@ -1299,7 +1294,7 @@ export default function App() {
             if (persisted.stage.kind === "draft") {
               setDraftMode(true);
               setActiveRoomId("");
-              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+              loadComposerDraftForKey(DRAFT_FALLBACK_KEY);
               setShowSummaryBaton(false);
               setShowSearch(false);
             } else {
@@ -1310,7 +1305,7 @@ export default function App() {
               if (savedRoom) {
                 setActiveRoomId(savedRoom.id);
                 setDraftMode(false);
-                setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${savedRoom.id}`));
+                loadComposerDraftForKey(savedRoom.id);
               } else {
                 // Saved room was deleted/archived externally — fall back cleanly
                 pendingSegmentRestoreRef.current = null;
@@ -1320,11 +1315,11 @@ export default function App() {
                 if (fallback) {
                   setActiveRoomId(fallback.id);
                   setDraftMode(false);
-                  setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${fallback.id}`));
+                  loadComposerDraftForKey(fallback.id);
                 } else {
                   setActiveRoomId("");
                   setDraftMode(true);
-                  setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+                  loadComposerDraftForKey(DRAFT_FALLBACK_KEY);
                 }
               }
             }
@@ -1338,11 +1333,11 @@ export default function App() {
             if (target) {
               setActiveRoomId(target.id);
               setDraftMode(false);
-              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${target.id}`));
+              loadComposerDraftForKey(target.id);
             } else {
               setActiveRoomId("");
               setDraftMode(true);
-              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}__draft__`));
+              loadComposerDraftForKey(DRAFT_FALLBACK_KEY);
             }
           }
         }
@@ -1634,14 +1629,68 @@ export default function App() {
     activeRightTabId,
   ]);
 
-  // Persist unsent composer draft per room
-  const draftStorageKey = draftMode || !activeRoomId ? `${DRAFT_TEXT_PREFIX}__draft__` : `${DRAFT_TEXT_PREFIX}${activeRoomId}`;
+  // Persist unsent composer draft (text + pasted images/attachments) independently per room/role
+  const activeDraftKey = getComposerDraftKey(activeRoomId, draftMode);
+  const getCurrentActiveDraftKey = useCallback(
+    () => getComposerDraftKey(activeRoomIdRef.current, draftModeRef.current),
+    [],
+  );
+  const loadComposerDraftForKey = useCallback((draftKey: string) => {
+    setInputText(readDraftText(draftKey, draftTextMemoryRef.current));
+    setAttachments(readDraftAttachments(draftKey, draftAttachmentsMemoryRef.current));
+  }, []);
+  const setDraftTextForKey = useCallback(
+    (draftKey: string, val: string) => {
+      writeDraftText(draftKey, val, draftTextMemoryRef.current);
+      if (getCurrentActiveDraftKey() === draftKey) {
+        setInputText(isSystemSquadDispatchText(val) ? "" : val);
+      }
+    },
+    [getCurrentActiveDraftKey],
+  );
+  const setDraftAttachmentsForKey = useCallback(
+    (
+      draftKey: string,
+      nextOrUpdater: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
+    ) => {
+      const prev = readDraftAttachments(draftKey, draftAttachmentsMemoryRef.current);
+      const next = typeof nextOrUpdater === "function" ? nextOrUpdater(prev) : nextOrUpdater;
+      writeDraftAttachments(draftKey, next, draftAttachmentsMemoryRef.current);
+      if (getCurrentActiveDraftKey() === draftKey) {
+        setAttachments(readDraftAttachments(draftKey, draftAttachmentsMemoryRef.current));
+      }
+    },
+    [getCurrentActiveDraftKey],
+  );
+  const clearComposerDraftForKey = useCallback(
+    (draftKey: string) => {
+      clearDraftForKey(
+        draftKey,
+        draftTextMemoryRef.current,
+        draftAttachmentsMemoryRef.current,
+      );
+      if (getCurrentActiveDraftKey() === draftKey) {
+        setInputText("");
+        setAttachments([]);
+      }
+    },
+    [getCurrentActiveDraftKey],
+  );
   const handleInputChange = useCallback(
     (val: string) => {
       setInputText(val);
-      writeStorage(draftStorageKey, val);
+      writeDraftText(activeDraftKey, val, draftTextMemoryRef.current);
     },
-    [draftStorageKey],
+    [activeDraftKey],
+  );
+  const handleAttachmentsChange = useCallback(
+    (
+      nextOrUpdater: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
+      targetKey?: string,
+    ) => {
+      setDraftAttachmentsForKey(targetKey || activeDraftKey, nextOrUpdater);
+    },
+    [activeDraftKey, setDraftAttachmentsForKey],
   );
 
   const finalizeLiveTaskPlan = useCallback(
@@ -2038,11 +2087,10 @@ export default function App() {
                 } else {
                   await loadRoomMessages(targetRoomId).catch(() => {});
                   if (ev.restoredUserText && !isSystemSquadDispatchText(ev.restoredUserText)) {
-                    setInputText(ev.restoredUserText);
-                    writeStorage(`${DRAFT_TEXT_PREFIX}${targetRoomId}`, ev.restoredUserText);
+                    setDraftTextForKey(targetRoomId, ev.restoredUserText);
                   }
                   if (ev.restoredAttachments && ev.restoredAttachments.length > 0) {
-                    setAttachments(ev.restoredAttachments);
+                    setDraftAttachmentsForKey(targetRoomId, ev.restoredAttachments);
                   }
                 }
               },
@@ -2256,10 +2304,9 @@ export default function App() {
     setViewingSegmentId(null);
     setViewingSegmentTopic(undefined);
     setLiveReview(null);
-    const nextText = prefillText || readStorage(`${DRAFT_TEXT_PREFIX}__draft__`);
-    setInputText(nextText);
-    writeStorage(`${DRAFT_TEXT_PREFIX}__draft__`, nextText);
-    setAttachments([]);
+    const nextText = prefillText || readDraftText(DRAFT_FALLBACK_KEY, draftTextMemoryRef.current);
+    setDraftTextForKey(DRAFT_FALLBACK_KEY, nextText);
+    setAttachments(readDraftAttachments(DRAFT_FALLBACK_KEY, draftAttachmentsMemoryRef.current));
     handleCloseRightTab(CHAT_INFO_TAB_ID);
     setShowSummaryBaton(false);
     setShowSearch(false);
@@ -2310,8 +2357,7 @@ export default function App() {
     if (nextRoomObj && (nextRoomObj.kind === "group" || nextRoomObj.personas.length > 1)) {
       setPreferredSquadGroupId(nextRoomObj.id);
     }
-    setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${roomId}`));
-    setAttachments([]);
+    loadComposerDraftForKey(roomId);
   };
 
   const activeSquadLiveFlow = useMemo(
@@ -2448,9 +2494,7 @@ export default function App() {
 
     setReviewRunning(true);
     setStopping(false);
-    setInputText("");
-    writeStorage(`${DRAFT_TEXT_PREFIX}${groupRoom.id}`, "");
-    setAttachments([]);
+    clearComposerDraftForKey(groupRoom.id);
     setLastRewindByRoom((prev) => {
       if (!prev[groupRoom.id]) return prev;
       const copy = { ...prev };
@@ -2626,6 +2670,7 @@ export default function App() {
         ? rooms.find((r) => r.id === activeTurnRoomIdRef.current) ?? null
         : null);
     const isDraftTurn = overrideRoom ? false : !targetRoomForTurn;
+    const sourceDraftKey = getComposerDraftKey(targetRoomForTurn?.id, isDraftTurn);
     const isGroup = Boolean(
       targetRoomForTurn &&
         (targetRoomForTurn.kind === "group" || targetRoomForTurn.personas.length > 1),
@@ -2647,11 +2692,10 @@ export default function App() {
       steerInterruptInProgressRef.current = true;
       steerCancelledByStopRef.current = false;
       if (overrideText === undefined) {
-        setInputText("");
-        writeStorage(draftStorageKey, "");
+        setDraftTextForKey(sourceDraftKey, "");
       }
       if (overrideAttachments === undefined) {
-        setAttachments([]);
+        setDraftAttachmentsForKey(sourceDraftKey, []);
       }
       // Always detach any foreground SSE stream (including member re-attached streams)
       // BEFORE interrupting backend or squad pipeline so stale `onAborted` cannot clobber Turn 2.
@@ -2729,11 +2773,10 @@ export default function App() {
           await loadRoomMessages(targetRoomForTurn.id).catch(() => {});
         }
         if (overrideText === undefined && text) {
-          setInputText(text);
-          writeStorage(draftStorageKey, text);
+          setDraftTextForKey(sourceDraftKey, text);
         }
         if (overrideAttachments === undefined && outgoingAttachments?.length) {
-          setAttachments(outgoingAttachments);
+          setDraftAttachmentsForKey(sourceDraftKey, outgoingAttachments);
         }
         return;
       }
@@ -2758,8 +2801,7 @@ export default function App() {
         const pendingRecordKey = `${effectiveTargetRoom.id}:${lastNonSystem.id}`;
         if (parsedPending.plan && !getSquadDispatchRecord(pendingRecordKey)) {
           if (overrideText === undefined) {
-            setInputText("");
-            writeStorage(draftStorageKey, "");
+            setDraftTextForKey(sourceDraftKey, "");
           }
           try {
             const recRes = await api.recordRoomMessage(effectiveTargetRoom.id, {
@@ -2810,8 +2852,7 @@ export default function App() {
             : getPausedSquadRecordForRoom(effectiveTargetRoom.id);
         if (pausedForResume?.groupRoomId === effectiveTargetRoom.id) {
           if (overrideText === undefined) {
-            setInputText("");
-            writeStorage(draftStorageKey, "");
+            setDraftTextForKey(sourceDraftKey, "");
           }
           try {
             const recRes = await api.recordRoomMessage(effectiveTargetRoom.id, {
@@ -2940,11 +2981,10 @@ export default function App() {
     setStreamingPersona(null);
     setStreamingStartedAt(Date.now());
     if (overrideText === undefined) {
-      setInputText("");
-      writeStorage(draftStorageKey, "");
+      setDraftTextForKey(sourceDraftKey, "");
     }
     if (overrideAttachments === undefined) {
-      setAttachments([]);
+      setDraftAttachmentsForKey(sourceDraftKey, []);
     }
 
     if (targetRoomForTurn) {
@@ -3004,15 +3044,12 @@ export default function App() {
     } = { current: null };
 
     const restoreFailedInput = () => {
+      const restoreKey = getComposerDraftKey(targetRoomId, !targetRoomId);
       if (!localStreamedText.trim() && text) {
-        setInputText(text);
-        const key = targetRoomId
-          ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
-          : `${DRAFT_TEXT_PREFIX}__draft__`;
-        writeStorage(key, text);
+        setDraftTextForKey(restoreKey, text);
       }
       if (!localStreamedText.trim() && outgoingAttachments && outgoingAttachments.length > 0) {
-        setAttachments(outgoingAttachments);
+        setDraftAttachmentsForKey(restoreKey, outgoingAttachments);
       }
     };
 
@@ -3144,15 +3181,12 @@ export default function App() {
           // only when the server explicitly provides `restoredUserText` (user Stop, not force-abort on delete/clear).
           setMessages((prev) => prev.filter((m) => m.id !== tempId));
           const restored = ev.restoredUserText;
+          const restoreKey = getComposerDraftKey(targetRoomId, !targetRoomId);
           if (restored && !isSystemSquadDispatchText(restored)) {
-            setInputText(restored);
-            const targetDraftKey = targetRoomId
-              ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
-              : `${DRAFT_TEXT_PREFIX}__draft__`;
-            writeStorage(targetDraftKey, restored);
+            setDraftTextForKey(restoreKey, restored);
           }
           if (ev.restoredAttachments && ev.restoredAttachments.length > 0) {
-            setAttachments(ev.restoredAttachments);
+            setDraftAttachmentsForKey(restoreKey, ev.restoredAttachments);
           }
         }
       },
@@ -3309,12 +3343,12 @@ export default function App() {
         } else {
           setMessages((prev) => prev.filter((m) => m.id !== tempId));
         }
-        if (!localStreamedText.trim() && text) {
-          setInputText(text);
-          const targetDraftKey = targetRoomId
-            ? `${DRAFT_TEXT_PREFIX}${targetRoomId}`
-            : `${DRAFT_TEXT_PREFIX}__draft__`;
-          writeStorage(targetDraftKey, text);
+        if (!localStreamedText.trim()) {
+          const restoreKey = getComposerDraftKey(targetRoomId, !targetRoomId);
+          if (text) setDraftTextForKey(restoreKey, text);
+          if (outgoingAttachments && outgoingAttachments.length > 0) {
+            setDraftAttachmentsForKey(restoreKey, outgoingAttachments);
+          }
         }
       } else if (!handledTerminalEvent && !streamController.signal.aborted) {
         if (isDetached()) return;
@@ -3444,13 +3478,10 @@ export default function App() {
 
       if (
         mode === "before" &&
-        res.rewind.restoredInputText !== undefined &&
-        !draftModeRef.current &&
-        activeRoomIdRef.current === roomId
+        res.rewind.restoredInputText !== undefined
       ) {
-        setInputText(res.rewind.restoredInputText);
-        writeStorage(`${DRAFT_TEXT_PREFIX}${roomId}`, res.rewind.restoredInputText);
-        setAttachments(res.rewind.restoredAttachments || []);
+        setDraftTextForKey(roomId, res.rewind.restoredInputText);
+        setDraftAttachmentsForKey(roomId, res.rewind.restoredAttachments || []);
       }
       setConfirmRewind(null);
       requestAnimationFrame(() => composerRef.current?.focus());
@@ -3511,7 +3542,7 @@ export default function App() {
       clearLiveRoomTurnStatus(target.id);
       delete liveRoomRunIdsRef.current[target.id];
       delete pendingRoomNoticesRef.current[target.id];
-      writeStorage(`${DRAFT_TEXT_PREFIX}${target.id}`, "");
+      clearComposerDraftForKey(target.id);
       const currentActiveRoomId = activeRoomIdRef.current;
       if (currentActiveRoomId === target.id || activeTurnRoomIdRef.current === target.id) {
         clearForegroundTurnState();
@@ -3523,8 +3554,7 @@ export default function App() {
           setActiveRoomId(next.id);
           setDraftMode(false);
           setDraftNotices([]);
-          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(next.id);
         } else {
           handleStartDraft("", { skipDetach: true });
         }
@@ -3568,7 +3598,7 @@ export default function App() {
         clearLiveRoomTurnStatus(rid);
         delete liveRoomRunIdsRef.current[rid];
         delete pendingRoomNoticesRef.current[rid];
-        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+        clearComposerDraftForKey(rid);
       }
       const currentActiveRoomId = activeRoomIdRef.current;
       if (deletedIds.has(currentActiveRoomId) || deletedIds.has(activeTurnRoomIdRef.current)) {
@@ -3581,8 +3611,7 @@ export default function App() {
           setActiveRoomId(next.id);
           setDraftMode(false);
           setDraftNotices([]);
-          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(next.id);
         } else {
           handleStartDraft("", { skipDetach: true });
         }
@@ -3654,7 +3683,7 @@ export default function App() {
         clearLiveRoomTurnStatus(rid);
         delete liveRoomRunIdsRef.current[rid];
         delete pendingRoomNoticesRef.current[rid];
-        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+        clearComposerDraftForKey(rid);
       }
       const currentActiveRoomId = activeRoomIdRef.current;
       if (
@@ -3670,8 +3699,7 @@ export default function App() {
           setActiveRoomId(next.id);
           setDraftMode(false);
           setDraftNotices([]);
-          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(next.id);
         } else {
           handleStartDraft("", { skipDetach: true });
         }
@@ -3710,7 +3738,7 @@ export default function App() {
         clearLiveRoomTurnStatus(rid);
         delete liveRoomRunIdsRef.current[rid];
         delete pendingRoomNoticesRef.current[rid];
-        writeStorage(`${DRAFT_TEXT_PREFIX}${rid}`, "");
+        clearComposerDraftForKey(rid);
       }
       const currentActiveRoomId = activeRoomIdRef.current;
       if (
@@ -3726,8 +3754,7 @@ export default function App() {
           setActiveRoomId(next.id);
           setDraftMode(false);
           setDraftNotices([]);
-          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(next.id);
         } else {
           handleStartDraft("", { skipDetach: true });
         }
@@ -3755,7 +3782,7 @@ export default function App() {
       clearLiveRoomTurnStatus(group.id);
       delete liveRoomRunIdsRef.current[group.id];
       delete pendingRoomNoticesRef.current[group.id];
-      writeStorage(`${DRAFT_TEXT_PREFIX}${group.id}`, "");
+      clearComposerDraftForKey(group.id);
       const currentActiveRoomId = activeRoomIdRef.current;
       if (currentActiveRoomId === group.id || activeTurnRoomIdRef.current === group.id) {
         clearForegroundTurnState();
@@ -3767,8 +3794,7 @@ export default function App() {
           setActiveRoomId(next.id);
           setDraftMode(false);
           setDraftNotices([]);
-          setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${next.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(next.id);
         } else {
           handleStartDraft("", { skipDetach: true });
         }
@@ -3793,8 +3819,7 @@ export default function App() {
         setDraftMode(false);
         setDraftNotices([]);
         setActiveRoomId(res.room.id);
-        setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${res.room.id}`));
-        setAttachments([]);
+        loadComposerDraftForKey(res.room.id);
       }
     } catch (err) {
       appendSystemNotice(`操作失败：${(err as Error).message}`);
@@ -3822,8 +3847,7 @@ export default function App() {
         setDraftMode(false);
         setDraftNotices([]);
         setActiveRoomId(created.room.id);
-        setInputText(readStorage(`${DRAFT_TEXT_PREFIX}${created.room.id}`));
-        setAttachments([]);
+        loadComposerDraftForKey(created.room.id);
       } else {
         let latestRooms = rooms;
         for (const pid of unique) {
@@ -4033,8 +4057,7 @@ export default function App() {
               setNextSegId(null);
               setViewingSegmentId(null);
               setViewingSegmentTopic(undefined);
-              setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${groupRoom.id}`));
-              setAttachments([]);
+              loadComposerDraftForKey(groupRoom.id);
             }
             setPreferredSquadGroupId(groupRoom.id);
             setActiveRoomId(groupRoom.id);
@@ -4101,6 +4124,9 @@ export default function App() {
               setActiveRail("chats");
               setDraftMode(false);
               setDraftNotices([]);
+              if (groupRoom.id !== activeRoomIdRef.current) {
+                loadComposerDraftForKey(groupRoom.id);
+              }
               setActiveRoomId(groupRoom.id);
             },
             onGroupMessagesUpdated: async (groupRoomId) => {
@@ -4244,8 +4270,7 @@ export default function App() {
       setViewingSegmentId(null);
       setViewingSegmentTopic(undefined);
       setActiveRoomId(res.room.id);
-      setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${res.room.id}`));
-      setAttachments([]);
+      loadComposerDraftForKey(res.room.id);
       if (!effectiveObserveOnly) {
         requestAnimationFrame(() => composerRef.current?.focus());
       }
@@ -4285,8 +4310,7 @@ export default function App() {
         setPreferredSquadGroupId(room.id);
       }
       setActiveRoomId(room.id);
-      setInputText(readCleanDraftStorage(`${DRAFT_TEXT_PREFIX}${room.id}`));
-      setAttachments([]);
+      loadComposerDraftForKey(room.id);
     } catch (err) {
       const msg =
         language === "en"
@@ -5312,7 +5336,7 @@ export default function App() {
                     onToggleRightPane={handleToggleArtifactDrawer}
                     onOpenArtifact={handleOpenArtifact}
                     onInputChange={handleInputChange}
-                    onAttachmentsChange={setAttachments}
+                    onAttachmentsChange={handleAttachmentsChange}
                     onSend={(override) => void handleSend(override)}
                     onStop={handleStopGeneration}
                     onSelectModel={handleQuickSelectModel}
@@ -5404,7 +5428,7 @@ export default function App() {
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
                     onInputChange={handleInputChange}
-                    onAttachmentsChange={setAttachments}
+                    onAttachmentsChange={handleAttachmentsChange}
                     onSend={() => void handleSend()}
                     onStop={handleStopGeneration}
                     onResolveApproval={handleResolveApproval}
@@ -5493,9 +5517,17 @@ export default function App() {
                             onOpenSearch={() => setShowSearch(true)}
                             onOpenSummaryBaton={() => setShowSummaryBaton(true)}
                             onTriggerGroupReview={() => {
-                              setInputText((prev) =>
-                                prev.startsWith("@所有人") ? prev : `@所有人 ${prev}`,
-                              );
+                              setInputText((prev) => {
+                                const next = prev.startsWith("@所有人")
+                                  ? prev
+                                  : `@所有人 ${prev}`;
+                                writeDraftText(
+                                  activeDraftKey,
+                                  next,
+                                  draftTextMemoryRef.current,
+                                );
+                                return next;
+                              });
                               requestAnimationFrame(() => composerRef.current?.focus());
                             }}
                           />
@@ -5608,8 +5640,7 @@ export default function App() {
           setDraftNotices([]);
           setActiveRail("chats");
           setActiveRoomId(restoredRoom.id);
-          setInputText(readStorage(`${DRAFT_TEXT_PREFIX}${restoredRoom.id}`));
-          setAttachments([]);
+          loadComposerDraftForKey(restoredRoom.id);
           void loadRoomMessages(restoredRoom.id);
         }}
         activeChatCount={
@@ -5624,8 +5655,10 @@ export default function App() {
           setPersonas(updatedPersonas);
           setUnreadRoomStatuses({});
           setMessages([]);
-          setInputText("");
-          setAttachments([]);
+          for (const r of rooms) {
+            clearComposerDraftForKey(r.id);
+          }
+          clearComposerDraftForKey(DRAFT_FALLBACK_KEY);
           handleStartDraft("", { skipDetach: true });
         }}
         onRefreshAll={async () => {

@@ -119,7 +119,10 @@ interface ChatStageProps {
   liveReview: LiveReviewState | null;
   composerRef?: React.RefObject<HTMLTextAreaElement | null>;
   onInputChange: (val: string) => void;
-  onAttachmentsChange: (next: ChatAttachment[]) => void;
+  onAttachmentsChange: (
+    next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
+    targetRoomKey?: string,
+  ) => void;
   onSend: () => void;
   onStop: () => void;
   onResolveApproval?: (requestId: string, decision: ApprovalDecision) => Promise<void>;
@@ -398,7 +401,7 @@ function MessageAttachments({
               <img
                 src={att.url}
                 alt={cleanName}
-                className="max-h-48 max-w-[220px] object-cover"
+                className="block h-auto max-h-64 w-auto max-w-full sm:max-w-[360px] object-contain"
               />
             </button>
           </div>
@@ -495,7 +498,7 @@ function GroupOriginContextCard({
     : "";
 
   return (
-    <div className="mx-auto w-full max-w-2xl rounded-2xl border border-slate-200/80 bg-slate-50/75 text-left shadow-2xs">
+    <div className="mx-auto w-full max-w-4xl rounded-2xl border border-slate-200/80 bg-slate-50/75 text-left shadow-2xs">
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
@@ -598,7 +601,7 @@ const LiveStreamingReplyBubble = React.memo(function LiveStreamingReplyBubble({
     : { displayMarkdown: smoothStreamingText, plan: null, streamingDraftPending: false };
 
   return (
-    <div className="min-w-0 max-w-full overflow-hidden rounded-2xl border border-slate-200/80 bg-white px-3.5 py-2.5 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]">
+    <div className="w-full min-w-0 py-0.5 text-slate-800">
       {liveSquad.displayMarkdown && (
         <MarkdownRenderer
           text={liveSquad.displayMarkdown}
@@ -721,7 +724,7 @@ const ChatMessageList = React.memo(function ChatMessageList({
                 </div>
               ) : (
                 <div data-message-id={msg.id} className="flex justify-center">
-                  <div className="max-w-xl rounded-2xl bg-slate-200/60 px-3.5 py-1.5 text-center text-[11.5px] leading-relaxed text-slate-500 break-words">
+                  <div className="max-w-3xl rounded-2xl bg-slate-200/60 px-3.5 py-1.5 text-center text-[11.5px] leading-relaxed text-slate-500 break-words">
                     {msg.content}
                   </div>
                 </div>
@@ -785,10 +788,12 @@ const ChatMessageList = React.memo(function ChatMessageList({
                 </button>
               )}
 
-              {/* Bubble Column (Strict min-w-0 to prevent horizontal overflow) */}
+              {/* Bubble / Article Column (Strict min-w-0 to prevent horizontal overflow) */}
               <div
-                className={`flex min-w-0 max-w-[85%] flex-col sm:max-w-[78%] ${
-                  isUser ? "items-end" : "items-start"
+                className={`flex min-w-0 flex-col ${
+                  isUser
+                    ? "max-w-[88%] items-end sm:max-w-[84%]"
+                    : "flex-1 items-start"
                 }`}
               >
                 {/* Name Row (only show in group or for review cards) */}
@@ -822,14 +827,14 @@ const ChatMessageList = React.memo(function ChatMessageList({
                   onOpenArtifact={onOpenArtifact}
                 />
 
-                {/* Message Bubble */}
+                {/* Message Body: User right-aligned bubble; AI left-aligned article-style prose */}
                 <div
-                  className={`min-w-0 max-w-full overflow-hidden rounded-2xl px-3.5 py-2.5 ${
+                  className={`min-w-0 ${
                     isUser
-                      ? "tedcub-user-bubble"
+                      ? "tedcub-user-bubble max-w-full overflow-hidden rounded-2xl px-3.5 py-2.5"
                       : isReviewOpinion
-                        ? "border border-indigo-200/80 bg-[#f8fafc] text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
-                        : "border border-slate-200/80 bg-[#f8fafc] text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                        ? "w-full overflow-hidden rounded-2xl border border-indigo-200/80 bg-[#f8fafc] px-4 py-3 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                        : "w-full py-0.5 text-slate-800"
                   }`}
                 >
                   {isReviewTopic && (
@@ -957,6 +962,8 @@ const ChatMessageList = React.memo(function ChatMessageList({
                   )}
                 </div>
               </div>
+              {/* Symmetric right spacer matching the left w-8 avatar + gap-2.5 so AI prose has equal left/right margins */}
+              {!isUser && <div className="w-8 shrink-0" aria-hidden="true" />}
             </div>
           </React.Fragment>
         );
@@ -1914,11 +1921,11 @@ export function ChatStage({
         ref={scrollContainerRef}
         onScroll={handleScroll}
         style={{ overflowAnchor: "none" }}
-        className="w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-5 sm:px-6"
+        className="w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 py-5 sm:px-6 lg:px-8"
       >
         <div
           ref={scrollContentRef}
-          className="mx-auto flex min-h-[calc(100%+1px)] w-full max-w-3xl min-w-0 flex-col gap-4"
+          className="mx-auto flex min-h-[calc(100%+1px)] w-full min-w-0 flex-col gap-4"
         >
           {canLoadOlder && (
             <div className="flex justify-center">
@@ -1980,7 +1987,7 @@ export function ChatStage({
                   className="h-8 w-8 rounded-xl shadow-2xs"
                   emojiClassName="text-base"
                 />
-                <div className="flex min-w-0 max-w-[85%] flex-col items-start sm:max-w-[78%]">
+                <div className="flex min-w-0 flex-1 flex-col items-start">
                   {isGroup && liveSpeaker && (
                     <div className="mb-1 flex items-center gap-1.5 px-0.5 text-[11px] font-medium text-slate-500">
                       <span>{liveSpeaker.name}</span>
@@ -2031,6 +2038,7 @@ export function ChatStage({
                     onOpenArtifact={onOpenArtifact}
                   />
                 </div>
+                <div className="w-8 shrink-0" aria-hidden="true" />
               </div>
             );
           })()}
@@ -2039,7 +2047,7 @@ export function ChatStage({
           {liveReview && (
             <div className="w-full min-w-0 space-y-2.5">
               <div className="flex justify-end">
-                <div className="tedcub-user-bubble max-w-[85%] rounded-2xl px-3.5 py-2.5 sm:max-w-[78%]">
+                <div className="tedcub-user-bubble max-w-[88%] rounded-2xl px-3.5 py-2.5 sm:max-w-[84%]">
                   <div className="mb-1 flex items-center justify-between gap-3 text-[10.5px] font-medium text-white/95">
                     <span>📢 @所有人 · 并行交叉审核中</span>
                   </div>
@@ -2100,8 +2108,8 @@ export function ChatStage({
       </section>
 
       {/* Codex-style Minimalist Bottom Composer + Seamless Top-Docked Drawer (Steps / Interactive Q&A) */}
-      <footer className="w-full min-w-0 shrink-0 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc] to-transparent px-3 pb-4 pt-1.5 sm:px-6">
-        <div className="relative mx-auto w-full max-w-3xl min-w-0">
+      <footer className="w-full min-w-0 shrink-0 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc] to-transparent px-3 pb-4 pt-1.5 sm:px-6 lg:px-8">
+        <div className="relative mx-auto w-full min-w-0">
           {/* Floating Scroll-to-Bottom Button: anchored dead-center right above the composer & any docked tray */}
           {showScrollBottomBtn && (
             <button

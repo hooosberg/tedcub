@@ -140,7 +140,10 @@ export function ChatComposer({
   autoFocus?: boolean;
   minRows?: number;
   onChange: (val: string) => void;
-  onAttachmentsChange: (next: ChatAttachment[]) => void;
+  onAttachmentsChange: (
+    next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
+    targetRoomKey?: string,
+  ) => void;
   onSubmit: () => void;
   onStop?: () => void;
   onSelectModel?: (modelId: string) => Promise<void> | void;
@@ -217,6 +220,12 @@ export function ChatComposer({
     }
   }, [value]);
 
+  // Clear transient composer UI state when switching rooms/roles
+  useEffect(() => {
+    setActiveCaret(null);
+    setDragActive(false);
+  }, [currentRoomId]);
+
   const syncTriggerState = (text: string, caret: number) => {
     if (!text) {
       setActiveCaret(null);
@@ -244,6 +253,7 @@ export function ChatComposer({
   const handleUploadFiles = async (files: FileList | File[]) => {
     const list = Array.from(files);
     if (list.length === 0) return;
+    const uploadTargetKey = currentRoomId || "__draft__";
     setUploading(true);
     try {
       const uploaded: ChatAttachment[] = [];
@@ -260,7 +270,7 @@ export function ChatComposer({
         uploaded.push(att);
       }
       if (uploaded.length > 0) {
-        onAttachmentsChange([...attachments, ...uploaded]);
+        onAttachmentsChange((prev) => [...prev, ...uploaded], uploadTargetKey);
       }
     } catch (err) {
       onNotice?.(
@@ -456,7 +466,11 @@ export function ChatComposer({
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onAttachmentsChange(attachments.filter((item) => item.id !== att.id));
+                      const removeTargetKey = currentRoomId || "__draft__";
+                      onAttachmentsChange(
+                        (prev) => prev.filter((item) => item.id !== att.id),
+                        removeTargetKey,
+                      );
                     }}
                     title="Remove"
                     className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-slate-200 hover:text-slate-700"

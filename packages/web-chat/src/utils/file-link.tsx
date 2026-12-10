@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useEffect, useState } from "react";
 import {
   FileArchive,
   FileCode2,
@@ -12,12 +12,49 @@ import {
 } from "lucide-react";
 import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
 
+const INLINE_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|bmp|ico|avif)$/i;
+
 export function getFileExt(rawPath: string): string {
-  const clean = rawPath.split(/[?#]/)[0].replace(/\/+$/, "");
+  const trimmed = (rawPath || "").trim();
+  if (trimmed.startsWith("/api/artifacts/raw")) {
+    try {
+      const qIndex = trimmed.indexOf("?");
+      if (qIndex >= 0) {
+        const params = new URLSearchParams(trimmed.slice(qIndex + 1));
+        const innerPath = params.get("path");
+        if (innerPath) return getFileExt(innerPath);
+      }
+    } catch {
+      // fall through to standard path check
+    }
+  }
+  const clean = trimmed.split(/[?#]/)[0].replace(/\/+$/, "");
   const base = clean.split("/").pop() || "";
   const idx = base.lastIndexOf(".");
   if (idx <= 0 || idx === base.length - 1) return "";
   return base.slice(idx).toLowerCase();
+}
+
+export function isImageFilePath(pathOrUrl: string): boolean {
+  const trimmed = (pathOrUrl || "").trim();
+  if (!trimmed) return false;
+  if (/^data:image\//i.test(trimmed)) return true;
+  return INLINE_IMAGE_EXT_RE.test(getFileExt(trimmed));
+}
+
+export function resolveInlineImageUrl(rawSrcOrPath: string): string {
+  const trimmed = (rawSrcOrPath || "").trim();
+  if (!trimmed) return "";
+  if (
+    /^(https?:|data:image\/|blob:|\/api\/uploads\/|\/api\/artifacts\/raw)/i.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  const norm = normalizeArtifactPath(trimmed);
+  if (norm.startsWith("/api/uploads/") || norm.startsWith("/api/artifacts/raw")) {
+    return norm;
+  }
+  return `/api/artifacts/raw?path=${encodeURIComponent(norm)}`;
 }
 
 export function getCleanFileName(rawPath: string, preferredLabel?: string): string {
@@ -168,6 +205,131 @@ export function InlineFileLink({
       />
       <span className="truncate">{displayName}</span>
     </button>
+  );
+}
+
+/**
+ * Adaptive inline image preview for chat reports & markdown tables:
+ * - Renders local paths (`file://`, `/Users/...`, `~/...`, `/api/uploads/...`) directly via `/api/artifacts/raw`
+ *   so users see report images immediately without clicking first.
+ * - Preserves original aspect ratio (`object-contain`, `w-auto h-auto`) inside both table cells and prose blocks.
+ * - Gracefully falls back to `InlineFileLink` if loading fails (e.g. file moved/deleted).
+ */
+export function InlineArtifactImage({
+  targetPath,
+  alt,
+  label,
+  inTable = false,
+  onDark = false,
+  onOpenArtifact,
+}: {
+  targetPath: string;
+  alt?: string;
+  label?: string;
+  inTable?: boolean;
+  onDark?: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const trimmed = (targetPath || "").trim();
+  const isExternal =
+    /^https?:\/\//i.test(trimmed) ||
+    /^data:image\//i.test(trimmed) ||
+    /^blob:/i.test(trimmed);
+  const norm = isExternal ? trimmed : normalizeArtifactPath(trimmed);
+  const resolvedSrc = resolveInlineImageUrl(trimmed);
+  const fallbackName = isExternal ? "" : getCleanFileName(norm);
+  const captionText = (label || alt || fallbackName || "").trim();
+
+  const [loadError, setLoadError] = useState(false);
+
+  useEffect(() => {
+    setLoadError(false);
+  }, [resolvedSrc]);
+
+  if (!resolvedSrc) return null;
+
+  if (loadError) {
+    if (!isExternal && onOpenArtifact) {
+      return (
+        <InlineFileLink
+          targetPath={norm}
+          label={captionText || fallbackName}
+          onDark={onDark}
+          onOpenArtifact={onOpenArtifact}
+        />
+      );
+    }
+    return (
+      <span
+        className={`inline-flex items-center gap-1 text-xs ${
+          onDark ? "text-white/80" : "text-slate-500"
+        }`}
+      >
+        <FileImage className="h-3.5 w-3.5 shrink-0 opacity-75" />
+        <span className="truncate">{captionText || trimmed}</span>
+      </span>
+    );
+  }
+
+  const canOpenDrawer = Boolean(!isExternal && onOpenArtifact);
+  const frameClass = inTable
+    ? "chat-inline-image-frame chat-inline-image-frame--table inline-flex max-w-[196px] flex-col items-start gap-1 align-top"
+    : "chat-inline-image-frame my-1.5 inline-flex max-w-full flex-col items-start gap-1.5 align-top";
+  const imgClass = inTable
+    ? "chat-inline-image-img block h-auto max-h-32 w-auto max-w-[192px] rounded-lg border border-slate-200/85 bg-white/90 object-contain shadow-2xs transition group-hover/img:opacity-95"
+    : "chat-inline-image-img block h-auto max-h-[380px] w-auto max-w-full rounded-xl border border-slate-200/85 bg-white/90 object-contain shadow-[0_1px_3px_rgba(15,23,42,0.06)] transition group-hover/img:opacity-95";
+
+  const imageElement = (
+    <img
+      src={resolvedSrc}
+      alt={captionText || "image"}
+      loading="lazy"
+      decoding="async"
+      onError={() => setLoadError(true)}
+      className={imgClass}
+    />
+  );
+
+  return (
+    <span className={frameClass}>
+      {canOpenDrawer ? (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onOpenArtifact!(norm, captionText || fallbackName);
+          }}
+          title={captionText || fallbackName}
+          className="group/img block max-w-full cursor-pointer text-left outline-none"
+        >
+          {imageElement}
+        </button>
+      ) : isExternal && /^https?:\/\//i.test(resolvedSrc) ? (
+        <a
+          href={resolvedSrc}
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          title={captionText || resolvedSrc}
+          className="group/img block max-w-full"
+        >
+          {imageElement}
+        </a>
+      ) : (
+        <span className="block max-w-full">{imageElement}</span>
+      )}
+      {captionText && (
+        <span
+          className={`chat-inline-image-caption inline-flex items-center gap-1 truncate text-[11px] leading-tight ${
+            inTable ? "max-w-[192px]" : "max-w-full"
+          } ${onDark ? "text-white/80" : "text-slate-500"}`}
+          title={captionText}
+        >
+          <FileImage className="h-3 w-3 shrink-0 opacity-75" />
+          <span className="truncate">{captionText}</span>
+        </span>
+      )}
+    </span>
   );
 }
 

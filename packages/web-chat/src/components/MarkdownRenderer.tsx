@@ -1,19 +1,27 @@
-import React, { useMemo, useState } from "react";
+import React, { useContext, useMemo, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import { Check, Copy, ExternalLink } from "lucide-react";
-import { isLikelyLocalFilePath, normalizeArtifactPath } from "../plugins/artifact-extractor";
+import { isLikelyLocalFilePath } from "../plugins/artifact-extractor";
 import {
-  getCleanFileName,
+  InlineArtifactImage,
   InlineFileLink,
+  isImageFilePath,
   rewriteBareLocalPathsForDisplay,
 } from "../utils/file-link";
 import { splitStreamTokens } from "../utils/streaming-motion";
 
+const InTableContext = React.createContext(false);
+
 function safeMarkdownUrlTransform(url: string): string {
   const trimmed = (url || "").trim();
-  if (trimmed.startsWith("file://") || trimmed.startsWith("/api/uploads/")) {
+  if (
+    trimmed.startsWith("file://") ||
+    trimmed.startsWith("/api/uploads/") ||
+    trimmed.startsWith("/api/artifacts/raw") ||
+    trimmed.startsWith("~/")
+  ) {
     return trimmed;
   }
   if (
@@ -24,6 +32,18 @@ function safeMarkdownUrlTransform(url: string): string {
     return trimmed;
   }
   return defaultUrlTransform(trimmed);
+}
+
+function hasImageDescendant(node: React.ReactNode): boolean {
+  if (!node) return false;
+  if (Array.isArray(node)) return node.some(hasImageDescendant);
+  if (React.isValidElement<{ children?: React.ReactNode; src?: string }>(node)) {
+    if (node.type === "img" || node.type === InlineArtifactImage || typeof node.props.src === "string") {
+      return true;
+    }
+    return hasImageDescendant(node.props.children);
+  }
+  return false;
 }
 
 function extractNodePlainText(node: React.ReactNode): string {
@@ -256,6 +276,174 @@ const STREAMING_REHYPE_PLUGINS = [
   rehypeStreamTokenFade,
 ] as never;
 
+function MarkdownTableCell({
+  children,
+  ...props
+}: React.ComponentPropsWithoutRef<"td">) {
+  const plain = extractNodePlainText(children).trim();
+  const isProseCell =
+    plain.length >= 22 &&
+    /\s|[\u4e00-\u9fff]/.test(plain) &&
+    !/^(https?:\/\/|file:\/\/|\/Users\/|~\/)/i.test(plain);
+
+  return (
+    <td
+      {...props}
+      className={`${props.className || ""} ${isProseCell ? "chat-table-cell-prose" : ""}`.trim()}
+    >
+      {children}
+    </td>
+  );
+}
+
+function MarkdownCode({
+  className,
+  children,
+  softWrap,
+  onDark,
+  onOpenArtifact,
+  ...props
+}: React.ComponentPropsWithoutRef<"code"> & {
+  softWrap: boolean;
+  onDark: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const inTable = useContext(InTableContext);
+  const rawStr = String(children).trim();
+  const isBlock = Boolean(className) || String(children).includes("\n");
+  if (!isBlock) {
+    if (isLikelyLocalFilePath(rawStr)) {
+      if (isImageFilePath(rawStr)) {
+        return (
+          <InlineArtifactImage
+            targetPath={rawStr}
+            inTable={inTable}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
+          />
+        );
+      }
+      if (onOpenArtifact) {
+        return (
+          <InlineFileLink
+            targetPath={rawStr}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
+          />
+        );
+      }
+    }
+    return (
+      <code
+        className={`inline-code ${
+          inTable
+            ? rawStr.length <= 24
+              ? "whitespace-nowrap"
+              : "break-words"
+            : "break-words [overflow-wrap:anywhere]"
+        }`}
+        {...props}
+      >
+        {children}
+      </code>
+    );
+  }
+  return (
+    <CodeBlock className={className} softWrap={softWrap}>
+      {children}
+    </CodeBlock>
+  );
+}
+
+function MarkdownLink({
+  href,
+  children,
+  onDark,
+  onOpenArtifact,
+}: {
+  href?: string;
+  children?: React.ReactNode;
+  onDark: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const inTable = useContext(InTableContext);
+  const labelText = extractNodePlainText(children).trim();
+  const containsImage = hasImageDescendant(children);
+
+  if (!containsImage) {
+    const localHref = href && isLikelyLocalFilePath(href) ? href : "";
+    const localLabel = !localHref && isLikelyLocalFilePath(labelText) ? labelText : "";
+    const localTarget = localHref || localLabel;
+
+    if (localTarget) {
+      if (isImageFilePath(localTarget)) {
+        return (
+          <InlineArtifactImage
+            targetPath={localTarget}
+            label={localHref ? labelText : undefined}
+            inTable={inTable}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
+          />
+        );
+      }
+      if (onOpenArtifact) {
+        return (
+          <InlineFileLink
+            targetPath={localTarget}
+            label={localHref ? labelText : undefined}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
+          />
+        );
+      }
+    }
+  }
+
+  return (
+    <a
+      href={href}
+      target="_blank"
+      rel="noopener noreferrer"
+      onClick={(e) => e.stopPropagation()}
+      className={`inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
+        onDark
+          ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
+          : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
+      }`}
+    >
+      <span>{children}</span>
+      {href && /^https?:\/\//i.test(href) && (
+        <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
+      )}
+    </a>
+  );
+}
+
+function MarkdownImage({
+  src,
+  alt,
+  onDark,
+  onOpenArtifact,
+}: {
+  src?: string;
+  alt?: string;
+  onDark: boolean;
+  onOpenArtifact?: (path: string, label?: string) => void;
+}) {
+  const inTable = useContext(InTableContext);
+  if (!src) return null;
+  return (
+    <InlineArtifactImage
+      targetPath={src}
+      alt={alt}
+      inTable={inTable}
+      onDark={onDark}
+      onOpenArtifact={onOpenArtifact}
+    />
+  );
+}
+
 const MarkdownSegment = React.memo(function MarkdownSegment({
   text,
   streaming,
@@ -276,99 +464,44 @@ const MarkdownSegment = React.memo(function MarkdownSegment({
       },
       table({ children }: { children?: React.ReactNode }) {
         return (
-          <div className="my-2 max-w-full overflow-x-auto">
-            <table>{children}</table>
+          <div className="chat-table-scroll my-2.5 max-w-full overflow-x-auto rounded-xl border border-slate-200/85 bg-white shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
+            <InTableContext.Provider value={true}>
+              <table>{children}</table>
+            </InTableContext.Provider>
           </div>
         );
       },
-      code({
-        className,
-        children,
-        ...props
-      }: React.ComponentPropsWithoutRef<"code">) {
-        const rawStr = String(children).trim();
-        const isBlock = Boolean(className) || String(children).includes("\n");
-        if (!isBlock) {
-          if (onOpenArtifact && isLikelyLocalFilePath(rawStr)) {
-            return (
-              <InlineFileLink
-                targetPath={rawStr}
-                onDark={onDark}
-                onOpenArtifact={onOpenArtifact}
-              />
-            );
-          }
-          return (
-            <code className="inline-code break-words [overflow-wrap:anywhere]" {...props}>
-              {children}
-            </code>
-          );
-        }
+      td(props: React.ComponentPropsWithoutRef<"td">) {
+        return <MarkdownTableCell {...props} />;
+      },
+      code(props: React.ComponentPropsWithoutRef<"code">) {
         return (
-          <CodeBlock className={className} softWrap={softWrap}>
-            {children}
-          </CodeBlock>
+          <MarkdownCode
+            {...props}
+            softWrap={softWrap}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
+          />
         );
       },
       a({ href, children }: { href?: string; children?: React.ReactNode }) {
-        const labelText = extractNodePlainText(children).trim();
-        if (href && onOpenArtifact && isLikelyLocalFilePath(href)) {
-          return (
-            <InlineFileLink
-              targetPath={href}
-              label={labelText}
-              onDark={onDark}
-              onOpenArtifact={onOpenArtifact}
-            />
-          );
-        }
-        if (onOpenArtifact && isLikelyLocalFilePath(labelText)) {
-          return (
-            <InlineFileLink
-              targetPath={labelText}
-              onDark={onDark}
-              onOpenArtifact={onOpenArtifact}
-            />
-          );
-        }
         return (
-          <a
+          <MarkdownLink
             href={href}
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={(e) => e.stopPropagation()}
-            className={`inline-flex max-w-full items-center gap-0.5 break-all font-medium underline underline-offset-[3px] transition ${
-              onDark
-                ? "text-sky-300 decoration-sky-400/50 hover:text-sky-200"
-                : "text-blue-600 decoration-blue-300/80 hover:text-blue-800"
-            }`}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
           >
-            <span>{children}</span>
-            {href && /^https?:\/\//i.test(href) && (
-              <ExternalLink className="ml-0.5 inline h-3 w-3 shrink-0 opacity-70" />
-            )}
-          </a>
+            {children}
+          </MarkdownLink>
         );
       },
       img({ src, alt }: { src?: string; alt?: string }) {
-        if (!src) return null;
-        if (onOpenArtifact && isLikelyLocalFilePath(src)) {
-          const norm = normalizeArtifactPath(src);
-          const cleanLabel = getCleanFileName(norm, alt);
-          return (
-            <InlineFileLink
-              targetPath={norm}
-              label={cleanLabel}
-              onDark={onDark}
-              onOpenArtifact={onOpenArtifact}
-            />
-          );
-        }
         return (
-          <img
+          <MarkdownImage
             src={src}
-            alt={alt || ""}
-            className="my-2 max-h-64 max-w-full rounded-xl border border-slate-200/80 object-contain"
+            alt={alt}
+            onDark={onDark}
+            onOpenArtifact={onOpenArtifact}
           />
         );
       },
