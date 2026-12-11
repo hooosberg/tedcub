@@ -17,6 +17,7 @@ import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
 import { getFileExt, isImageFilePath } from "../utils/file-link";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { ImageReadOnlyPreview } from "./ImageReadOnlyPreview";
 import { PdfReadOnlyPreview } from "./PdfReadOnlyPreview";
 
 export interface PreviewTargetItem {
@@ -655,7 +656,6 @@ export function ArtifactTabContent({
   const [copiedPath, setCopiedPath] = useState(false);
   const [openingFolder, setOpeningFolder] = useState(false);
   const [revealError, setRevealError] = useState<string | null>(null);
-  const [zoomed, setZoomed] = useState(false);
 
   const trimmedTarget = targetPath.trim();
   const isDataImageTarget = /^data:image\//i.test(trimmedTarget);
@@ -669,7 +669,6 @@ export function ArtifactTabContent({
     setFailed(false);
     setFailReason(null);
     setRevealError(null);
-    setZoomed(false);
 
     if (isExternalImageTarget) {
       const ext = getFileExt(trimmedTarget) || ".png";
@@ -841,7 +840,16 @@ export function ArtifactTabContent({
       )}
 
       {/* Main Read-Only Preview Surface */}
-      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[#fafbfc]">
+      <div
+        className={`min-h-0 flex-1 bg-[#fafbfc] ${
+          !loading &&
+          !failed &&
+          artifact &&
+          ["image", "svg", "pdf", "spreadsheet", "html"].includes(artifact.previewKind)
+            ? "flex flex-col overflow-hidden"
+            : "overflow-y-auto overflow-x-hidden"
+        }`}
+      >
         {loading ? (
           <div className="flex h-full items-center justify-center text-xs text-slate-400">
             <Loader2 className="h-4 w-4 animate-spin" />
@@ -856,21 +864,14 @@ export function ArtifactTabContent({
             onOpenFolder={() => void handleOpenFolder()}
           />
         ) : artifact.previewKind === "image" || artifact.previewKind === "svg" ? (
-          <div className="flex min-h-[calc(100%+1px)] items-center justify-center overflow-auto p-4">
-            <img
-              src={artifact.rawUrl}
-              alt={artifact.name}
-              onError={handleRenderFailure}
-              onClick={() => setZoomed((z) => !z)}
-              className={`rounded-xl border border-slate-200/80 bg-white object-contain shadow-xs transition-[transform,opacity] duration-150 ${
-                artifact.previewKind === "svg" ? "p-4" : ""
-              } ${
-                zoomed
-                  ? "max-w-none cursor-zoom-out"
-                  : "max-h-[78vh] max-w-full cursor-zoom-in"
-              }`}
-            />
-          </div>
+          <ImageReadOnlyPreview
+            key={artifact.path}
+            src={artifact.rawUrl}
+            name={artifact.name}
+            isSvg={artifact.previewKind === "svg"}
+            isEn={isEn}
+            onFailed={handleRenderFailure}
+          />
         ) : artifact.previewKind === "video" ? (
           <VideoPreviewPlayer
             src={artifact.rawUrl}

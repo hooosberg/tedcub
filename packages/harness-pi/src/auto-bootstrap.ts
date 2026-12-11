@@ -3,7 +3,7 @@ import type { ExternalCliPluginId, ProviderPluginId } from "@chat-sop/provider-p
 import { findExecutableInPath, probeExternalCliHealth } from "./external-cli.js";
 import { ensureNineRouterRunning, type NineRouterRuntimeInfo } from "./ninerouter.js";
 import { ensureOllamaRunning, type OllamaRuntimeInfo } from "./ollama.js";
-import { killProcessTree, needsWindowsShell } from "./process-guard.js";
+import { killProcessTree, resolvePlatformSpawn } from "./process-guard.js";
 import { ensureZenGateRunning, type ZenGateRuntimeInfo } from "./zengate.js";
 
 export type BootstrapNodeId = "cli" | "ninerouter" | "zengate" | "ollama";
@@ -88,10 +88,12 @@ async function runStreamingCliInstall(options: {
   emitLog("cmd", "INSTALL", `$ ${displayCmd}`);
 
   return await new Promise((resolve) => {
-    const child = spawn(bin, args, {
+    const launch = resolvePlatformSpawn(bin, args);
+    const child = spawn(launch.command, launch.args, {
       env: { ...process.env, NO_COLOR: "1", CI: "1", ...(extraEnv || {}) },
       stdio: ["ignore", "pipe", "pipe"],
-      shell: needsWindowsShell(bin),
+      shell: launch.shell,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       windowsHide: true,
     });
 

@@ -1,5 +1,10 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Loader2, Maximize2, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
+import {
+  clampZoomScale,
+  stepZoomScale,
+  usePanZoomViewport,
+} from "../utils/pan-zoom";
 
 interface PdfPageEntry {
   pageNumber: number;
@@ -7,7 +12,9 @@ interface PdfPageEntry {
   baseHeight: number;
 }
 
-const ZOOM_STEPS = [0.6, 0.75, 0.9, 1, 1.25, 1.5, 1.75, 2] as const;
+const ZOOM_STEPS = [0.5, 0.6, 0.75, 0.9, 1, 1.25, 1.5, 1.75, 2, 2.5, 3] as const;
+const MIN_PDF_ZOOM = 0.5;
+const MAX_PDF_ZOOM = 3;
 
 /**
  * Adaptive Fit-Width PDF Previewer powered by lazy-loaded `pdfjs-dist`.
@@ -28,6 +35,7 @@ export function PdfReadOnlyPreview({
   onFailed: () => void;
 }) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const pagesColumnRef = useRef<HTMLDivElement | null>(null);
   const canvasRefs = useRef<Record<number, HTMLCanvasElement | null>>({});
   const pdfDocRef = useRef<any>(null);
   const renderGenerationRef = useRef(0);
@@ -38,6 +46,7 @@ export function PdfReadOnlyPreview({
   const [loading, setLoading] = useState(true);
   const [rendering, setRendering] = useState(false);
   const [zoomFactor, setZoomFactor] = useState(1);
+  const [renderZoomFactor, setRenderZoomFactor] = useState(1);
   const [fallbackIframe, setFallbackIframe] = useState(false);
 
   // Track live container width so toggling split <-> fullscreen immediately stretches PDF to max width
@@ -69,7 +78,17 @@ export function PdfReadOnlyPreview({
   // Reset zoom to Fit-Width whenever opening a new PDF or toggling fullscreen expand
   useEffect(() => {
     setZoomFactor(1);
+    setRenderZoomFactor(1);
   }, [rawUrl, expanded]);
+
+  // Debounce crisp PDF.js re-rendering during continuous trackpad pinch gestures
+  useEffect(() => {
+    if (Math.abs(zoomFactor - renderZoomFactor) < 0.005) return;
+    const timer = window.setTimeout(() => {
+      setRenderZoomFactor(zoomFactor);
+    }, 90);
+    return () => window.clearTimeout(timer);
+  }, [zoomFactor, renderZoomFactor]);
 
   // Load PDF document lazily when rawUrl changes
   useEffect(() => {
@@ -161,7 +180,7 @@ export function PdfReadOnlyPreview({
   const horizontalPadding = containerWidth >= 820 ? 36 : 20;
   const availableWidth = Math.max(240, containerWidth - horizontalPadding);
 
-  // Render pages sharply at containerWidth * zoomFactor * devicePixelRatio
+  // Render pages sharply at containerWidth * renderZoomFactor * devicePixelRatio
   useEffect(() => {
     const doc = pdfDocRef.current;
     if (!doc || pages.length === 0 || containerWidth <= 0 || fallbackIframe) return;
@@ -190,8 +209,7 @@ export function PdfReadOnlyPreview({
           if (renderGenerationRef.current !== gen) return;
 
           const fitScale = availableWidth / Math.max(1, entry.baseWidth);
-          const effectiveScale = Math.max(0.25, fitScale * zoomFactor);
-          const cssViewport = page.getViewport({ scale: effectiveScale });
+          const effectiveScale = Math.max(0.25, fitScale * renderZoomFactor);
           const renderViewport = page.getViewport({ scale: effectiveScale * dpr });
 
           const ctx = canvas.getContext("2d");
@@ -199,8 +217,6 @@ export function PdfReadOnlyPreview({
 
           canvas.width = Math.max(1, Math.floor(renderViewport.width));
           canvas.height = Math.max(1, Math.floor(renderViewport.height));
-          canvas.style.width = `${Math.max(1, Math.floor(cssViewport.width))}px`;
-          canvas.style.height = `${Math.max(1, Math.floor(cssViewport.height))}px`;
 
           ctx.setTransform(1, 0, 0, 1, 0, 0);
           ctx.fillStyle = "#ffffff";
@@ -223,7 +239,31 @@ export function PdfReadOnlyPreview({
         }
       }
     })();
-  }, [pages, containerWidth, availableWidth, zoomFactor, fallbackIframe]);
+  }, [pages, containerWidth, availableWidth, renderZoomFactor, fallbackIframe]);
+
+  const handlePinchScale = useCallback((nextScale: number) => {
+    setZoomFactor(clampZoomScale(nextScale, MIN_PDF_ZOOM, MAX_PDF_ZOOM));
+  }, []);
+
+  const {
+    isDragging,
+    handlePointerDown,
+    captureAnchor,
+    scheduleAnchor,
+    applyPendingAnchor,
+  } = usePanZoomViewport({
+    scrollRef: scrollContainerRef,
+    contentRef: pagesColumnRef,
+    currentScale: zoomFactor,
+    minScale: MIN_PDF_ZOOM,
+    maxScale: MAX_PDF_ZOOM,
+    enabled: !fallbackIframe && !loading && pages.length > 0,
+    onZoomScaleChange: handlePinchScale,
+  });
+
+  useLayoutEffect(() => {
+    applyPendingAnchor();
+  }, [zoomFactor, applyPendingAnchor]);
 
   if (fallbackIframe) {
     return (
@@ -236,15 +276,28 @@ export function PdfReadOnlyPreview({
     );
   }
 
+  const applyZoomWithAnchor = (nextZoom: number) => {
+    scheduleAnchor(captureAnchor());
+    setZoomFactor(clampZoomScale(nextZoom, MIN_PDF_ZOOM, MAX_PDF_ZOOM));
+  };
+
   const stepZoom = (delta: -1 | 1) => {
-    setZoomFactor((curr) => {
-      const idx = ZOOM_STEPS.findIndex((s) => Math.abs(s - curr) < 0.03);
-      if (idx >= 0) {
-        const nextIdx = Math.max(0, Math.min(ZOOM_STEPS.length - 1, idx + delta));
-        return ZOOM_STEPS[nextIdx];
-      }
-      return Math.max(0.5, Math.min(2.5, Number((curr + delta * 0.2).toFixed(2))));
-    });
+    const next = stepZoomScale(zoomFactor, delta, ZOOM_STEPS, MIN_PDF_ZOOM, MAX_PDF_ZOOM);
+    applyZoomWithAnchor(next);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.key === "=" || e.key === "+") {
+      e.preventDefault();
+      stepZoom(1);
+    } else if (e.key === "-" || e.key === "_") {
+      e.preventDefault();
+      stepZoom(-1);
+    } else if (e.key === "0") {
+      e.preventDefault();
+      applyZoomWithAnchor(1);
+    }
   };
 
   return (
@@ -261,9 +314,10 @@ export function PdfReadOnlyPreview({
             <button
               type="button"
               onClick={() => stepZoom(-1)}
-              disabled={zoomFactor <= ZOOM_STEPS[0]}
-              title={isEn ? "Zoom out" : "缩小"}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+              disabled={zoomFactor <= MIN_PDF_ZOOM + 0.005}
+              title={isEn ? "Zoom out (-)" : "缩小 (-)"}
+              aria-label={isEn ? "Zoom out" : "缩小"}
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:cursor-default disabled:opacity-40"
             >
               <ZoomOut className="h-3.5 w-3.5" />
             </button>
@@ -273,17 +327,18 @@ export function PdfReadOnlyPreview({
             <button
               type="button"
               onClick={() => stepZoom(1)}
-              disabled={zoomFactor >= ZOOM_STEPS[ZOOM_STEPS.length - 1]}
-              title={isEn ? "Zoom in" : "放大"}
-              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
+              disabled={zoomFactor >= MAX_PDF_ZOOM - 0.005}
+              title={isEn ? "Zoom in (+)" : "放大 (+)"}
+              aria-label={isEn ? "Zoom in" : "放大"}
+              className="flex h-6 w-6 cursor-pointer items-center justify-center rounded text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 disabled:cursor-default disabled:opacity-40"
             >
               <ZoomIn className="h-3.5 w-3.5" />
             </button>
-            {zoomFactor !== 1 ? (
+            {Math.abs(zoomFactor - 1) > 0.015 ? (
               <button
                 type="button"
-                onClick={() => setZoomFactor(1)}
-                title={isEn ? "Fit to width" : "自适应最大宽度"}
+                onClick={() => applyZoomWithAnchor(1)}
+                title={isEn ? "Fit to width (0)" : "自适应最大宽度 (0)"}
                 className="ml-1 inline-flex h-6 cursor-pointer items-center gap-1 rounded-md border border-slate-200 bg-white px-2 text-[10.5px] font-medium text-slate-700 transition hover:bg-slate-50"
               >
                 <RotateCcw className="h-2.5 w-2.5" />
@@ -301,7 +356,12 @@ export function PdfReadOnlyPreview({
 
       <div
         ref={scrollContainerRef}
-        className="min-h-0 flex-1 overflow-auto px-2.5 py-3 sm:px-4 sm:py-4"
+        tabIndex={0}
+        onPointerDown={handlePointerDown}
+        onKeyDown={handleKeyDown}
+        className={`relative min-h-0 flex-1 overflow-auto overscroll-contain outline-none select-none ${
+          isDragging ? "cursor-grabbing" : zoomFactor > 1.01 ? "cursor-grab" : ""
+        }`}
       >
         {loading ? (
           <div className="flex h-full min-h-[200px] items-center justify-center gap-2 text-xs text-slate-400">
@@ -309,7 +369,10 @@ export function PdfReadOnlyPreview({
             <span>{isEn ? "Rendering PDF..." : "正在渲染 PDF…"}</span>
           </div>
         ) : (
-          <div className="flex flex-col items-center gap-3.5">
+          <div
+            ref={pagesColumnRef}
+            className="flex min-h-full w-max min-w-full flex-col items-center gap-3.5 px-2.5 py-3 sm:px-4 sm:py-4"
+          >
             {pages.map((entry) => {
               const fitScale =
                 containerWidth > 0 ? availableWidth / Math.max(1, entry.baseWidth) : 1;
@@ -318,14 +381,14 @@ export function PdfReadOnlyPreview({
               return (
                 <div
                   key={entry.pageNumber}
-                  style={{ width: `${estWidth}px`, minHeight: `${estHeight}px` }}
+                  style={{ width: `${estWidth}px`, height: `${estHeight}px` }}
                   className="shrink-0 overflow-hidden rounded-lg border border-slate-200/85 bg-white shadow-[0_2px_10px_rgba(15,23,42,0.06)]"
                 >
                   <canvas
                     ref={(node) => {
                       canvasRefs.current[entry.pageNumber] = node;
                     }}
-                    className="block"
+                    className="block h-full w-full"
                   />
                 </div>
               );

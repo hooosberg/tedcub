@@ -18,7 +18,7 @@ import {
   disposeAgyAcpDaemons,
   runAgyAcpTurn,
 } from "./agy-acp-client.js";
-import { killProcessTree, needsWindowsShell, processGuard } from "./process-guard.js";
+import { killProcessTree, processGuard, resolvePlatformSpawn } from "./process-guard.js";
 import {
   formatInteractivePromptFallbackText,
   interactivePromptSignature,
@@ -242,12 +242,13 @@ function triggerBackgroundAgyModelsRefresh(): void {
 
   agyModelsLastRefreshedAt = now;
   agyModelsRefreshInFlight = new Promise<void>((resolve) => {
+    const launch = resolvePlatformSpawn(bin, ["models"]);
     execFile(
-      bin,
-      ["models"],
+      launch.command,
+      launch.args,
       {
         timeout: 12_000,
-        shell: needsWindowsShell(bin),
+        shell: launch.shell,
         windowsHide: true,
         env: { ...process.env, NO_COLOR: "1" },
       },
@@ -590,10 +591,12 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
     };
 
     const detached = process.platform !== "win32";
-    const child = spawn(bin, args, {
+    const launch = resolvePlatformSpawn(bin, args);
+    const child = spawn(launch.command, launch.args, {
       cwd: opts.cwd || os.homedir(),
       detached,
-      shell: needsWindowsShell(bin),
+      shell: launch.shell,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: {

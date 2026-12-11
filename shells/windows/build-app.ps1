@@ -114,7 +114,8 @@ if ((Test-Path $PngIcon) -and -not (Test-Path $IcoPath)) {
 }
 
 # 5. Compile Tedcub.exe with built-in .NET Framework 64-bit csc.exe
-$CscPath = "C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$WinRoot = if ($env:SystemRoot) { $env:SystemRoot } else { "C:\Windows" }
+$CscPath = Join-Path $WinRoot "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
 if (-not (Test-Path $CscPath)) {
   throw "Could not find .NET Framework csc.exe at $CscPath"
 }

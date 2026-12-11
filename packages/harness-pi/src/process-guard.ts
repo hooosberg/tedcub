@@ -1,15 +1,91 @@
 import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 
 /**
- * Returns true when a command/binary on Windows must be launched via `cmd.exe`
- * (`shell: true`) — required on Node.js 20.12+/22+/24+ for `.cmd`/`.bat` shims
- * to avoid `EINVAL`.
+ * Returns true when a command/binary on Windows is a `.cmd`/`.bat` batch shim
+ * (which Node.js 20.12+/22+/24+ refuses to `spawn`/`execFile` directly with `EINVAL`).
  */
 export function needsWindowsShell(binPath: string): boolean {
   if (process.platform !== "win32") return false;
   return /\.(?:cmd|bat)$/i.test(binPath.trim());
+}
+
+export interface ResolvedPlatformSpawn {
+  command: string;
+  args: string[];
+  shell: boolean;
+  windowsVerbatimArguments?: boolean;
+}
+
+/**
+ * Extracts the target JS entrypoint from a standard npm-generated `.cmd` shim
+ * (e.g. `"%dp0%\node_modules\...\cli.js"`) so Node can execute it directly
+ * without `cmd.exe` argument splitting, newline truncation, or metacharacter injection.
+ */
+export function resolveNpmCmdShimScript(binPath: string): string | null {
+  try {
+    const stat = fs.statSync(binPath);
+    if (!stat.isFile() || stat.size > 16_384) return null;
+    const raw = fs.readFileSync(binPath, "utf8");
+    const shimDir = path.dirname(binPath);
+    const re = /"%(?:~dp0|dp0%)[\\/]([^"\r\n]+?\.(?:mjs|cjs|js))"/gi;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(raw)) !== null) {
+      const rel = match[1].replace(/\\/g, path.sep);
+      const candidate = path.resolve(shimDir, rel);
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+        return candidate;
+      }
+    }
+  } catch {
+    // Fall through to cmd.exe quoting fallback
+  }
+  return null;
+}
+
+function escapeWindowsCmdArg(arg: string): string {
+  const singleLine = arg.replace(/\r?\n+/g, " ");
+  let quoted = singleLine;
+  if (singleLine === "" || /[\s"]/.test(singleLine)) {
+    quoted = `"${singleLine.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+  }
+  return quoted.replace(/([()!^"<>&|%])/g, "^$1");
+}
+
+/**
+ * Resolves a cross-platform command + args for `spawn`/`execFile`:
+ * - POSIX & Windows `.exe`/`.com`: executes directly (`shell: false`).
+ * - Windows npm `.cmd` shim: bypasses `cmd.exe` by invoking `process.execPath` on the underlying `.js`/`.mjs`/`.cjs` script.
+ * - Windows custom `.cmd`/`.bat`: wraps via `cmd.exe /d /s /c` with `windowsVerbatimArguments: true` and strict metacharacter escaping.
+ */
+export function resolvePlatformSpawn(
+  binPath: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform,
+): ResolvedPlatformSpawn {
+  if (platform !== "win32" || !/\.(?:cmd|bat)$/i.test(binPath.trim())) {
+    return { command: binPath, args, shell: false };
+  }
+
+  const shimScript = resolveNpmCmdShimScript(binPath);
+  if (shimScript) {
+    return {
+      command: process.execPath,
+      args: [shimScript, ...args],
+      shell: false,
+    };
+  }
+
+  const safeBin = `"${binPath.replace(/"/g, "")}"`;
+  const cmdLine = [safeBin, ...args.map(escapeWindowsCmdArg)].join(" ");
+  return {
+    command: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${cmdLine}"`],
+    shell: false,
+    windowsVerbatimArguments: true,
+  };
 }
 
 export type TrackedExecutionKind = "acp-daemon" | "acp-turn" | "cli-child" | "pi-turn";

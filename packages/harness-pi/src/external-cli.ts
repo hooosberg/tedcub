@@ -13,9 +13,9 @@ import {
 import { extractRawPathsFromToolInput } from "./agy-acp-client.js";
 import {
   killProcessTree,
-  needsWindowsShell,
   probeProcessTreeActivity,
   processGuard,
+  resolvePlatformSpawn,
 } from "./process-guard.js";
 
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
@@ -102,12 +102,13 @@ export async function probeExternalCliHealth(
   }
 
   return await new Promise<ExternalCliHealthProbe>((resolve) => {
+    const launch = resolvePlatformSpawn(resolvedPath, ["--version"]);
     execFile(
-      resolvedPath,
-      ["--version"],
+      launch.command,
+      launch.args,
       {
         timeout: 4000,
-        shell: needsWindowsShell(resolvedPath),
+        shell: launch.shell,
         windowsHide: true,
         env: { ...process.env, NO_COLOR: "1" },
       },
@@ -834,11 +835,13 @@ export async function runExternalCliTurn(
   );
 
   return await new Promise<AgyCliRunResult>((resolve) => {
-    const child = spawn(binary, args, {
+    const launch = resolvePlatformSpawn(binary, args);
+    const child = spawn(launch.command, launch.args, {
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
-      shell: needsWindowsShell(binary),
+      shell: launch.shell,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
       windowsHide: true,
       env: {
         ...process.env,

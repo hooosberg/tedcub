@@ -13,9 +13,9 @@ import {
 } from "./gemini-cli.js";
 import {
   killProcessTree,
-  needsWindowsShell,
   probeProcessTreeActivity,
   processGuard,
+  resolvePlatformSpawn,
 } from "./process-guard.js";
 import {
   formatInteractivePromptFallbackText,
@@ -547,10 +547,12 @@ class WarmAgyAcpDaemon {
         acpArgs.push("--gemini-dir", isolatedGeminiDir);
       }
     }
-    const child = spawn(this.bin, acpArgs, {
+    const acpLaunch = resolvePlatformSpawn(this.bin, acpArgs);
+    const child = spawn(acpLaunch.command, acpLaunch.args, {
       cwd: os.homedir(),
       detached,
-      shell: needsWindowsShell(this.bin),
+      shell: acpLaunch.shell,
+      windowsVerbatimArguments: acpLaunch.windowsVerbatimArguments,
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: {

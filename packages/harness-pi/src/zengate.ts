@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { ZENGATE_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
 import { findExecutableInPath } from "./external-cli.js";
-import { needsWindowsShell } from "./process-guard.js";
+import { resolvePlatformSpawn } from "./process-guard.js";
 import {
   isManagedServiceRunning,
   recordManagedServicePid,
@@ -99,9 +99,11 @@ export async function ensureZenGateRunning(options?: {
       const zenHome = getZenHome();
       fs.mkdirSync(zenHome, { recursive: true });
       const logFd = fs.openSync(path.join(zenHome, "headless.out.log"), "a");
-      const child = spawn(bin, ["-no-tray"], {
+      const launch = resolvePlatformSpawn(bin, ["-no-tray"]);
+      const child = spawn(launch.command, launch.args, {
         detached: true,
-        shell: needsWindowsShell(bin),
+        shell: launch.shell,
+        windowsVerbatimArguments: launch.windowsVerbatimArguments,
         windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
