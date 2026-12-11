@@ -51,8 +51,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.18";
-  let build = "020";
+  let version = "0.1.19";
+  let build = "021";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -116,12 +116,15 @@ function computeBackendCodeMtimeMs(rootDir: string): number {
 const serverStartedAtMs = Date.now();
 const serverBootCodeMtimeMs = computeBackendCodeMtimeMs(prototypeRoot);
 
-dotenv.config({ path: path.join(prototypeRoot, ".env") });
-
 const appVersionMeta = readAppVersionMeta();
 const defaultDataDir = process.env.TEDCUB_DATA_DIR?.trim()
   ? path.resolve(process.env.TEDCUB_DATA_DIR.trim())
   : path.resolve(prototypeRoot, "../data");
+
+// Load user-persistent .env inside dataDir first (survives app bundle auto-updates),
+// then fall back to prototypeRoot/.env for any unset defaults without overriding explicit env vars.
+dotenv.config({ path: path.join(defaultDataDir, ".env") });
+dotenv.config({ path: path.join(prototypeRoot, ".env") });
 
 const port = Number(process.env.PORT || 3789);
 const softLimit = Number(process.env.ROLLOVER_SOFT_TOKEN_LIMIT || 60000);
@@ -3826,6 +3829,11 @@ function handleGracefulShutdown(signal: string): void {
   }
   try {
     httpServer.close();
+  } catch {
+    // ignore
+  }
+  try {
+    kernel.dispose();
   } catch {
     // ignore
   }

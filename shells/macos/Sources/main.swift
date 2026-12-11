@@ -231,6 +231,16 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         TedcubUpdater.shared.onStateChanged = { [weak self] state in
             self?.emitUpdateStateToWebView(state)
         }
+        TedcubUpdater.shared.activeDataDirProvider = { [weak self] in
+            self?.resolvedUserDataDir()
+        }
+        TedcubUpdater.shared.activeServerPidProvider = { [weak self] in
+            guard let self else { return nil }
+            if let proc = self.spawnedServerProcess, proc.isRunning {
+                return proc.processIdentifier
+            }
+            return self.findListeningPid(port: self.defaultPort)
+        }
         TedcubUpdater.shared.scheduleStartupCheckIfDue()
         NSApp.activate(ignoringOtherApps: true)
     }
@@ -359,6 +369,11 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let proc = spawnedServerProcess, proc.isRunning {
             terminateProcessTree(rootPid: proc.processIdentifier)
             proc.terminate()
+            // Wait briefly for Node core server to close SQLite and release its port cleanly
+            let deadline = Date().addingTimeInterval(2.5)
+            while proc.isRunning && Date() < deadline {
+                usleep(50_000)
+            }
         }
     }
 
@@ -1173,6 +1188,50 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return nil
     }
 
+    /// Canonical user data directory on macOS (strictly decoupled from the .app program bundle
+    /// so in-place app updates or switching between dev/release builds never lose chat history or settings).
+    private func resolvedUserDataDir() -> String {
+        if let override = ProcessInfo.processInfo.environment["TEDCUB_DATA_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        return (NSHomeDirectory() as NSString)
+            .appendingPathComponent("Library/Application Support/Tedcub/data")
+    }
+
+    /// One-time non-destructive migration helper when upgrading from a legacy source-tree build
+    /// whose data lived in `<prototypeRoot>/../data` into `~/Library/Application Support/Tedcub/data`.
+    private func migrateLegacyDevDataIfNeeded(prototypeRoot: String, targetDataDir: String) {
+        let fm = FileManager.default
+        let targetDb = (targetDataDir as NSString).appendingPathComponent("chat.db")
+        if fm.fileExists(atPath: targetDb) {
+            return
+        }
+        let legacyDataDir = ((prototypeRoot as NSString).deletingLastPathComponent as NSString)
+            .appendingPathComponent("data")
+        guard legacyDataDir != targetDataDir else { return }
+        let legacyDb = (legacyDataDir as NSString).appendingPathComponent("chat.db")
+        guard fm.fileExists(atPath: legacyDb) else { return }
+
+        let skipNames: Set<String> = ["safe-monkey-sandbox", "managed-services", ".DS_Store"]
+        if let items = try? fm.contentsOfDirectory(atPath: legacyDataDir) {
+            for item in items where !skipNames.contains(item) {
+                let src = (legacyDataDir as NSString).appendingPathComponent(item)
+                let dst = (targetDataDir as NSString).appendingPathComponent(item)
+                if !fm.fileExists(atPath: dst) {
+                    try? fm.copyItem(atPath: src, toPath: dst)
+                }
+            }
+        }
+        let legacyEnv = (prototypeRoot as NSString).appendingPathComponent(".env")
+        let targetEnv = (targetDataDir as NSString).appendingPathComponent(".env")
+        if fm.fileExists(atPath: legacyEnv), !fm.fileExists(atPath: targetEnv) {
+            try? fm.copyItem(atPath: legacyEnv, toPath: targetEnv)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetEnv)
+        }
+    }
+
     private func spawnLocalCoreServer() -> Bool {
         guard let root = findPrototypeRoot(), let nodeBin = findNodeBinary() else {
             return false
@@ -1234,15 +1293,14 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         ].joined(separator: ":")
         env["PATH"] = "\(extraPaths):\(env["PATH"] ?? "/usr/bin:/bin")"
         env["PORT"] = "\(defaultPort)"
-        // When running from embedded app bundle resources, store user data cleanly in ~/Library/Application Support/Tedcub/data
-        if let resPath = Bundle.main.resourcePath,
-           root.hasPrefix(resPath),
-           (env["TEDCUB_DATA_DIR"] ?? "").isEmpty {
-            let appSupportData = (NSHomeDirectory() as NSString)
-                .appendingPathComponent("Library/Application Support/Tedcub/data")
-            try? FileManager.default.createDirectory(atPath: appSupportData, withIntermediateDirectories: true)
-            env["TEDCUB_DATA_DIR"] = appSupportData
+        // Always store user data in the canonical user data directory (~/Library/Application Support/Tedcub/data
+        // unless TEDCUB_DATA_DIR is explicitly overridden), completely decoupled from .app bundle updates.
+        let appSupportData = resolvedUserDataDir()
+        try? FileManager.default.createDirectory(atPath: appSupportData, withIntermediateDirectories: true)
+        if !isEmbeddedRoot {
+            migrateLegacyDevDataIfNeeded(prototypeRoot: root, targetDataDir: appSupportData)
         }
+        env["TEDCUB_DATA_DIR"] = appSupportData
         proc.environment = env
 
         if let handle = logHandle {

@@ -46,7 +46,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.18）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.19）</strong></summary>
+
+- **v0.1.19 — 无损原地自动更新与双端用户数据彻底隔离**：彻底统一 macOS 用户数据目录为 `~/Library/Application Support/Tedcub/data`（消除开发包与正式内嵌包切换导致的数据错位，内置一次性无损迁移兜底）；后端优先加载数据目录内的持久化 `.env`，确保自定义配置跨版本升级不丢失；升级 `TedcubUpdater.swift` 与服务端优雅停服链路（`kernel.dispose()` 关闭 SQLite + 更新前自动在 `update-backups/` 留存最近 3 份核心快照 + 同步等待后端进程退出释放端口后仅原子替换 `.app` 程序本体）；同步统一 Windows 备用脚本 `Start-Tedcub-Web.bat` 与 `Tedcub.exe` 共用 `%APPDATA%\Tedcub\data`，确保双端升级零数据丢失。
 
 - **v0.1.18 — Windows 10/11 原生桌面端、双端自动发包、大图与 PDF 自由平移缩放及贡献者鸣谢**：合入社区开发者 [@q5146242431](https://github.com/q5146242431) 贡献的原生 **Windows 10/11 WebView2 桌面壳**（PR [#1](https://github.com/hooosberg/tedcub/pull/1)，含 Win32 Job Object 进程树防孤儿与 `SetThreadExecutionState` 防休眠），加固 Windows `.cmd`/`.bat` 传参安全（`resolvePlatformSpawn`），新增 GitHub Actions 云端自动构建与挂载 `Tedcub-Windows-x64.zip` 便携包流水线；升级侧栏图片/SVG 与 PDF 预览为 1:1 光标锚定捏合缩放与抓手四向平移（`usePanZoomViewport`）；并在 **「设置 → 关于」** 新增「致谢贡献者」与 GitHub 主页直链。
 
@@ -268,5 +270,9 @@ npm run package:windows:zip
 
 - **底层协议仓库**：[**SOP.md**](https://github.com/hooosberg/SOP.md) — 为 Tedcub 提供工作流契约、时间衰减避坑路由（`trails.log`）与断点续跑规范的底层开源协议。
 - **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431) 贡献的原生 Windows 10/11 WebView2 桌面端壳层与跨平台适配（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）。
+  <p>
+    <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>
+    <a href="https://github.com/q5146242431"><img src="https://github.com/q5146242431.png?size=64" width="44" height="44" alt="xin (@q5146242431)" /></a>
+  </p>
 - **开源协议**：本项目采用 [MIT 协议](./LICENSE) 开源。
 - **鸣谢清单**：完整第三方开源组件与许可证请查阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)（包含 Pi Agent Core、SOP.md、DiceBear Pixel Art 像素头像、Hono、React、Radix UI、Tailwind CSS、Lucide 等）。

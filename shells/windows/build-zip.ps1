@@ -11,8 +11,8 @@ $StageDir = Join-Path $RootDir "dist\windows-portable"
 
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
 $ServerPkg = Get-Content (Join-Path $RootDir "packages\server\package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.18" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "020" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.19" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "021" }
 
 Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable Windows x64 archive..."
 
@@ -54,8 +54,11 @@ $BatContent = @"
 chcp 65001 >nul
 set "APP_DIR=%~dp0app"
 if not exist "%APP_DIR%\packages\server\dist\server.mjs" set "APP_DIR=%~dp0..\.."
+if "%TEDCUB_DATA_DIR%"=="" set "TEDCUB_DATA_DIR=%APPDATA%\Tedcub\data"
+if not exist "%TEDCUB_DATA_DIR%" mkdir "%TEDCUB_DATA_DIR%"
 cd /d "%APP_DIR%"
 echo [Tedcub] Starting local core server on http://127.0.0.1:3789 ...
+echo [Tedcub] User data directory: %TEDCUB_DATA_DIR%
 start "" "http://127.0.0.1:3789/"
 node packages\server\dist\server.mjs
 pause

@@ -197,13 +197,33 @@ private enum TedcubSelfUpdaterEngine {
     STAGED="$2"
     TARGET="$3"
     CLEANUP_DIR="$4"
+    SERVER_PID="$5"
 
+    # Wait for the macOS app shell process to exit cleanly
     i=0
     while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
       sleep 0.1
       i=$((i + 1))
     done
 
+    # Also wait for the local Node core server to flush SQLite and release its port
+    if [ -n "$SERVER_PID" ] && [ "$SERVER_PID" -gt 1 ] 2>/dev/null; then
+      j=0
+      while kill -0 "$SERVER_PID" 2>/dev/null && [ $j -lt 80 ]; do
+        sleep 0.1
+        j=$((j + 1))
+      done
+      if kill -0 "$SERVER_PID" 2>/dev/null; then
+        kill -TERM "$SERVER_PID" 2>/dev/null || true
+        k=0
+        while kill -0 "$SERVER_PID" 2>/dev/null && [ $k -lt 40 ]; do
+          sleep 0.1
+          k=$((k + 1))
+        done
+      fi
+    fi
+
+    # Atomic swap of the .app program bundle ONLY (user data under ~/Library/Application Support/Tedcub/data is never touched)
     BACKUP="${TARGET}.old.$$"
     if [ -e "$TARGET" ]; then
       mv "$TARGET" "$BACKUP" || exit 1
@@ -223,6 +243,75 @@ private enum TedcubSelfUpdaterEngine {
       exit 1
     fi
     """
+
+    /// Creates a lightweight, non-destructive safety snapshot of critical user data files
+    /// before swapping the .app bundle (retains the latest 3 snapshots). Never modifies live data.
+    static func backupUserDataBeforeUpdate(dataDir: String, currentVersion: String, currentBuild: Int) {
+        let fm = FileManager.default
+        let sourceDir = URL(fileURLWithPath: dataDir, isDirectory: true)
+        guard fm.fileExists(atPath: sourceDir.path) else { return }
+
+        let parentDir = sourceDir.deletingLastPathComponent()
+        let backupsRoot = parentDir.appendingPathComponent("update-backups", isDirectory: true)
+        do {
+            try fm.createDirectory(at: backupsRoot, withIntermediateDirectories: true)
+        } catch {
+            return
+        }
+
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = formatter.string(from: Date())
+        let safeVersion = currentVersion.replacingOccurrences(of: "/", with: "_")
+        let snapshotDir = backupsRoot.appendingPathComponent("pre-update-v\(safeVersion)-b\(currentBuild)-\(stamp)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+        } catch {
+            return
+        }
+
+        let criticalFiles = [
+            "chat.db",
+            "chat.db-wal",
+            "chat.db-shm",
+            "tedcub-llm-config.json",
+            "permissions.json",
+            "personas.json",
+            "sop-workspace.yaml",
+            "hot-context.yaml",
+            "trails.log",
+            ".env",
+        ]
+        var copiedAny = false
+        for name in criticalFiles {
+            let src = sourceDir.appendingPathComponent(name)
+            guard fm.fileExists(atPath: src.path) else { continue }
+            let dst = snapshotDir.appendingPathComponent(name)
+            if (try? fm.copyItem(at: src, to: dst)) != nil {
+                copiedAny = true
+            }
+        }
+        if !copiedAny {
+            try? fm.removeItem(at: snapshotDir)
+            return
+        }
+
+        // Prune older snapshots, retaining only the 3 most recent pre-update backups
+        if let entries = try? fm.contentsOfDirectory(
+            at: backupsRoot,
+            includingPropertiesForKeys: [.creationDateKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            let preUpdates = entries
+                .filter { $0.lastPathComponent.hasPrefix("pre-update-") }
+                .sorted { $0.lastPathComponent > $1.lastPathComponent }
+            if preUpdates.count > 3 {
+                for stale in preUpdates.dropFirst(3) {
+                    try? fm.removeItem(at: stale)
+                }
+            }
+        }
+    }
 
     static func sha256Hex(of fileURL: URL) throws -> String {
         let handle = try FileHandle(forReadingFrom: fileURL)
@@ -358,7 +447,12 @@ private enum TedcubSelfUpdaterEngine {
         return nil
     }
 
-    static func launchAtomicSwapAndTerminate(stagedAppURL: URL, targetAppURL: URL, workDir: URL) throws {
+    static func launchAtomicSwapAndTerminate(
+        stagedAppURL: URL,
+        targetAppURL: URL,
+        workDir: URL,
+        serverPid: Int32?
+    ) throws {
         let scriptURL = workDir.appendingPathComponent("swap-and-relaunch.sh")
         try atomicReplaceScript.write(to: scriptURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
@@ -371,6 +465,7 @@ private enum TedcubSelfUpdaterEngine {
             stagedAppURL.path,
             targetAppURL.path,
             workDir.path,
+            serverPid.map { String($0) } ?? "0",
         ]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
@@ -383,6 +478,8 @@ final class TedcubUpdater {
     static let shared = TedcubUpdater()
 
     var onStateChanged: (([String: Any]) -> Void)?
+    var activeDataDirProvider: (() -> String?)?
+    var activeServerPidProvider: (() -> Int32?)?
 
     private let lock = NSLock()
     private var status: String = "idle"
@@ -661,11 +758,20 @@ final class TedcubUpdater {
                                 currentTeamID: currentTeamID
                             )
                             let targetAppURL = TedcubSelfUpdaterEngine.resolveInstallTarget(currentBundleURL: currentBundleURL)
-                            self.updateState(status: "installing", progress: 1.0, message: .some("校验通过，正在自动安装并重启 Tedcub…"))
+                            self.updateState(status: "installing", progress: 1.0, message: .some("校验通过，正在备份用户数据并无损更新程序…"))
+                            if let dataDir = self.activeDataDirProvider?(), !dataDir.isEmpty {
+                                TedcubSelfUpdaterEngine.backupUserDataBeforeUpdate(
+                                    dataDir: dataDir,
+                                    currentVersion: self.currentVersion,
+                                    currentBuild: self.currentBuild
+                                )
+                            }
+                            let serverPid = self.activeServerPidProvider?()
                             try TedcubSelfUpdaterEngine.launchAtomicSwapAndTerminate(
                                 stagedAppURL: stagedAppURL,
                                 targetAppURL: targetAppURL,
-                                workDir: workDir
+                                workDir: workDir,
+                                serverPid: serverPid
                             )
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                                 NSApp.terminate(nil)

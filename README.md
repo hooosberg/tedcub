@@ -45,7 +45,9 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.18)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.19)</strong></summary>
+
+- **v0.1.19 — Lossless In-Place Auto-Updater & Unified Cross-Platform User Data Isolation**: Permanently decoupled user data from the macOS `.app` bundle across both source-tree and standalone release builds (always targeting `~/Library/Application Support/Tedcub/data` with one-time non-destructive migration); prioritized persistent user `.env` inside `dataDir` so custom environment settings survive app upgrades; added automatic pre-update safety snapshots (retaining the latest 3 copies in `update-backups/`), graceful SQLite `kernel.dispose()` shutdown, and coordinated Node core exit waiting in `TedcubUpdater.swift` so updates only replace the app binary without touching user data; unified Windows fallback `Start-Tedcub-Web.bat` onto `%APPDATA%\Tedcub\data` alongside `Tedcub.exe`.
 
 - **v0.1.18 — Native Windows 10/11 Desktop Shell, Portable Release CI, Pan-Zoom Previews & Contributors**: Integrated native **Windows 10/11 WebView2** desktop shell (`shells/windows/Tedcub.exe`, Win32 Job Object process tree cleanup, `SetThreadExecutionState` sleep guard, and cross-platform CLI path/shim support contributed in PR [#1](https://github.com/hooosberg/tedcub/pull/1) by [@q5146242431](https://github.com/q5146242431)), hardened Windows `.cmd`/`.bat` argument resolution (`resolvePlatformSpawn`), added automated `Tedcub-Windows-x64.zip` GitHub Release CI, added adaptive 1:1 Image/SVG/PDF pan-zoom & pinch-to-zoom previewing (`usePanZoomViewport`), and added a **Contributors** acknowledgements card in **Settings → About**.
 
@@ -267,5 +269,9 @@ npm run package:windows:zip
 
 - **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
 - **Contributors**: Grateful thanks to [**xin (@q5146242431)**](https://github.com/q5146242431) for contributing the native Windows 10/11 WebView2 desktop shell and cross-platform compatibility ([PR #1](https://github.com/hooosberg/tedcub/pull/1)).
+  <p>
+    <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>
+    <a href="https://github.com/q5146242431"><img src="https://github.com/q5146242431.png?size=64" width="44" height="44" alt="xin (@q5146242431)" /></a>
+  </p>
 - **License**: Released under the [MIT License](./LICENSE).
 - **Acknowledgments**: See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, Lucide, and more).
