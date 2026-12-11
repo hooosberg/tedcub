@@ -17,6 +17,7 @@ import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
 import { getFileExt, isImageFilePath } from "../utils/file-link";
 import { MarkdownRenderer } from "./MarkdownRenderer";
+import { PdfReadOnlyPreview } from "./PdfReadOnlyPreview";
 
 export interface PreviewTargetItem {
   path: string;
@@ -366,9 +367,11 @@ function VideoPreviewPlayer({
  */
 function DocxReadOnlyPreview({
   rawUrl,
+  expanded = false,
   onFailed,
 }: {
   rawUrl: string;
+  expanded?: boolean;
   onFailed: () => void;
 }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -415,7 +418,9 @@ function DocxReadOnlyPreview({
       )}
       <div
         ref={containerRef}
-        className="mx-auto max-w-3xl overflow-x-auto rounded-xl border border-slate-200/80 bg-white p-6 text-[13.5px] leading-relaxed text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] [&_img]:max-w-full [&_img]:h-auto [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-200 [&_td]:p-2 [&_th]:border [&_th]:border-slate-200 [&_th]:bg-slate-50 [&_th]:p-2"
+        className={`mx-auto overflow-x-auto rounded-xl border border-slate-200/80 bg-white p-6 text-[13.5px] leading-relaxed text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] [&_img]:max-w-full [&_img]:h-auto [&_table]:w-full [&_table]:border-collapse [&_td]:border [&_td]:border-slate-200 [&_td]:p-2 [&_th]:border [&_th]:border-slate-200 [&_th]:bg-slate-50 [&_th]:p-2 ${
+          expanded ? "max-w-5xl" : "max-w-3xl"
+        }`}
       />
     </div>
   );
@@ -634,9 +639,11 @@ function CannotOpenState({
  */
 export function ArtifactTabContent({
   targetPath,
+  expanded = false,
   onOpenArtifact,
 }: {
   targetPath: string;
+  expanded?: boolean;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const { language } = useAppPreferences();
@@ -888,11 +895,13 @@ export function ArtifactTabContent({
             />
           </div>
         ) : artifact.previewKind === "pdf" ? (
-          <iframe
+          <PdfReadOnlyPreview
             key={artifact.path}
-            title={artifact.name}
-            src={artifact.rawUrl}
-            className="h-full w-full border-0 bg-white"
+            rawUrl={artifact.rawUrl}
+            name={artifact.name}
+            isEn={isEn}
+            expanded={expanded}
+            onFailed={handleRenderFailure}
           />
         ) : artifact.previewKind === "html" ? (
           <iframe
@@ -903,11 +912,19 @@ export function ArtifactTabContent({
             className="h-full w-full border-0 bg-white"
           />
         ) : artifact.previewKind === "docx" ? (
-          <DocxReadOnlyPreview rawUrl={artifact.rawUrl} onFailed={handleRenderFailure} />
+          <DocxReadOnlyPreview
+            rawUrl={artifact.rawUrl}
+            expanded={expanded}
+            onFailed={handleRenderFailure}
+          />
         ) : artifact.previewKind === "spreadsheet" ? (
           <SpreadsheetReadOnlyPreview rawUrl={artifact.rawUrl} onFailed={handleRenderFailure} />
         ) : artifact.previewKind === "markdown" ? (
-          <div className="mx-auto min-h-[calc(100%+1px)] w-full max-w-3xl bg-white px-5 py-5 text-[14px] leading-relaxed text-slate-800">
+          <div
+            className={`mx-auto min-h-[calc(100%+1px)] w-full bg-white px-5 py-5 text-[14px] leading-relaxed text-slate-800 ${
+              expanded ? "max-w-4xl" : "max-w-3xl"
+            }`}
+          >
             <MarkdownRenderer
               text={artifact.textContent || ""}
               softWrap

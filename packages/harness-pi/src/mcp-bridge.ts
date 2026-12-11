@@ -1,3 +1,4 @@
+import path from "node:path";
 import { buildRecentChatsSummary, type SopKernel, type TrailSign } from "@chat-sop/sop-kernel";
 import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
 import type {
@@ -368,6 +369,58 @@ function toolErr(text: string): Record<string, unknown> {
   };
 }
 
+function logAndReturnToolErr(
+  kernel: SopKernel,
+  toolName: string,
+  args: Record<string, unknown>,
+  text: string,
+  roomId?: string | null,
+): Record<string, unknown> {
+  const argKeys = Object.keys(args);
+  console.warn(
+    `[MCPBridge:Error] tool=${toolName} keys=[${argKeys.join(",")}] err=${text}`,
+  );
+  try {
+    kernel.recordToolError({
+      timestamp: new Date().toISOString(),
+      source: "mcp",
+      toolName,
+      ...(roomId ? { roomId } : {}),
+      ...(argKeys.length > 0 ? { argKeys } : {}),
+      error: text,
+    });
+  } catch {
+    // never fail MCP call due to diagnostics disk write
+  }
+  return toolErr(text);
+}
+
+function pickStringArg(args: Record<string, unknown>, keys: string[]): string {
+  for (const key of keys) {
+    const val = args[key];
+    if (typeof val === "string" && val.trim()) {
+      return val.trim();
+    }
+  }
+  return "";
+}
+
+function deriveAssetLabel(location: string): string {
+  const trimmed = location.trim().replace(/\/+$/, "");
+  if (!trimmed) return "asset";
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const seg = u.pathname.split("/").filter(Boolean).pop();
+      return seg ? `${u.hostname}/${seg}` : u.hostname;
+    } catch {
+      return trimmed.slice(0, 60);
+    }
+  }
+  const clean = trimmed.replace(/^file:\/\//i, "");
+  return path.basename(clean) || clean.slice(0, 60);
+}
+
 function resolveRoomId(kernel: SopKernel, explicitRoomId?: unknown, headerRoomId?: string): string | null {
   if (typeof explicitRoomId === "string" && explicitRoomId.trim()) {
     return explicitRoomId.trim();
@@ -446,9 +499,11 @@ export function handleTedcubMcpRequest(
         case "tedcub_query_chat_dataset":
         case "query_chat_dataset": {
           const limit = Math.max(1, Math.min(30, Number(args.limit) || 12));
+          const queryArg = pickStringArg(args, ["query", "keyword", "q", "term", "search"]);
+          const roomArg = pickStringArg(args, ["roomId", "room_id"]);
           const records = kernel.queryChatDataset({
-            query: typeof args.query === "string" ? args.query : undefined,
-            roomId: typeof args.roomId === "string" ? args.roomId : undefined,
+            query: queryArg || undefined,
+            roomId: roomArg || undefined,
             since: typeof args.since === "string" ? args.since : undefined,
             until: typeof args.until === "string" ? args.until : undefined,
             limit,
@@ -467,13 +522,23 @@ export function handleTedcubMcpRequest(
 
         case "tedcub_search_chat_history":
         case "search_chat_history": {
-          const query = String(args.query || "").trim();
+          const query = pickStringArg(args, ["query", "keyword", "q", "term", "search"]);
           if (!query) {
-            return jsonRpcResult(req.id, toolErr("query is required"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, "query is required", context?.defaultRoomId),
+            );
           }
-          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          const targetRoomId = resolveRoomId(
+            kernel,
+            pickStringArg(args, ["roomId", "room_id"]),
+            context?.defaultRoomId,
+          );
           if (!targetRoomId) {
-            return jsonRpcResult(req.id, toolErr("No active room found"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, "No active room found", context?.defaultRoomId),
+            );
           }
           const limit = Math.max(1, Math.min(20, Number(args.limit) || 8));
           const hits = kernel.searchChatHistory(targetRoomId, query, limit);
@@ -491,7 +556,11 @@ export function handleTedcubMcpRequest(
 
         case "tedcub_get_hot_context":
         case "get_hot_context": {
-          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          const targetRoomId = resolveRoomId(
+            kernel,
+            pickStringArg(args, ["roomId", "room_id"]),
+            context?.defaultRoomId,
+          );
           const hot = kernel.getHotContext();
           const hub = kernel.getHubSnapshot();
           const projects = hot.projects.slice(0, 10);
@@ -520,39 +589,100 @@ export function handleTedcubMcpRequest(
         case "tedcub_register_logical_asset":
         case "register_logical_asset":
         case "register_asset": {
-          const label = String(args.label || "").trim();
-          const location = String(args.location || "").trim();
-          const kind = (["file", "folder", "url", "note"].includes(String(args.kind))
-            ? String(args.kind)
-            : "file") as "file" | "folder" | "url" | "note";
-          if (!label || !location) {
-            return jsonRpcResult(req.id, toolErr("label and location are required"));
+          const targetRoomId = resolveRoomId(
+            kernel,
+            pickStringArg(args, ["roomId", "room_id"]),
+            context?.defaultRoomId,
+          );
+          const rawItems: Record<string, unknown>[] = Array.isArray(args.assets)
+            ? args.assets.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
+            : [args];
+
+          const registered: string[] = [];
+          for (const item of rawItems) {
+            let location = pickStringArg(item, [
+              "location",
+              "path",
+              "filePath",
+              "file_path",
+              "filepath",
+              "url",
+              "uri",
+              "href",
+              "target",
+              "dir",
+              "directory",
+            ]);
+            if (location.startsWith("file://")) {
+              try {
+                location = decodeURIComponent(location.replace(/^file:\/\//, ""));
+              } catch {
+                location = location.replace(/^file:\/\//, "");
+              }
+            }
+            if (!location) continue;
+            const label =
+              pickStringArg(item, ["label", "name", "title", "alias"]) ||
+              deriveAssetLabel(location);
+            const rawKind = String(item.kind || args.kind || "").trim().toLowerCase();
+            const inferredKind = /^https?:\/\//i.test(location)
+              ? "url"
+              : rawKind === "dir" || rawKind === "directory"
+                ? "folder"
+                : rawKind;
+            const kind = (["file", "folder", "url", "note"].includes(inferredKind)
+              ? inferredKind
+              : "file") as "file" | "folder" | "url" | "note";
+
+            if (targetRoomId && kernel.getRoom(targetRoomId)) {
+              kernel.registerAsset(targetRoomId, { label, location, kind });
+            } else {
+              kernel.recordHotPath({ filePath: location, topic: label });
+            }
+            if (item.pin === true || args.pin === true) {
+              kernel.pinHotProject(location, label);
+            }
+            registered.push(`${label} -> ${location}`);
           }
-          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
-          if (targetRoomId && kernel.getRoom(targetRoomId)) {
-            kernel.registerAsset(targetRoomId, { label, location, kind });
-          } else {
-            kernel.recordHotPath({ filePath: location, topic: label });
-          }
-          if (args.pin === true) {
-            kernel.pinHotProject(location, label);
+
+          if (registered.length === 0) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(
+                kernel,
+                toolName,
+                args,
+                "location (or path/url) is required",
+                targetRoomId,
+              ),
+            );
           }
           return jsonRpcResult(
             req.id,
-            toolOk(`已登记资产并同步到 hot-context：${label} -> ${location}`),
+            toolOk(`已登记资产并同步到 hot-context：${registered.join("；")}`),
           );
         }
 
         case "tedcub_update_sop_state":
         case "update_sop_state": {
-          const targetRoomId = resolveRoomId(kernel, args.roomId, context?.defaultRoomId);
+          const targetRoomId = resolveRoomId(
+            kernel,
+            pickStringArg(args, ["roomId", "room_id"]),
+            context?.defaultRoomId,
+          );
           if (!targetRoomId || !kernel.getRoom(targetRoomId)) {
-            return jsonRpcResult(req.id, toolErr("Target room not found"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, "Target room not found", targetRoomId),
+            );
           }
           const patch: Record<string, unknown> = {};
-          if (typeof args.goal === "string") patch.goal = args.goal;
-          if (typeof args.currentStep === "string") patch.currentStep = args.currentStep;
-          if (typeof args.lastDecision === "string") patch.lastDecision = args.lastDecision;
+          const goalArg = pickStringArg(args, ["goal"]);
+          const stepArg = pickStringArg(args, ["currentStep", "current_step", "step"]);
+          const decisionArg = pickStringArg(args, ["lastDecision", "last_decision", "decision"]);
+          if (goalArg) patch.goal = goalArg;
+          if (stepArg) patch.currentStep = stepArg;
+          if (decisionArg) patch.lastDecision = decisionArg;
           if (
             typeof args.status === "string" &&
             ["idle", "running", "waiting_approval", "done"].includes(args.status)
@@ -560,13 +690,13 @@ export function handleTedcubMcpRequest(
             patch.status = args.status;
           }
           const updated = kernel.updateRunState(targetRoomId, patch as any);
-          if (typeof args.lastDecision === "string" && args.lastDecision.trim()) {
+          if (decisionArg) {
             const partner =
               updated.personas.find((p) => p.id === updated.activePersonaId)?.name ||
               updated.personas[0]?.name ||
               updated.name;
             kernel.recordHotDecision({
-              decision: args.lastDecision.trim(),
+              decision: decisionArg,
               roomName: updated.name,
               partnerName: partner,
             });
@@ -582,10 +712,19 @@ export function handleTedcubMcpRequest(
         case "tedcub_append_trail":
         case "append_trail": {
           const sign = String(args.sign || "").trim() as TrailSign;
-          const target = String(args.target || "").trim();
-          const note = String(args.note || "").trim();
+          const target = pickStringArg(args, ["target", "slug", "channel", "domain"]);
+          const note = pickStringArg(args, ["note", "reason", "message", "detail"]);
           if (!["+", "-", "x", "~", "!"].includes(sign) || !target || !note) {
-            return jsonRpcResult(req.id, toolErr("sign (+/-/x/~/!), target, and note are required"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(
+                kernel,
+                toolName,
+                args,
+                "sign (+/-/x/~/!), target, and note are required",
+                context?.defaultRoomId,
+              ),
+            );
           }
           const hubConnected = kernel.getHubSnapshot().connected;
           const targetHub =
@@ -605,15 +744,28 @@ export function handleTedcubMcpRequest(
 
         case "tedcub_sop_backprop":
         case "sop_backprop": {
-          const unitRef = String(args.unitRef || "").trim();
-          const title = String(args.title || "").trim();
-          const note = String(args.note || "").trim();
+          const unitRef = pickStringArg(args, ["unitRef", "unit_ref", "unit", "ref"]);
+          const note = pickStringArg(args, ["note", "lesson", "content", "detail"]);
+          const title =
+            pickStringArg(args, ["title", "name"]) || note.slice(0, 40);
           if (!unitRef || !title || !note) {
-            return jsonRpcResult(req.id, toolErr("unitRef, title, and note are required"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(
+                kernel,
+                toolName,
+                args,
+                "unitRef, title, and note are required",
+                context?.defaultRoomId,
+              ),
+            );
           }
           const res = kernel.backpropFieldNote(unitRef, title, note);
           if (!res.ok) {
-            return jsonRpcResult(req.id, toolErr(res.error || "backprop failed"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, res.error || "backprop failed", context?.defaultRoomId),
+            );
           }
           return jsonRpcResult(
             req.id,
@@ -627,9 +779,12 @@ export function handleTedcubMcpRequest(
 
         case "tedcub_sop_update_run":
         case "sop_update_run": {
-          const runId = String(args.runId || "").trim();
+          const runId = pickStringArg(args, ["runId", "run_id"]);
           if (!runId) {
-            return jsonRpcResult(req.id, toolErr("runId is required"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, "runId is required", context?.defaultRoomId),
+            );
           }
           const action = args.action === "init" ? "init" : "update";
           const res = kernel.upsertSopRun({
@@ -647,7 +802,10 @@ export function handleTedcubMcpRequest(
             archive: args.archive === true,
           });
           if (!res.ok) {
-            return jsonRpcResult(req.id, toolErr(res.error || "run.yaml update failed"));
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, res.error || "run.yaml update failed", context?.defaultRoomId),
+            );
           }
           return jsonRpcResult(req.id, toolOk(JSON.stringify(res, null, 2)));
         }
@@ -660,14 +818,24 @@ export function handleTedcubMcpRequest(
             args as TedcubScheduleParams,
             context?.defaultPersonaId,
           );
-          return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+          return jsonRpcResult(
+            req.id,
+            res.ok
+              ? toolOk(res.text)
+              : logAndReturnToolErr(kernel, toolName, args, res.text, context?.defaultRoomId),
+          );
         }
 
         default:
+          logAndReturnToolErr(kernel, toolName, args, `Unknown tool: ${toolName}`, context?.defaultRoomId);
           return jsonRpcError(req.id, -32601, `Unknown tool: ${toolName}`);
       }
     } catch (err) {
-      return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      const msg = (err as Error).message || String(err);
+      return jsonRpcResult(
+        req.id,
+        logAndReturnToolErr(kernel, toolName, args, msg, context?.defaultRoomId),
+      );
     }
   }
 

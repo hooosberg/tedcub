@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRandomPixelAvatar, UNKNOWN_PERSONA_AVATAR } from "./avatars.js";
-import { DiagnosticsLogger, type TurnTrace } from "./diagnostics.js";
+import { DiagnosticsLogger, type ToolErrorLogEntry, type TurnTrace } from "./diagnostics.js";
 import {
   computeHotContextDigest,
   formatHotContextPrompt,
@@ -901,6 +901,14 @@ export class SopKernel {
 
   listTraces(limit = 30): TurnTrace[] {
     return this.diagnostics.listRecent(limit);
+  }
+
+  recordToolError(entry: ToolErrorLogEntry): void {
+    this.diagnostics.recordToolError(entry);
+  }
+
+  listToolErrors(limit = 40): ToolErrorLogEntry[] {
+    return this.diagnostics.listRecentToolErrors(limit);
   }
 
   clearTraces(): void {
@@ -3444,10 +3452,15 @@ export class SopKernel {
       };
     }
 
+    const effectiveToolCount =
+      typeof options?.toolCount === "number" && options.toolCount >= 0
+        ? options.toolCount
+        : Math.max(options?.rawToolCalls?.length || 0, options?.toolCalls?.length || 0);
     const check = shouldTriggerRollover(
       activeSeg,
       this.config,
       options?.isTaskBoundary ?? true,
+      { toolCount: effectiveToolCount },
     );
 
     if (check.trigger) {

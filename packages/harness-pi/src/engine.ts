@@ -3478,6 +3478,8 @@ export class ChatSopEngine {
     let outputTokens = 0;
     let cacheReadTokens = 0;
     let watermarkInputTokens = 0;
+    let watermarkCacheReadTokens = 0;
+    let watermarkOutputTokens = 0;
     let runError: string | undefined;
     let turnTimedOut = false;
     let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
@@ -3505,6 +3507,12 @@ export class ChatSopEngine {
         turnTimeoutReason = undefined;
         assistantText = "";
         streamedRawText = "";
+        inputTokens = 0;
+        outputTokens = 0;
+        cacheReadTokens = 0;
+        watermarkInputTokens = 0;
+        watermarkCacheReadTokens = 0;
+        watermarkOutputTokens = 0;
       }
 
       if (isExternalCliMode(turnLlmConfig.mode)) {
@@ -3831,7 +3839,9 @@ export class ChatSopEngine {
       inputTokens = cliRes.inputTokens;
       watermarkInputTokens = cliRes.inputTokens;
       outputTokens = cliRes.outputTokens;
+      watermarkOutputTokens = cliRes.outputTokens;
       cacheReadTokens = cliRes.cacheReadTokens || 0;
+      watermarkCacheReadTokens = cliRes.cacheReadTokens || 0;
       rawToolCalls = cliRes.rawToolCalls;
 
       for (const s of cliRes.steps) {
@@ -3842,7 +3852,10 @@ export class ChatSopEngine {
             name: s.title,
             status: isBlocked ? "blocked" : isErr ? "error" : "allowed",
             durationMs: s.durationMs || 0,
-            summary: isBlocked ? s.outputPreview || s.detail : s.detail,
+            summary:
+              isBlocked || isErr
+                ? [s.detail, s.outputPreview].filter(Boolean).join(" — ").slice(0, 260) || s.title
+                : s.detail,
           });
           if (!isBlocked) {
             toolAudit.push({
@@ -4268,7 +4281,9 @@ export class ChatSopEngine {
               name: ev.toolName,
               status: ev.isError ? "error" : "allowed",
               durationMs: dur,
-              summary: detail,
+              summary: ev.isError
+                ? [detail, outputPreview].filter(Boolean).join(" — ").slice(0, 260) || ev.toolName
+                : detail,
             });
             emitStep({
               id: `tool_${ev.toolCallId}`,
@@ -4426,10 +4441,18 @@ export class ChatSopEngine {
 
       for (const am of assistantMessages) {
         const stepIn = am.usage?.input || 0;
+        const stepOut = am.usage?.output || 0;
+        const stepCache = am.usage?.cacheRead || 0;
         inputTokens += stepIn;
-        if (stepIn > watermarkInputTokens) watermarkInputTokens = stepIn;
-        outputTokens += am.usage?.output || 0;
-        cacheReadTokens += am.usage?.cacheRead || 0;
+        outputTokens += stepOut;
+        cacheReadTokens += stepCache;
+        // Branch B uses "per-step" watermark semantics: track the single-step peak window,
+        // NOT the cumulative sum across all tool rounds (prevents 700k+ false rollover spikes).
+        if (stepIn + stepCache >= watermarkInputTokens + watermarkCacheReadTokens) {
+          watermarkInputTokens = stepIn;
+          watermarkCacheReadTokens = stepCache;
+          watermarkOutputTokens = stepOut;
+        }
       }
 
       if (piTimedOut) {
@@ -4465,6 +4488,17 @@ export class ChatSopEngine {
             .join("\n")
             .trim();
         }
+      }
+      if (
+        !runError &&
+        !wasAborted &&
+        !piTimedOut &&
+        !turnSignal.aborted &&
+        !assistantText &&
+        !streamedRawText.trim() &&
+        !latestInteractivePrompt
+      ) {
+        runError = "模型返回了空正文（仅输出推理或工具调用）";
       }
     }
 
@@ -4966,10 +5000,14 @@ export class ChatSopEngine {
     const providerUsageSemantics =
       this.providerRegistry.get(turnModelInfo.provider)?.capabilities.usageSemantics ||
       (isExternalCliMode(turnModelInfo.provider) ? "turn-cumulative" : "per-step");
+    const uniqueRawToolCount = rawToolCalls
+      ? new Set(rawToolCalls.map((tc, idx) => tc.callId || `${tc.toolName}:${idx}`)).size
+      : 0;
     const effectiveTurnToolCount = Math.max(
       toolTraces.length,
-      rawToolCalls?.length || 0,
+      uniqueRawToolCount,
     );
+    const usePerStepWatermark = providerUsageSemantics === "per-step";
     const postRes = this.kernel.postTurn(roomId, assistantText, {
       persona: effectivePersona,
       isTaskBoundary: true,
@@ -4981,11 +5019,12 @@ export class ChatSopEngine {
       durationMs: Date.now() - t0,
       ...(turnTimedOut ? { timedOut: true } : {}),
       ...(runError ? { error: runError } : {}),
+      ...(runError && !streamedRawText.trim() ? { skipAutoRollover: true } : {}),
       model: turnModelInfo.model,
       provider: turnModelInfo.provider,
       inputTokens: watermarkInputTokens || inputTokens,
-      outputTokens,
-      cacheReadTokens,
+      outputTokens: usePerStepWatermark ? (watermarkOutputTokens || outputTokens) : outputTokens,
+      cacheReadTokens: usePerStepWatermark ? (watermarkCacheReadTokens || cacheReadTokens) : cacheReadTokens,
       usageSemantics: providerUsageSemantics,
       toolCount: effectiveTurnToolCount,
       harvestedPaths: harvestedPaths.size > 0 ? Array.from(harvestedPaths) : undefined,
@@ -5034,8 +5073,22 @@ export class ChatSopEngine {
     };
 
     this.kernel.recordTrace(trace);
+    const toolErrEvents = toolTraces.filter((t) => t.status === "error");
+    for (const te of toolErrEvents) {
+      try {
+        this.kernel.recordToolError({
+          timestamp: trace.timestamp,
+          source: "tool",
+          toolName: te.name,
+          roomId: room.id,
+          error: te.summary || "Tool execution error",
+        });
+      } catch {
+        // ignore diagnostics disk error
+      }
+    }
     console.log(
-      `[trace ${trace.traceId}] mode=${trace.engineMode} sop=${sopActivation.mode} status=${trace.status} model=${trace.model} pre=${preTurnMs}ms ttft=${ttftMs ?? "-"}ms llm=${llmTotalMs}ms total=${totalMs}ms steps=${finalSteps.length}`,
+      `[trace ${trace.traceId}] mode=${trace.engineMode} sop=${sopActivation.mode} status=${trace.status} model=${trace.model} pre=${preTurnMs}ms ttft=${ttftMs ?? "-"}ms llm=${llmTotalMs}ms total=${totalMs}ms steps=${finalSteps.length}${toolErrEvents.length > 0 ? ` toolErrs=${toolErrEvents.length}` : ""}`,
     );
 
     const result: SendMessageResult = {

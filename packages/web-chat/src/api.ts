@@ -53,6 +53,7 @@ import type {
   InteractiveQuestionOption,
   TaskPlanStep,
   TaskPlanStepStatus,
+  ToolErrorLogEntry,
   TrailEntry,
   TrailSign,
   TurnTrace,
@@ -129,6 +130,7 @@ export type {
   InteractiveQuestionOption,
   TaskPlanStep,
   TaskPlanStepStatus,
+  ToolErrorLogEntry,
   TrailEntry,
   TrailSign,
   TurnTrace,
@@ -1578,7 +1580,8 @@ export const api = {
       },
     ),
 
-  listTraces: () => jsonFetch<{ traces: TurnTrace[] }>("/api/diagnostics/traces"),
+  listTraces: () =>
+    jsonFetch<{ traces: TurnTrace[]; toolErrors?: ToolErrorLogEntry[] }>("/api/diagnostics/traces"),
   clearTraces: () => jsonFetch<{ ok: boolean }>("/api/diagnostics/traces", { method: "DELETE" }),
 
   forceRollover: (roomId: string) =>

@@ -1191,6 +1191,46 @@ html[data-theme="dark"] .tedcub-sidebar-item-active {
     0 1px 3px rgba(0, 0, 0, 0.28);
 }
 
+/* WeChat-inspired pinned chats zone in the left sidebar (slightly deeper surface + hairline divider) */
+.tedcub-pinned-section {
+  background-color: rgba(15, 23, 42, 0.036);
+}
+html[data-theme="dark"] .tedcub-pinned-section {
+  background-color: rgba(0, 0, 0, 0.22);
+}
+
+.tedcub-pinned-divider {
+  color: rgba(71, 85, 105, 0.72);
+}
+.tedcub-pinned-divider-line {
+  background-color: rgba(15, 23, 42, 0.075);
+}
+.tedcub-pinned-divider--interactive:hover {
+  color: #334155;
+}
+.tedcub-pinned-divider--interactive:hover .tedcub-pinned-divider-label {
+  background-color: rgba(15, 23, 42, 0.055);
+}
+.tedcub-pinned-divider--interactive:hover .tedcub-pinned-divider-line {
+  background-color: rgba(15, 23, 42, 0.12);
+}
+
+html[data-theme="dark"] .tedcub-pinned-divider {
+  color: rgba(148, 163, 184, 0.68);
+}
+html[data-theme="dark"] .tedcub-pinned-divider-line {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"] .tedcub-pinned-divider--interactive:hover {
+  color: #e2e8f0;
+}
+html[data-theme="dark"] .tedcub-pinned-divider--interactive:hover .tedcub-pinned-divider-label {
+  background-color: rgba(255, 255, 255, 0.08);
+}
+html[data-theme="dark"] .tedcub-pinned-divider--interactive:hover .tedcub-pinned-divider-line {
+  background-color: rgba(255, 255, 255, 0.14);
+}
+
 /* Native form controls in dark mode */
 html[data-theme="dark"] input,
 html[data-theme="dark"] textarea,

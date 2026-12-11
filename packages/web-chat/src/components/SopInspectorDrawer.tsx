@@ -20,6 +20,7 @@ import {
   type SopGraphValidationResult,
   type SopHubSnapshot,
   type SopUpstreamUpdateCheck,
+  type ToolErrorLogEntry,
   type TrailEntry,
   type TrailSign,
   type TurnTrace,
@@ -80,10 +81,28 @@ export function SopInspectorDrawer({
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
   const [confirmClearTraces, setConfirmClearTraces] = useState(false);
   const [clearingTraces, setClearingTraces] = useState(false);
+  const [toolErrors, setToolErrors] = useState<ToolErrorLogEntry[]>([]);
+  const [diagOnlyErrors, setDiagOnlyErrors] = useState(false);
 
   useEffect(() => {
     setInlineNotice(null);
   }, [tab, open]);
+
+  useEffect(() => {
+    if (!open || tab !== "diag") return;
+    let cancelled = false;
+    void api
+      .listTraces()
+      .then((res) => {
+        if (!cancelled) {
+          setToolErrors(Array.isArray(res.toolErrors) ? res.toolErrors : []);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, tab, traces.length]);
 
   if (!open) return null;
 
@@ -635,66 +654,153 @@ export function SopInspectorDrawer({
           <Tabs.Content value="diag" className="flex-1 space-y-5 overflow-y-auto p-4 text-xs">
             <MacOsPermissionsSection active={open && tab === "diag"} />
 
+            {toolErrors.length > 0 && (
+              <div className="space-y-2 rounded-xl border border-rose-200/80 bg-rose-50/45 p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-rose-800">
+                    工具与 MCP 异常日志（{toolErrors.length}）
+                  </span>
+                  <span className="font-mono text-[10px] text-rose-500">
+                    data/diagnostics/tool-errors.jsonl
+                  </span>
+                </div>
+                <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
+                  {toolErrors.slice(0, 15).map((te, idx) => (
+                    <div
+                      key={`${te.timestamp}-${te.toolName}-${idx}`}
+                      className="rounded-lg border border-rose-100 bg-white px-2.5 py-1.5 text-[11px]"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-mono font-semibold text-rose-700">
+                          [{te.source}] {te.toolName}
+                        </span>
+                        <span className="shrink-0 font-mono text-[10px] text-slate-400">
+                          {te.timestamp.replace("T", " ").slice(5, 19)}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 break-all text-slate-700">{te.error}</div>
+                      {te.argKeys && te.argKeys.length > 0 && (
+                        <div className="mt-0.5 font-mono text-[10px] text-slate-400">
+                          args: {te.argKeys.join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
             <div className="space-y-3">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] text-slate-400">
                   data/diagnostics/traces.jsonl
                 </span>
-                <button
-                  type="button"
-                  disabled={traces.length === 0}
-                  onClick={() => setConfirmClearTraces(true)}
-                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
-                >
-                  <Trash2 className="h-3 w-3" />
-                  全部清空
-                </button>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setDiagOnlyErrors((v) => !v)}
+                    className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                      diagOnlyErrors
+                        ? "bg-rose-100 text-rose-700"
+                        : "bg-slate-100 text-slate-600 hover:bg-slate-200/70"
+                    }`}
+                  >
+                    {diagOnlyErrors ? "仅看异常中" : "仅看异常"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={traces.length === 0 && toolErrors.length === 0}
+                    onClick={() => setConfirmClearTraces(true)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    全部清空
+                  </button>
+                </div>
               </div>
 
-              {traces.length === 0 ? (
-                <div className="py-8 text-center text-slate-400">
-                  发送消息后这里会记录 SOP 激活耗时、TTFT 与模型延迟
-                </div>
-              ) : (
-                traces.map((tr) => (
-                  <div
-                    key={tr.traceId}
-                    className="space-y-1 rounded-xl border border-slate-200/80 bg-white p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate font-semibold text-slate-900">{tr.model}</span>
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
-                          tr.status === "error"
-                            ? "bg-rose-100 text-rose-700"
-                            : tr.status === "slow"
-                              ? "bg-amber-100 text-amber-800"
-                              : "bg-emerald-100 text-emerald-700"
-                        }`}
-                      >
-                        {(tr.timings.totalMs / 1000).toFixed(2)}s
-                      </span>
+              {(() => {
+                const visibleTraces = diagOnlyErrors
+                  ? traces.filter(
+                      (tr) =>
+                        tr.status === "error" ||
+                        Boolean(tr.error) ||
+                        tr.toolEvents.some((te) => te.status === "error" || te.status === "blocked"),
+                    )
+                  : traces;
+                if (visibleTraces.length === 0) {
+                  return (
+                    <div className="py-8 text-center text-slate-400">
+                      {diagOnlyErrors
+                        ? "当前运行轨迹中没有异常或拦截记录"
+                        : "发送消息后这里会记录 SOP 激活耗时、TTFT 与模型延迟"}
                     </div>
-                    <div className="text-[11px] text-slate-500">
-                      SOP {tr.timings.preTurnMs}ms · 首字 {tr.timings.ttftMs ?? "-"}ms · 模型{" "}
-                      {tr.timings.llmTotalMs}ms
-                    </div>
-                    {tr.sopActivation && (
-                      <div className="text-[11px] text-emerald-700">
-                        SOP 内核：{tr.sopActivation.mode}
-                        {tr.sopActivation.matchedMasterId
-                          ? ` (${tr.sopActivation.matchedMasterId})`
-                          : ""}
+                  );
+                }
+                return visibleTraces.map((tr) => {
+                  const abnormalTools = tr.toolEvents.filter(
+                    (te) => te.status === "error" || te.status === "blocked",
+                  );
+                  return (
+                    <div
+                      key={tr.traceId}
+                      className="space-y-1 rounded-xl border border-slate-200/80 bg-white p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-semibold text-slate-900">{tr.model}</span>
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+                            tr.status === "error" || abnormalTools.length > 0
+                              ? "bg-rose-100 text-rose-700"
+                              : tr.status === "slow"
+                                ? "bg-amber-100 text-amber-800"
+                                : "bg-emerald-100 text-emerald-700"
+                          }`}
+                        >
+                          {(tr.timings.totalMs / 1000).toFixed(2)}s
+                        </span>
                       </div>
-                    )}
-                    <div className="text-[11px] text-slate-600">{tr.bottleneckHint}</div>
-                    <div className="truncate text-[10.5px] text-slate-400">
-                      「{tr.userPreview}」 · in:{tr.contextStats.inputTokens} out:
-                      {tr.contextStats.outputTokens}
+                      <div className="text-[11px] text-slate-500">
+                        SOP {tr.timings.preTurnMs}ms · 首字 {tr.timings.ttftMs ?? "-"}ms · 模型{" "}
+                        {tr.timings.llmTotalMs}ms
+                      </div>
+                      {tr.sopActivation && (
+                        <div className="text-[11px] text-emerald-700">
+                          SOP 内核：{tr.sopActivation.mode}
+                          {tr.sopActivation.matchedMasterId
+                            ? ` (${tr.sopActivation.matchedMasterId})`
+                            : ""}
+                        </div>
+                      )}
+                      <div className="text-[11px] text-slate-600">{tr.bottleneckHint}</div>
+                      {tr.error && (
+                        <div className="rounded-md bg-rose-50 px-2 py-1 text-[11px] text-rose-700">
+                          {tr.error}
+                        </div>
+                      )}
+                      {abnormalTools.length > 0 && (
+                        <div className="space-y-1 pt-0.5">
+                          {abnormalTools.map((te, idx) => (
+                            <div
+                              key={`${tr.traceId}-te-${idx}`}
+                              className="rounded-md border border-rose-100 bg-rose-50/70 px-2 py-1 text-[10.5px] text-rose-700"
+                            >
+                              <span className="font-semibold">
+                                [{te.status === "blocked" ? "拦截" : "异常"}] {te.name}
+                              </span>
+                              {te.summary ? <span className="ml-1.5 break-all">{te.summary}</span> : null}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                      <div className="truncate text-[10.5px] text-slate-400">
+                        「{tr.userPreview}」 · in:{tr.contextStats.inputTokens} out:
+                        {tr.contextStats.outputTokens}
+                      </div>
                     </div>
-                  </div>
-                ))
-              )}
+                  );
+                });
+              })()}
             </div>
           </Tabs.Content>
         </Tabs.Root>
@@ -739,6 +845,7 @@ export function SopInspectorDrawer({
                 setInlineNotice(null);
                 try {
                   await onClearTraces();
+                  setToolErrors([]);
                   setConfirmClearTraces(false);
                 } catch (err) {
                   setConfirmClearTraces(false);

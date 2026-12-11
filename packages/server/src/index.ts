@@ -309,7 +309,15 @@ squadRunner.subscribe(() => {
 const iosSimulatorPlugin = new IosSimulatorPluginManager({ dataDir: defaultDataDir });
 engine.setIosSimulatorPlugin(iosSimulatorPlugin);
 const mcpAuthToken = crypto.randomBytes(20).toString("hex");
-app.use("/api/*", cors());
+app.use(
+  "/api/*",
+  cors({
+    origin: (origin) =>
+      origin && /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?$/i.test(origin)
+        ? origin
+        : undefined,
+  }),
+);
 
 /**
  * Immediately terminates all background execution (turn controller, pending approvals,
@@ -1068,7 +1076,21 @@ function isSensitiveSecretPath(absPath: string): boolean {
   ) {
     return true;
   }
-  if (base === ".env" || base.startsWith(".env.") || base.endsWith(".pem") || base.endsWith(".p12")) {
+  if (
+    base === ".env" ||
+    base.startsWith(".env.") ||
+    base === ".npmrc" ||
+    base === ".netrc" ||
+    base === ".git-credentials" ||
+    base === "id_rsa" ||
+    base === "id_ed25519" ||
+    base === "id_ecdsa" ||
+    base.endsWith(".pem") ||
+    base.endsWith(".p12") ||
+    base.endsWith(".key") ||
+    base.endsWith(".keystore") ||
+    base.endsWith(".jks")
+  ) {
     return true;
   }
   return false;
@@ -1080,9 +1102,19 @@ function isUnderDir(target: string, dir: string): boolean {
 }
 
 function resolveSafeArtifactPath(rawInput: string): { ok: true; absPath: string } | { ok: false; error: string; status: 400 | 403 | 404 } {
-  const trimmed = rawInput.trim();
+  let trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: false, error: "path 不能为空", status: 400 };
+  }
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      trimmed = decodeURIComponent(trimmed.replace(/^file:\/\//i, ""));
+    } catch {
+      trimmed = trimmed.replace(/^file:\/\//i, "");
+    }
+  }
+  if (!trimmed.startsWith("/api/uploads/")) {
+    trimmed = trimmed.replace(/#L\d+(?:-L?\d+)?$/i, "");
   }
 
   // Support /api/uploads/<storageName> URLs seamlessly
@@ -2582,7 +2614,11 @@ app.post("/api/rooms/:id/rewind/undo", async (c) => {
 
 app.get("/api/diagnostics/traces", (c) => {
   const limit = Number(c.req.query("limit") || 30);
-  return c.json({ traces: kernel.listTraces(Number.isFinite(limit) ? limit : 30) });
+  const resolvedLimit = Number.isFinite(limit) ? limit : 30;
+  return c.json({
+    traces: kernel.listTraces(resolvedLimit),
+    toolErrors: kernel.listToolErrors(resolvedLimit),
+  });
 });
 
 app.delete("/api/diagnostics/traces", (c) => {
@@ -3652,7 +3688,8 @@ app.get("*", (c) => {
   });
 });
 
-const httpServer = serve({ fetch: app.fetch, port }, (info) => {
+const bindHost = (process.env.TEDCUB_HOST || "127.0.0.1").trim() || "127.0.0.1";
+const httpServer = serve({ fetch: app.fetch, port, hostname: bindHost }, (info) => {
   engine.setLocalMcpEndpoint({
     url: `http://127.0.0.1:${info.port}/api/mcp`,
     authToken: mcpAuthToken,

@@ -44,7 +44,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.12）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.13）</strong></summary>
+
+- **v0.1.13 — PDF 自适应预览、MCP 排障增强、切段防误触发与本地安全加固**：新增基于 `pdfjs-dist` 的右侧分栏/全屏自适应最大宽度 PDF 预览器；补全 `tedcub-memory` MCP 多别名容错（`tedcub_register_asset` 等）、`file://` + `#L行号` 路径兼容与 `tool-errors.jsonl` 诊断过滤面板；加固外接 CLI 累计流量水位归一化与禁用 `/compact` 提示规则；优化侧栏置顶折叠与运行态排序；默认锁定 `127.0.0.1` 回环监听、限制本机 CORS 并扩充敏感密钥路径拦截。
 
 - **v0.1.12 — 预编译低功耗内核、macOS 原生音频桥接、关于页更新与群聊 `@` 智能统筹**：后端预编译为单文件 `dist/server.mjs`（去除常驻 `tsx` / `esbuild` 空转进程、核心内存直降 47.7%、闲置零周期唤醒），收紧 `agy acp` 守护池（75s / 1 进程 + 休眠前清理）并解除 `coreaudiod` 防休眠锁与后台零帧降频；新增 macOS 原生 `NSSound` 提示音桥接、HTTP `206` Range 音频流与 WebAudio 停滞自愈；重构关于页内联检查更新与左下角更新红点；建群列表对齐聊天热度排序、打通轻量聚合群解散原位回归、`@` 默认多选（单选粘性 / 多选一次性释放）与 `@所有人` 单线主控三态自决（直答 / 聚焦 `tedcub-review` 会审+主控汇报 / `tedcub-squad` 任务脑图）。
 - **v0.1.11 — 四象限模型分类校准**：将 **Ollama** 明确移出自动保底池，划归独立 **「离线本地模型」** 分区，避免本地小模型在有网环境下抢占 **9Router → ZenGate** 在线保底链。

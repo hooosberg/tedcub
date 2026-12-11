@@ -85,6 +85,62 @@ export function isActiveRoomStatus(status?: RoomActivityStatus): boolean {
   return status === "typing" || status === "waiting_approval";
 }
 
+export const PINNED_COLLAPSED_LIMIT = 2;
+
+const COLLAPSED_PINNED_STATUS_PRIORITY: Record<RoomActivityStatus, number> = {
+  waiting_approval: 3,
+  typing: 2,
+  error: 1,
+  awaiting_reply: 1,
+  idle: 0,
+};
+
+/**
+ * Selects up to `limit` (default 2) pinned rooms to remain visible when the pinned block is collapsed.
+ * Priority:
+ *   1. Currently selected room (`activeRoomId`, when not in draft mode)
+ *   2. Active / attention-needed rooms (`waiting_approval` > `typing` > `error` / `awaiting_reply`)
+ *   3. Remaining pinned rooms in their normal pinned-list order
+ * Returned rooms preserve their original relative order in `pinnedRooms` so rows never jump around.
+ */
+export function selectCollapsedPinnedRooms<T extends { id: string }>(
+  pinnedRooms: T[],
+  options?: {
+    activeRoomId?: string;
+    roomStatusMap?: Record<string, RoomActivityStatus>;
+    typingRoomSet?: Set<string>;
+    limit?: number;
+  },
+): T[] {
+  const limit = Math.max(1, options?.limit ?? PINNED_COLLAPSED_LIMIT);
+  if (pinnedRooms.length <= limit) return pinnedRooms;
+
+  const activeRoomId = options?.activeRoomId;
+  const roomStatusMap = options?.roomStatusMap;
+  const typingRoomSet = options?.typingRoomSet;
+
+  const getRank = (room: T): number => {
+    if (activeRoomId && room.id === activeRoomId) return 10;
+    const status =
+      roomStatusMap?.[room.id] ?? (typingRoomSet?.has(room.id) ? "typing" : "idle");
+    return COLLAPSED_PINNED_STATUS_PRIORITY[status] ?? 0;
+  };
+
+  const indexed = pinnedRooms.map((room, index) => ({
+    room,
+    index,
+    rank: getRank(room),
+  }));
+
+  indexed.sort((a, b) => {
+    if (b.rank !== a.rank) return b.rank - a.rank;
+    return a.index - b.index;
+  });
+
+  const chosenIndices = new Set(indexed.slice(0, limit).map((item) => item.index));
+  return pinnedRooms.filter((_, index) => chosenIndices.has(index));
+}
+
 function parseIsoMs(iso?: string): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);

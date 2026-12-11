@@ -17,6 +17,7 @@ Tedcub is built on top of outstanding open-source projects. We gratefully acknow
 | `highlight.js` | BSD-3-Clause | Code syntax highlighting | https://highlightjs.org |
 | `react-markdown` / `remark-gfm` / `rehype-highlight` | MIT | Markdown rendering pipeline | https://github.com/remarkjs/react-markdown |
 | `docx-preview` | MIT | Local Word (.docx) artifact preview | https://github.com/VolodymyrBaydalka/docxjs |
+| `pdfjs-dist` | Apache-2.0 | Adaptive-width local PDF artifact preview | https://mozilla.github.io/pdf.js/ |
 | `SheetJS (xlsx)` | Apache-2.0 | Local spreadsheet (.xlsx/.csv) preview | https://sheetjs.com |
 | `Sonner` | MIT | Lightweight toast notifications | https://sonner.emilkowal.ski |
 | `@sinclair/typebox` | MIT | JSON Schema / TypeScript tool parameter typing | https://github.com/sinclairzx81/typebox |

@@ -548,6 +548,7 @@ export const RightPaneHost = React.memo(function RightPaneHost({
             <ArtifactTabContent
               key={activeTab.id}
               targetPath={activeTab.targetPath}
+              expanded={expanded}
               onOpenArtifact={onOpenArtifact}
             />
           )

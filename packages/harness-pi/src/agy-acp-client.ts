@@ -1320,6 +1320,7 @@ export async function runAgyAcpTurn(
     let capturedInteractivePrompt: InteractivePromptPayload | undefined;
     const toolNameByCallId = new Map<string, string>();
     const rawInputByCallId = new Map<string, Record<string, unknown>>();
+    const capturedRawToolCallsById = new Map<string, RawAgyToolCallEvent>();
     const capturedRawToolCalls: RawAgyToolCallEvent[] = [];
     const observedRawCallKeys = new Set<string>();
     const emitPlanIfChanged = (payload: unknown): boolean => {
@@ -1512,7 +1513,22 @@ export async function runAgyAcpTurn(
             paths: rawPaths,
             command: rawCommand,
           };
-          capturedRawToolCalls.push(rawEvent);
+          const dedupKey = callIdKey || rawId;
+          const existingRaw = dedupKey ? capturedRawToolCallsById.get(dedupKey) : undefined;
+          if (existingRaw) {
+            // Merge updated status/paths/command without inflating tool count per status transition
+            existingRaw.status = rawStatus;
+            if (Object.keys(rawInputObj).length > 0) {
+              existingRaw.rawInput = { ...existingRaw.rawInput, ...rawInputObj };
+            }
+            if (rawPaths.length > 0) {
+              existingRaw.paths = Array.from(new Set([...existingRaw.paths, ...rawPaths]));
+            }
+            if (rawCommand) existingRaw.command = rawCommand;
+          } else {
+            if (dedupKey) capturedRawToolCallsById.set(dedupKey, rawEvent);
+            capturedRawToolCalls.push(rawEvent);
+          }
           const guardRes = opts.onRawToolCall?.(rawEvent);
           if (guardRes?.blocked) {
             permissionDenialCount += 1;
@@ -1790,6 +1806,8 @@ export async function runAgyAcpTurn(
 
     const isCancelledStop = res.stopReason === "cancelled";
     const wasBlockedWithoutReply = !fullText.trim() && permissionDenialCount > 0;
+    // Policy/permission-triggered session/cancel must surface as permissionDenied error, NOT user abort!
+    const isUserCancelledStop = isCancelledStop && !wasBlockedWithoutReply && !lastDeniedByPolicy;
     let effectiveText = fullText.trim();
     if (!effectiveText && capturedInteractivePrompt && !isCancelledStop) {
       effectiveText = formatInteractivePromptFallbackText(capturedInteractivePrompt, opts.locale);
@@ -1832,7 +1850,7 @@ export async function runAgyAcpTurn(
     return {
       result: {
         ok: !isCancelledStop && hasUsableReply,
-        aborted: isCancelledStop || undefined,
+        aborted: isUserCancelledStop || undefined,
         permissionDenied: wasBlockedWithoutReply || undefined,
         text: effectiveText,
         sessionId: conversationId,
@@ -1845,7 +1863,7 @@ export async function runAgyAcpTurn(
         steps: finalSteps,
         rawToolCalls: capturedRawToolCalls,
         ...(capturedInteractivePrompt ? { interactivePrompt: capturedInteractivePrompt } : {}),
-        error: isCancelledStop
+        error: isUserCancelledStop
           ? "用户已停止生成"
           : hasUsableReply
             ? undefined

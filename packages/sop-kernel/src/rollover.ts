@@ -89,17 +89,28 @@ export function shouldTriggerRollover(
   segment: SegmentMeta,
   config: KernelConfig,
   isTaskBoundary: boolean,
+  options?: { toolCount?: number },
 ): { trigger: boolean; reason?: string } {
   const softLimit = config.rolloverSoftTokenLimit;
   const hardLimit = Math.ceil(softLimit * 1.5);
   const isRealScale = softLimit >= 10_000;
   const emergencyLimit = isRealScale ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+  const turnToolCount =
+    typeof options?.toolCount === "number" && Number.isFinite(options.toolCount) && options.toolCount > 0
+      ? Math.floor(options.toolCount)
+      : 0;
 
   // Turn-1 anti-thrash guard (for real-scale thresholds >= 10k):
-  // Never discard a brand-new session after just 1 user/assistant exchange unless the estimated
-  // single-step window truly hits the emergency overflow ceiling (>= 120k), so cross-turn Prefix
-  // KV Cache stays warm through the 50k–90k U-curve sweet spot.
+  // Never discard a brand-new session after just 1 normal exchange unless the estimated
+  // single-step window truly hits the emergency overflow ceiling (>= 120k), OR the turn executed
+  // a heavy multi-tool burst (>= 25 tools) that already crossed softLimit (prevents bloated Turn-2 CLI reuse).
   if (isRealScale && segment.messageCount <= 2 && segment.estimatedTokens < emergencyLimit) {
+    if (isTaskBoundary && turnToolCount >= 25 && segment.estimatedTokens >= softLimit) {
+      return {
+        trigger: true,
+        reason: `单轮重工具爆发 (${turnToolCount} 次调用，窗口 ${segment.estimatedTokens}/${softLimit} tokens)，静默切段隔离会话`,
+      };
+    }
     return { trigger: false };
   }
 
@@ -477,6 +488,7 @@ export function buildWorkingContext(params: {
           "复杂任务效率原则：执行多渠道核查或跨目录复杂调研时，先读项目台账/run.yaml 或复用现成审计脚本摸清全貌，再按高价值目标批量/并行打开少量关键页面核验（严禁无节制逐个盲开十几个标签页或重复探测）；拿到充分一手事实后及时收敛并给出结构化简报。",
           "步骤进度条规则：仅当本轮任务包含 ≥ 3 个清晰步骤（如多文件改动、复杂调研、流程编排或编写验证代码）时，在开工时调用 update_plan（或内置 update_steps）列出 3–8 个简短步骤并把当前步标为 in_progress，每完成一步实时更新一次状态，全部完成后将所有步骤标为 done 再作答；普通闲聊或 1–2 步简单问答禁止调用。",
           "交互确认规则：当任务存在关键分叉需要用户从 2–4 个方案中选择、需要「是/否」执行前确认、或在计划阶段需要分步收集多个确认项时，优先调用 ask_question / ask_user_question 结构化提问（前端会自动承载选项、自定义填写与多步确认），不要把多步问卷只写成纯文本；日常闲聊无需调用。",
+          "切段与压缩规范：Tedcub 已内置无损自动静默切段接力机制（且不支持 /compact 命令），任何情况下严禁向用户建议执行 /compact 或手动开新会话压缩摘要。",
         ]
       : [
           identityHeader,
@@ -493,6 +505,7 @@ export function buildWorkingContext(params: {
           "Complex task discipline: For multi-channel audits or cross-directory research, check existing run.yaml ledgers or local audit scripts first, then verify only high-value live targets concisely (avoid opening dozens of tabs one by one or redundant schema probes). Converge and deliver a structured briefing once sufficient first-hand evidence is collected.",
           "Task plan rule: Only when a task involves >= 3 distinct steps (multi-file edits, complex research, multi-stage workflows, or verification code), call update_plan (or update_steps) at the start with 3-8 concise steps, update progress as each completes, and mark all done before replying. Do NOT call it for casual chat or simple 1-2 step answers.",
           "Interactive confirmation rule: When a task has key design forks (2-4 options), requires a Yes/No confirmation before execution, or needs multi-step plan clarifications, prefer calling ask_question / ask_user_question so the UI renders an interactive choice/custom/multi-step drawer instead of plain-text lists; skip for casual chat.",
+          "Rollover rule: Tedcub handles automatic lossless segment rollover natively (and does NOT support /compact); NEVER instruct or suggest the user to run /compact or manually compact context.",
         ]
   ).join("\n");
 

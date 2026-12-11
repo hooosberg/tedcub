@@ -5,6 +5,7 @@ import {
   CheckSquare,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Loader2,
   MessageSquareText,
   Pin,
@@ -28,6 +29,8 @@ import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
 import { formatBubbleTimestamp, formatSidebarListTime } from "../utils/chat-time";
 import {
+  PINNED_COLLAPSED_LIMIT,
+  selectCollapsedPinnedRooms,
   sortSidebarRooms,
   type RoomActivityStatus,
 } from "../utils/room-status";
@@ -180,14 +183,6 @@ const SidebarRoomItem = React.memo(function SidebarRoomItem({
             emojiClassName="text-lg"
           />
         )}
-        {room.pinned && (
-          <span
-            title={t("sidebar.pin")}
-            className="absolute -right-1 -top-1 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-amber-100 text-amber-600 ring-2 ring-[#f3f5f8]"
-          >
-            <Pin className="h-2 w-2" />
-          </span>
-        )}
       </div>
 
       {/* Title + Time + Subtitle */}
@@ -305,6 +300,16 @@ const SidebarRoomItem = React.memo(function SidebarRoomItem({
 
 const SIDEBAR_PAGE_SIZE = 50;
 const SEARCH_ROOMS_PREVIEW_LIMIT = 5;
+const PINNED_COLLAPSED_STORAGE_KEY = "tedcub_sidebar_pinned_collapsed_v1";
+
+function loadPinnedCollapsed(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(PINNED_COLLAPSED_STORAGE_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
 
 export const Sidebar = React.memo(function Sidebar({
   rooms,
@@ -330,6 +335,7 @@ export const Sidebar = React.memo(function Sidebar({
   const { language, t } = useAppPreferences();
   const [filterText, setFilterText] = useState("");
   const [visibleLimit, setVisibleLimit] = useState(SIDEBAR_PAGE_SIZE);
+  const [pinnedCollapsed, setPinnedCollapsed] = useState<boolean>(loadPinnedCollapsed);
   const [showAllSearchRooms, setShowAllSearchRooms] = useState(false);
   const [msgSearchLoading, setMsgSearchLoading] = useState(false);
   const [msgSearchResult, setMsgSearchResult] = useState<GlobalMessageSearchResult | null>(null);
@@ -510,16 +516,78 @@ export const Sidebar = React.memo(function Sidebar({
     );
   }, [mainRooms, trimmedQuery]);
 
+  const togglePinnedCollapsed = () => {
+    setPinnedCollapsed((prev) => {
+      const next = !prev;
+      if (typeof window !== "undefined") {
+        try {
+          if (next) window.localStorage.setItem(PINNED_COLLAPSED_STORAGE_KEY, "1");
+          else window.localStorage.removeItem(PINNED_COLLAPSED_STORAGE_KEY);
+        } catch {
+          // Ignore storage quota / privacy mode errors
+        }
+      }
+      return next;
+    });
+  };
+
+  const pinnedRooms = useMemo(
+    () => (isSearching ? [] : visibleRooms.filter((r) => Boolean(r.pinned))),
+    [isSearching, visibleRooms],
+  );
+  const unpinnedRooms = useMemo(
+    () => (isSearching ? visibleRooms : visibleRooms.filter((r) => !r.pinned)),
+    [isSearching, visibleRooms],
+  );
+
+  const isPinnedCollapsible = pinnedRooms.length > PINNED_COLLAPSED_LIMIT;
+  const effectivePinnedCollapsed = isPinnedCollapsible && pinnedCollapsed;
+
+  const displayedPinnedRooms = useMemo(() => {
+    if (!effectivePinnedCollapsed) return pinnedRooms;
+    return selectCollapsedPinnedRooms(pinnedRooms, {
+      activeRoomId: draftMode ? undefined : activeRoomId,
+      roomStatusMap,
+      typingRoomSet,
+      limit: PINNED_COLLAPSED_LIMIT,
+    });
+  }, [effectivePinnedCollapsed, pinnedRooms, draftMode, activeRoomId, roomStatusMap, typingRoomSet]);
+
+  const hiddenPinnedCount = Math.max(0, pinnedRooms.length - displayedPinnedRooms.length);
+
+  const renderSidebarRoom = (room: VirtualRoom) => {
+    const activityStatus: RoomActivityStatus =
+      roomStatusMap?.[room.id] ?? (typingRoomSet.has(room.id) ? "typing" : "idle");
+    return (
+      <SidebarRoomItem
+        key={room.id}
+        room={room}
+        active={!draftMode && room.id === activeRoomId}
+        activityStatus={activityStatus}
+        multiSelectMode={multiSelectMode}
+        selected={selectedRoomIds.has(room.id)}
+        onSelect={() => onSelectRoom(room.id)}
+        onToggleSelect={() => toggleSelectRoom(room.id)}
+        onContextMenu={(e) => handleRoomContextMenu(e, room)}
+        onTogglePin={() => onTogglePin(room)}
+        onDelete={() => onRequestDeleteRoom(room)}
+      />
+    );
+  };
+
   const renderedRooms = useMemo(
     () =>
       isSearching
         ? showAllSearchRooms
           ? visibleRooms
           : visibleRooms.slice(0, SEARCH_ROOMS_PREVIEW_LIMIT)
-        : visibleRooms.slice(0, visibleLimit),
-    [visibleRooms, visibleLimit, isSearching, showAllSearchRooms],
+        : unpinnedRooms.slice(0, visibleLimit),
+    [visibleRooms, unpinnedRooms, visibleLimit, isSearching, showAllSearchRooms],
   );
-  const remainingRoomsCount = Math.max(0, visibleRooms.length - renderedRooms.length);
+  const remainingRoomsCount = Math.max(
+    0,
+    (isSearching ? visibleRooms.length : unpinnedRooms.length) - renderedRooms.length,
+  );
 
   const selectedRooms = useMemo(() => {
     if (!multiSelectMode || selectedRoomIds.size === 0) return [];
@@ -550,11 +618,14 @@ export const Sidebar = React.memo(function Sidebar({
   // Ensure externally jumped rooms (e.g. clicking Chats rail icon to jump to next unread) are visible & scrolled in view
   useEffect(() => {
     if (!activeRoomId || draftMode) return;
-    const idx = visibleRooms.findIndex((r) => r.id === activeRoomId);
-    if (idx === -1) return;
-    if (idx >= visibleLimit) {
-      setVisibleLimit(idx + SIDEBAR_PAGE_SIZE);
-      return;
+    const pinnedIdx = pinnedRooms.findIndex((r) => r.id === activeRoomId);
+    if (pinnedIdx === -1) {
+      const unpinnedIdx = unpinnedRooms.findIndex((r) => r.id === activeRoomId);
+      if (unpinnedIdx === -1) return;
+      if (unpinnedIdx >= visibleLimit) {
+        setVisibleLimit(unpinnedIdx + SIDEBAR_PAGE_SIZE);
+        return;
+      }
     }
     const raf = requestAnimationFrame(() => {
       const el = document.querySelector<HTMLElement>(
@@ -563,9 +634,10 @@ export const Sidebar = React.memo(function Sidebar({
       el?.scrollIntoView({ block: "nearest" });
     });
     return () => cancelAnimationFrame(raf);
-  }, [activeRoomId, draftMode, visibleRooms, visibleLimit]);
+  }, [activeRoomId, draftMode, pinnedRooms, unpinnedRooms, visibleLimit]);
 
   const isLive = Boolean(health?.llm.mode && health.llm.mode !== "demo");
+  const hasPinnedSection = !isSearching && pinnedRooms.length > 0;
 
   return (
     <aside
@@ -578,7 +650,9 @@ export const Sidebar = React.memo(function Sidebar({
       {showBrandAndSettings ? (
         <div
           onMouseDown={handleFramelessTopbarMouseDown}
-          className="flex h-[52px] shrink-0 select-none items-center justify-between gap-1.5 px-3"
+          className={`flex h-[52px] shrink-0 select-none items-center justify-between gap-1.5 px-3 ${
+            hasPinnedSection ? "tedcub-pinned-section" : ""
+          }`}
         >
           <div className="flex min-w-0 items-center gap-1.5">
             <TedcubLogo className="h-5 w-5 shrink-0 rounded-md ring-1 ring-slate-900/10" title="Tedcub" />
@@ -602,7 +676,9 @@ export const Sidebar = React.memo(function Sidebar({
       ) : (
         <div
           onMouseDown={handleFramelessTopbarMouseDown}
-          className="flex h-[52px] shrink-0 select-none items-center gap-2 px-3"
+          className={`flex h-[52px] shrink-0 select-none items-center gap-2 px-3 ${
+            hasPinnedSection ? "tedcub-pinned-section" : ""
+          }`}
         >
           <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-lg bg-white px-2.5 text-xs ring-1 ring-slate-900/[0.07] focus-within:ring-slate-400">
             <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
@@ -647,7 +723,7 @@ export const Sidebar = React.memo(function Sidebar({
 
       {/* Mobile Search Bar */}
       {showBrandAndSettings && mainRooms.length > 3 && (
-        <div className="shrink-0 px-3 pb-2">
+        <div className={`shrink-0 px-3 pb-2 ${hasPinnedSection ? "tedcub-pinned-section" : ""}`}>
           <div className="flex items-center gap-1.5 rounded-lg bg-white/80 px-2.5 py-1.5 text-xs ring-1 ring-slate-200/70 focus-within:ring-slate-400">
             <Search className="h-3.5 w-3.5 text-slate-400" />
             <input
@@ -680,43 +756,81 @@ export const Sidebar = React.memo(function Sidebar({
       {/* Clean Chat List OR WeChat-style Dual-Section Search Results (Conversations + Message History) */}
       <div
         data-sidebar-list="true"
-        className="flex-1 overflow-y-auto px-2.5 pb-3 pt-0.5"
+        className={`flex-1 overflow-y-auto overflow-x-hidden px-2.5 pb-3 ${
+          hasPinnedSection ? "pt-0" : "pt-0.5"
+        }`}
       >
         {!isSearching ? (
-          <div className="min-h-[calc(100%+1px)] space-y-0.5">
-            {renderedRooms.map((room) => {
-              const activityStatus: RoomActivityStatus =
-                roomStatusMap?.[room.id] ?? (typingRoomSet.has(room.id) ? "typing" : "idle");
-              return (
-                <SidebarRoomItem
-                  key={room.id}
-                  room={room}
-                  active={!draftMode && room.id === activeRoomId}
-                  activityStatus={activityStatus}
-                  multiSelectMode={multiSelectMode}
-                  selected={selectedRoomIds.has(room.id)}
-                  onSelect={() => onSelectRoom(room.id)}
-                  onToggleSelect={() => toggleSelectRoom(room.id)}
-                  onContextMenu={(e) => handleRoomContextMenu(e, room)}
-                  onTogglePin={() => onTogglePin(room)}
-                  onDelete={() => onRequestDeleteRoom(room)}
-                />
-              );
-            })}
-            {remainingRoomsCount > 0 && (
-              <button
-                type="button"
-                onClick={() => setVisibleLimit((prev) => prev + SIDEBAR_PAGE_SIZE)}
-                className="mt-1.5 w-full rounded-lg border border-slate-200/70 bg-white/60 py-1.5 text-[11.5px] font-medium text-slate-500 transition hover:bg-white hover:text-slate-800"
+          <div className="min-h-[calc(100%+1px)]">
+            {pinnedRooms.length > 0 && (
+              <div
+                data-sidebar-pinned-section="true"
+                className="tedcub-pinned-section -mx-2.5 mb-1.5 px-2.5 pt-0.5 pb-1.5"
               >
-                {t("sidebar.showMore")} (+{Math.min(SIDEBAR_PAGE_SIZE, remainingRoomsCount)})
-              </button>
-            )}
-            {visibleRooms.length === 0 && (
-              <div className="px-3 py-10 text-center text-xs text-slate-400">
-                {t("sidebar.emptyHint")}
+                <div className="space-y-0.5">{displayedPinnedRooms.map(renderSidebarRoom)}</div>
+
+                {isPinnedCollapsible ? (
+                  <button
+                    type="button"
+                    data-sidebar-pinned-toggle="true"
+                    aria-expanded={!effectivePinnedCollapsed}
+                    title={
+                      effectivePinnedCollapsed
+                        ? t("sidebar.pinnedExpandTitle")
+                        : t("sidebar.pinnedCollapseTitle")
+                    }
+                    onClick={togglePinnedCollapsed}
+                    className="tedcub-pinned-divider tedcub-pinned-divider--interactive group/pin-toggle mt-1.5 flex w-full cursor-pointer items-center gap-2 px-1 py-0.5 text-[10.5px] transition select-none"
+                  >
+                    <span className="tedcub-pinned-divider-line h-px flex-1" aria-hidden="true" />
+                    <span className="tedcub-pinned-divider-label inline-flex min-w-0 shrink-0 items-center gap-1 rounded-full px-2 py-0.5 transition">
+                      <span className="truncate">
+                        {effectivePinnedCollapsed
+                          ? language === "en"
+                            ? `${t("sidebar.pinnedAbove")} · +${hiddenPinnedCount}`
+                            : `${t("sidebar.pinnedAbove")} · 展开 (+${hiddenPinnedCount})`
+                          : t("sidebar.pinnedAbove")}
+                      </span>
+                      {effectivePinnedCollapsed ? (
+                        <ChevronDown className="h-3 w-3 shrink-0 opacity-75 transition-transform group-hover/pin-toggle:translate-y-[0.5px]" />
+                      ) : (
+                        <ChevronUp className="h-3 w-3 shrink-0 opacity-75 transition-transform group-hover/pin-toggle:-translate-y-[0.5px]" />
+                      )}
+                    </span>
+                    <span className="tedcub-pinned-divider-line h-px flex-1" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <div
+                    data-sidebar-pinned-divider="true"
+                    className="tedcub-pinned-divider mt-1.5 flex w-full items-center gap-2 px-1 py-0.5 text-[10.5px] select-none"
+                  >
+                    <span className="tedcub-pinned-divider-line h-px flex-1" aria-hidden="true" />
+                    <span className="tedcub-pinned-divider-label shrink-0 px-1.5">
+                      {t("sidebar.pinnedAbove")}
+                    </span>
+                    <span className="tedcub-pinned-divider-line h-px flex-1" aria-hidden="true" />
+                  </div>
+                )}
               </div>
             )}
+
+            <div className="space-y-0.5">
+              {renderedRooms.map(renderSidebarRoom)}
+              {remainingRoomsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setVisibleLimit((prev) => prev + SIDEBAR_PAGE_SIZE)}
+                  className="mt-1.5 w-full rounded-lg border border-slate-200/70 bg-white/60 py-1.5 text-[11.5px] font-medium text-slate-500 transition hover:bg-white hover:text-slate-800"
+                >
+                  {t("sidebar.showMore")} (+{Math.min(SIDEBAR_PAGE_SIZE, remainingRoomsCount)})
+                </button>
+              )}
+              {visibleRooms.length === 0 && (
+                <div className="px-3 py-10 text-center text-xs text-slate-400">
+                  {t("sidebar.emptyHint")}
+                </div>
+              )}
+            </div>
           </div>
         ) : (
           <div className="min-h-[calc(100%+1px)] space-y-3 pt-0.5">
@@ -729,25 +843,7 @@ export const Sidebar = React.memo(function Sidebar({
                   </span>
                 </div>
                 <div className="space-y-0.5">
-                  {renderedRooms.map((room) => {
-                    const activityStatus: RoomActivityStatus =
-                      roomStatusMap?.[room.id] ?? (typingRoomSet.has(room.id) ? "typing" : "idle");
-                    return (
-                      <SidebarRoomItem
-                        key={room.id}
-                        room={room}
-                        active={!draftMode && room.id === activeRoomId}
-                        activityStatus={activityStatus}
-                        multiSelectMode={multiSelectMode}
-                        selected={selectedRoomIds.has(room.id)}
-                        onSelect={() => onSelectRoom(room.id)}
-                        onToggleSelect={() => toggleSelectRoom(room.id)}
-                        onContextMenu={(e) => handleRoomContextMenu(e, room)}
-                        onTogglePin={() => onTogglePin(room)}
-                        onDelete={() => onRequestDeleteRoom(room)}
-                      />
-                    );
-                  })}
+                  {renderedRooms.map(renderSidebarRoom)}
                   {remainingRoomsCount > 0 && (
                     <button
                       type="button"
