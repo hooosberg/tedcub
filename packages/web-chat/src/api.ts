@@ -416,6 +416,9 @@ export interface StreamHandlers {
   onReviewMemberStart?: GroupReviewHandlers["onMemberStart"];
   onReviewMemberDelta?: GroupReviewHandlers["onMemberDelta"];
   onReviewMemberDone?: GroupReviewHandlers["onMemberDone"];
+  onReviewLeadStart?: GroupReviewHandlers["onLeadStart"];
+  onReviewLeadDelta?: GroupReviewHandlers["onLeadDelta"];
+  onReviewLeadDone?: GroupReviewHandlers["onLeadDone"];
   onReviewAborted?: GroupReviewHandlers["onAborted"];
   onReviewDone?: GroupReviewHandlers["onDone"];
   onTurnSnapshot?: (snap: ActiveTurnSnapshot) => void;
@@ -431,9 +434,20 @@ export interface ActiveGroupReviewMemberSnapshot {
   name: string;
   avatar: string;
   role: string;
+  focus?: string;
   status: "waiting" | "streaming" | "done" | "error";
   text: string;
   durationMs?: number;
+  error?: string;
+}
+
+export interface ActiveGroupReviewLeadSummarySnapshot {
+  personaId: string;
+  name: string;
+  avatar: string;
+  role: string;
+  status: "streaming" | "done" | "error";
+  text: string;
   error?: string;
 }
 
@@ -441,6 +455,7 @@ export interface ActiveGroupReviewSnapshot {
   reviewId: string;
   topic: string;
   members: ActiveGroupReviewMemberSnapshot[];
+  leadSummary?: ActiveGroupReviewLeadSummarySnapshot;
 }
 
 export interface ActiveTurnSnapshot {
@@ -467,7 +482,7 @@ export interface GroupReviewHandlers {
   onStarted?: (ev: {
     reviewId: string;
     topicMessage: ChatMessage;
-    members: Array<{ personaId: string; name: string; avatar: string; role: string }>;
+    members: Array<{ personaId: string; name: string; avatar: string; role: string; focus?: string }>;
     sopActivation?: SopActivationSummary;
   }) => void;
   onMemberStart?: (ev: {
@@ -485,6 +500,20 @@ export interface GroupReviewHandlers {
     durationMs: number;
     error?: string;
   }) => void;
+  onLeadStart?: (ev: {
+    reviewId: string;
+    personaId: string;
+    personaName: string;
+    personaAvatar: string;
+    personaRole: string;
+  }) => void;
+  onLeadDelta?: (ev: { reviewId: string; personaId: string; text: string }) => void;
+  onLeadDone?: (ev: {
+    reviewId: string;
+    personaId: string;
+    message?: ChatMessage;
+    error?: string;
+  }) => void;
   onAborted?: (ev: {
     reviewId: string;
     room: VirtualRoom;
@@ -496,6 +525,7 @@ export interface GroupReviewHandlers {
     room: VirtualRoom;
     topicMessage: ChatMessage;
     opinions: ChatMessage[];
+    leadSummaryMessage?: ChatMessage;
   }) => void | Promise<void>;
   onError?: (message: string) => void | Promise<void>;
 }
@@ -728,6 +758,9 @@ async function consumeSseStream(
       else if (ev.type === "review_member_start") handlers.onReviewMemberStart?.(ev as any);
       else if (ev.type === "review_member_delta") handlers.onReviewMemberDelta?.(ev as any);
       else if (ev.type === "review_member_done") handlers.onReviewMemberDone?.(ev as any);
+      else if (ev.type === "review_lead_start") handlers.onReviewLeadStart?.(ev as any);
+      else if (ev.type === "review_lead_delta") handlers.onReviewLeadDelta?.(ev as any);
+      else if (ev.type === "review_lead_done") handlers.onReviewLeadDone?.(ev as any);
       else if (ev.type === "review_aborted") await handlers.onReviewAborted?.(ev as any);
       else if (ev.type === "review_done") await handlers.onReviewDone?.(ev as any);
       else if (ev.type === "aborted") await handlers.onAborted?.(ev as any);
@@ -819,6 +852,33 @@ export const api = {
       body: JSON.stringify({ source }),
     }),
   checkSopUpdate: () => jsonFetch<SopUpstreamUpdateCheck>("/api/sop/check-update"),
+  checkAppUpdate: (lang: "en" | "zh-CN" = "zh-CN") =>
+    jsonFetch<{
+      status:
+        | "idle"
+        | "checking"
+        | "up_to_date"
+        | "available"
+        | "downloading"
+        | "verifying"
+        | "installing"
+        | "error";
+      currentVersion: string;
+      currentBuild: number;
+      progress: number;
+      message?: string;
+      checkedAt?: number;
+      manifestUrl?: string;
+      release?: {
+        version: string;
+        build: number;
+        downloadUrl: string;
+        publishedAt?: string;
+        sizeBytes?: number;
+        notes?: string;
+        releasePageUrl?: string;
+      };
+    }>(`/api/update/check?lang=${lang === "en" ? "en" : "zh-Hans"}`),
   validateSopGraph: () => jsonFetch<SopGraphValidationResult>("/api/sop/validate"),
   backpropSopNote: (unitRef: string, title: string, note: string) =>
     jsonFetch<SopBackpropResult>("/api/sop/backprop", {
@@ -924,10 +984,23 @@ export const api = {
     signal?: AbortSignal,
     runId?: string,
     locale?: "en" | "zh-CN",
+    options?: {
+      memberFocusById?: Record<string, string>;
+      leadPersonaId?: string;
+      skipTopicMessage?: boolean;
+    },
   ) =>
     consumeRawSseStream(
       `/api/groups/${groupId}/review/stream`,
-      { topic, memberPersonaIds, runId, locale },
+      {
+        topic,
+        memberPersonaIds,
+        runId,
+        locale,
+        ...(options?.memberFocusById ? { memberFocusById: options.memberFocusById } : {}),
+        ...(options?.leadPersonaId ? { leadPersonaId: options.leadPersonaId } : {}),
+        ...(options?.skipTopicMessage ? { skipTopicMessage: true } : {}),
+      },
       async (ev) => {
         if (ev.type === "run_started" && ev.runId) {
           handlers.onRunStarted?.({
@@ -938,6 +1011,9 @@ export const api = {
         else if (ev.type === "review_member_start") handlers.onMemberStart?.(ev as any);
         else if (ev.type === "review_member_delta") handlers.onMemberDelta?.(ev as any);
         else if (ev.type === "review_member_done") handlers.onMemberDone?.(ev as any);
+        else if (ev.type === "review_lead_start") handlers.onLeadStart?.(ev as any);
+        else if (ev.type === "review_lead_delta") handlers.onLeadDelta?.(ev as any);
+        else if (ev.type === "review_lead_done") handlers.onLeadDone?.(ev as any);
         else if (ev.type === "review_aborted") await handlers.onAborted?.(ev as any);
         else if (ev.type === "review_done") await handlers.onDone?.(ev as any);
         else if (ev.type === "error") await handlers.onError?.(ev.message || ev.error || "未知错误");

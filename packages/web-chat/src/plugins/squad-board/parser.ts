@@ -1,8 +1,16 @@
-import { createRandomPixelAvatar, type VirtualRoom } from "../../api";
-import type { SquadDelegateSpec, SquadPlanSpec, SquadRemoveSpec } from "./types";
+import { createRandomPixelAvatar, type Persona, type VirtualRoom } from "../../api";
+import type {
+  GroupReviewAngleSpec,
+  GroupReviewPlanSpec,
+  SquadDelegateSpec,
+  SquadPlanSpec,
+  SquadRemoveSpec,
+} from "./types";
 
 const COMPLETE_FENCE_RE = /```tedcub-squad\s*([\s\S]*?)```/i;
 const PARTIAL_FENCE_RE = /```tedcub-squad[\s\S]*$/i;
+const COMPLETE_REVIEW_FENCE_RE = /```tedcub-review\s*([\s\S]*?)```/i;
+const PARTIAL_REVIEW_FENCE_RE = /```tedcub-review[\s\S]*$/i;
 
 function sanitizeDelegate(raw: unknown, idx: number, isEn: boolean): SquadDelegateSpec | null {
   if (!raw || typeof raw !== "object") return null;
@@ -23,7 +31,12 @@ function sanitizeDelegate(raw: unknown, idx: number, isEn: boolean): SquadDelega
     typeof obj.avatar === "string" && obj.avatar.trim()
       ? obj.avatar.trim()
       : createRandomPixelAvatar(name);
-  return { name, role, bio, task, avatar };
+  const rawDeps = Array.isArray(obj.dependsOn) ? obj.dependsOn : [];
+  const dependsOn = rawDeps
+    .map((item) => (typeof item === "string" ? item.trim() : ""))
+    .filter(Boolean)
+    .slice(0, 6);
+  return { name, role, bio, task, avatar, ...(dependsOn.length > 0 ? { dependsOn } : {}) };
 }
 
 function sanitizeRemove(raw: unknown): SquadRemoveSpec | null {
@@ -153,4 +166,133 @@ export function buildRequestSquadPlanPrompt(
   }
   const leadLabel = lead?.name ? `（由你「${lead.name}」来统筹）` : "";
   return `请结合我们当前讨论的主题${leadLabel}，帮我拉一个 2～4 人的协作群，写清楚主任务目标和各自负责的小任务，生成方案供我确认。`;
+}
+
+export interface ParsedGroupReviewMessage {
+  displayMarkdown: string;
+  reviewPlan: GroupReviewPlanSpec | null;
+  streamingDraftPending: boolean;
+}
+
+function tryParseGroupReviewJson(rawJson: string, isEn: boolean): GroupReviewPlanSpec | null {
+  const cleaned = rawJson.trim();
+  if (!cleaned) return null;
+  try {
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    const rawAngles = Array.isArray(parsed.angles) ? parsed.angles : [];
+    const angles: GroupReviewAngleSpec[] = rawAngles
+      .map((item): GroupReviewAngleSpec | null => {
+        if (!item || typeof item !== "object") return null;
+        const obj = item as Record<string, unknown>;
+        const name = typeof obj.name === "string" ? obj.name.trim() : "";
+        const focus = typeof obj.focus === "string" ? obj.focus.trim() : "";
+        if (!name || !focus) return null;
+        return { name, focus };
+      })
+      .filter((a): a is GroupReviewAngleSpec => Boolean(a))
+      .slice(0, 8);
+    if (angles.length === 0) return null;
+    const topic =
+      typeof parsed.topic === "string" && parsed.topic.trim()
+        ? parsed.topic.trim()
+        : isEn
+          ? "Focused Team Review"
+          : "团队多视角讨论";
+    return { topic, angles };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Extracts an embedded ```tedcub-review JSON block from a coordinator reply
+ * without mutating stored markdown.
+ */
+export function extractGroupReviewFromMessage(
+  rawText: string,
+  language: "en" | "zh-CN" = "zh-CN",
+): ParsedGroupReviewMessage {
+  if (!rawText || !rawText.includes("```tedcub-review")) {
+    return { displayMarkdown: rawText, reviewPlan: null, streamingDraftPending: false };
+  }
+  const isEn = language === "en";
+  const completeMatch = rawText.match(COMPLETE_REVIEW_FENCE_RE);
+  if (completeMatch) {
+    const reviewPlan = tryParseGroupReviewJson(completeMatch[1] || "", isEn);
+    if (!reviewPlan) {
+      return { displayMarkdown: rawText, reviewPlan: null, streamingDraftPending: false };
+    }
+    const stripped = rawText.replace(COMPLETE_REVIEW_FENCE_RE, "").trim();
+    return {
+      displayMarkdown:
+        stripped ||
+        (isEn
+          ? "Splitting focused angles across the team — consolidating once everyone weighs in:"
+          : "我已按各自擅长方向分好审阅视角，大家并行把关后我来统一汇总："),
+      reviewPlan,
+      streamingDraftPending: false,
+    };
+  }
+  if (PARTIAL_REVIEW_FENCE_RE.test(rawText)) {
+    const stripped = rawText.replace(PARTIAL_REVIEW_FENCE_RE, "").trim();
+    return {
+      displayMarkdown: stripped,
+      reviewPlan: null,
+      streamingDraftPending: true,
+    };
+  }
+  return { displayMarkdown: rawText, reviewPlan: null, streamingDraftPending: false };
+}
+
+function normalizeReviewBaseName(name: string): string {
+  return (name.split(/\s*[·•・|\-—/]\s*/)[0] || name).trim().toLowerCase();
+}
+
+/**
+ * Maps `tedcub-review` angles cleanly onto existing group members (never spawning new personas).
+ */
+export function resolveGroupReviewTargets(
+  group: VirtualRoom,
+  plan: GroupReviewPlanSpec,
+  excludeLeadPersonaId?: string,
+): { memberPersonaIds: string[]; memberFocusById: Record<string, string> } {
+  const candidates = group.personas.filter(
+    (p) => p.id !== excludeLeadPersonaId && !p.id.startsWith("persona_host_"),
+  );
+  const pool = candidates.length > 0 ? candidates : group.personas;
+
+  const findPersona = (name: string): Persona | undefined => {
+    const clean = name.trim().toLowerCase();
+    if (!clean) return undefined;
+    const base = normalizeReviewBaseName(name);
+    return (
+      pool.find((p) => p.name.trim().toLowerCase() === clean) ||
+      pool.find((p) => base && normalizeReviewBaseName(p.name) === base) ||
+      pool.find(
+        (p) =>
+          p.name.trim().toLowerCase().includes(clean) ||
+          clean.includes(normalizeReviewBaseName(p.name)),
+      )
+    );
+  };
+
+  const memberPersonaIds: string[] = [];
+  const memberFocusById: Record<string, string> = {};
+  for (const angle of plan.angles) {
+    const matched = findPersona(angle.name);
+    if (!matched) continue;
+    if (!memberPersonaIds.includes(matched.id)) {
+      memberPersonaIds.push(matched.id);
+    }
+    if (angle.focus && !memberFocusById[matched.id]) {
+      memberFocusById[matched.id] = angle.focus;
+    }
+  }
+
+  if (memberPersonaIds.length === 0) {
+    for (const p of pool) {
+      memberPersonaIds.push(p.id);
+    }
+  }
+  return { memberPersonaIds, memberFocusById };
 }

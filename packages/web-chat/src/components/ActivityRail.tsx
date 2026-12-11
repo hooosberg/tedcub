@@ -2,7 +2,11 @@ import React from "react";
 import { AlarmClock, MessageCircle, Settings, Users } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
-import { handleFramelessTopbarMouseDown, isMacOsFramelessShell } from "../shell-bridge";
+import {
+  handleFramelessTopbarMouseDown,
+  isMacOsFramelessShell,
+  type AppUpdateState,
+} from "../shell-bridge";
 import type { RailSectionId } from "../workspace-state";
 import { TedcubDiceAvatar } from "./TedcubDiceAvatar";
 
@@ -14,6 +18,7 @@ interface ActivityRailProps {
   schedulerActive?: boolean;
   activeScheduleCount?: number;
   health: HealthInfo | null;
+  appUpdateState?: AppUpdateState | null;
   onSelectRail: (rail: RailSectionId) => void;
   onOpenScheduler?: () => void;
   onOpenSettings: () => void;
@@ -35,6 +40,7 @@ export const ActivityRail = React.memo(function ActivityRail({
   schedulerActive = false,
   activeScheduleCount = 0,
   health,
+  appUpdateState = null,
   onSelectRail,
   onOpenScheduler,
   onOpenSettings,
@@ -44,6 +50,26 @@ export const ActivityRail = React.memo(function ActivityRail({
 
   const isLive = Boolean(health?.llm.mode && health.llm.mode !== "demo");
   const showSettingsWarningDot = Boolean(health && !isLive);
+  const hasAppUpdate =
+    appUpdateState?.status === "available" ||
+    appUpdateState?.status === "downloading" ||
+    appUpdateState?.status === "verifying" ||
+    appUpdateState?.status === "installing";
+  const updateVersionLabel = appUpdateState?.release?.version
+    ? `v${appUpdateState.release.version}`
+    : "";
+  const settingsTooltipParts: string[] = [t("sidebar.openSettings")];
+  if (hasAppUpdate) {
+    settingsTooltipParts.push(
+      language === "en"
+        ? `Update available ${updateVersionLabel}`.trim()
+        : `有可用更新 ${updateVersionLabel}`.trim(),
+    );
+  }
+  if (showSettingsWarningDot) {
+    settingsTooltipParts.push(t("sidebar.demoMode"));
+  }
+  const settingsTooltip = settingsTooltipParts.join(" · ");
   const chatsTooltip =
     attentionCount > 0
       ? language === "en"
@@ -130,16 +156,27 @@ export const ActivityRail = React.memo(function ActivityRail({
         )}
       </div>
 
-      {/* Bottom: Settings Gear (only show subtle amber dot when model is offline/demo) */}
+      {/* Bottom: Settings Gear (top-right rose dot when app update available; bottom-right amber dot when model offline) */}
       <div className="flex flex-col items-center gap-2">
         <button
           type="button"
           onClick={onOpenSettings}
-          title={showSettingsWarningDot ? `${t("sidebar.openSettings")} (${t("sidebar.demoMode")})` : t("sidebar.openSettings")}
+          title={settingsTooltip}
           aria-label={t("rail.settings")}
           className="tedcub-rail-btn relative flex h-9 w-9 items-center justify-center rounded-[10px] transition outline-none focus:outline-none"
         >
           <Settings className="h-[19px] w-[19px]" />
+          {hasAppUpdate && (
+            <span
+              data-settings-update-dot="true"
+              title={
+                language === "en"
+                  ? `Software update ${updateVersionLabel}`.trim()
+                  : `发现新版本 ${updateVersionLabel}`.trim()
+              }
+              className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white/80"
+            />
+          )}
           {showSettingsWarningDot && (
             <span
               title={t("sidebar.demoMode")}

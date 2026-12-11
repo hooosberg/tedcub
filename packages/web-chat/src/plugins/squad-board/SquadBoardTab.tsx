@@ -23,8 +23,11 @@ import {
   subscribeSquadProgress,
 } from "./orchestrator";
 import {
+  hasGroupActiveWorkflow,
   isAutoConjuredHostPersona,
+  isEphemeralSquadPersona,
   resolveGroupLeadPersonaClient,
+  resolveSquadWorkflowTargetGroup,
   type SquadDispatchRunRecord,
   type SquadLiveFlowSnapshot,
 } from "./types";
@@ -99,41 +102,15 @@ export function SquadBoardTab({
 
   const targetGroup = useMemo(() => {
     if (!activeRoom) return null;
-    if (activeRoom.kind === "group" || activeRoom.personas.length > 1) {
-      return activeRoom;
-    }
-    const primaryId = activeRoom.primaryPersonaId || activeRoom.personas[0]?.id;
-    const activeGroups = allRooms.filter(
-      (r) => !r.archived && (r.kind === "group" || r.personas.length > 1),
-    );
-    const groupContainsPrimary = (g: VirtualRoom) =>
-      Boolean(primaryId && g.personas.some((p) => p.id === primaryId));
-
-    // 1. Prefer the exact group the user navigated from (if this member belongs to it)
-    if (preferredGroupRoomId) {
-      const preferred = activeGroups.find(
-        (g) => g.id === preferredGroupRoomId && groupContainsPrimary(g),
-      );
-      if (preferred) return preferred;
-    }
-    // 2. Prefer the group from the latest squad run involving this member's sub-room
     const latestRec = findLatestSquadRecordForRoom(activeRoom.id);
-    if (latestRec?.groupRoomId) {
-      const recGroup = activeGroups.find((g) => g.id === latestRec.groupRoomId);
-      if (recGroup) return recGroup;
-    }
-    // 3. Most recently updated active group containing this member (prevents stale older group)
-    const matchingGroups = activeGroups
-      .filter(groupContainsPrimary)
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-    if (matchingGroups.length > 0) {
-      return matchingGroups[0];
-    }
-    if (activeRoom.parentGroupId) {
-      return allRooms.find((r) => r.id === activeRoom.parentGroupId) || null;
-    }
-    return null;
-  }, [activeRoom, allRooms, preferredGroupRoomId]);
+    return resolveSquadWorkflowTargetGroup(activeRoom, allRooms, {
+      preferredGroupRoomId,
+      latestRecordForActiveRoom: latestRec,
+      liveSquadFlowsByGroup: liveSquadFlow
+        ? { [liveSquadFlow.groupRoomId]: liveSquadFlow }
+        : undefined,
+    });
+  }, [activeRoom, allRooms, preferredGroupRoomId, liveSquadFlow]);
 
   const { leadPersona, spokePersonas } = useMemo(() => {
     if (!targetGroup) {
@@ -151,19 +128,34 @@ export function SquadBoardTab({
     const persistedNodes = targetGroup.squadState?.nodes || [];
     const liveMembers =
       liveDispatch && liveDispatch.groupRoomId === targetGroup.id ? liveDispatch.members : [];
+    const hasStructuredNodes = persistedNodes.length > 0 || liveMembers.length > 0;
     const spokes = list.filter((p) => {
       if (lead && p.id === lead.id) return false;
-      // Hide redundant legacy auto-conjured Host from worker branches when a real Lead exists
-      // and the Host is not an assigned task node in this group's Task Map.
-      if (hasRealLead && isAutoConjuredHostPersona(p)) {
-        const assignedInLive = liveMembers.some((m) => m.personaId === p.id);
-        const assignedInPersisted = persistedNodes.some((n) => n.personaId === p.id);
-        if (!assignedInLive && !assignedInPersisted) return false;
+      const assignedInLive = liveMembers.some((m) => m.personaId === p.id);
+      const assignedInPersisted = persistedNodes.some((n) => n.personaId === p.id);
+      if (hasRealLead && isAutoConjuredHostPersona(p) && !assignedInLive && !assignedInPersisted) {
+        return false;
+      }
+      // When an AI workflow has explicit task nodes, keep unrelated casual group buddies out of the workflow tree
+      if (hasStructuredNodes && !assignedInLive && !assignedInPersisted && !isEphemeralSquadPersona(p)) {
+        return false;
       }
       return true;
     });
     return { leadPersona: lead, spokePersonas: spokes };
   }, [targetGroup, activeRoom, liveDispatch]);
+
+  const hasWorkflow = useMemo(
+    () =>
+      hasGroupActiveWorkflow(
+        targetGroup,
+        liveDispatch && targetGroup && liveDispatch.groupRoomId === targetGroup.id
+          ? liveDispatch
+          : null,
+        liveSquadFlow,
+      ),
+    [targetGroup, liveDispatch, liveSquadFlow],
+  );
 
   useEffect(() => {
     const refId = targetGroup?.id || activeRoom?.id;
@@ -265,27 +257,21 @@ export function SquadBoardTab({
     );
   }
 
-  // Calm idle state: solo 1-on-1 conversation (no group / no active squad)
-  if (!targetGroup || spokePersonas.length === 0) {
+  // Calm idle state: no active AI-formed workflow (e.g. solo 1-on-1 or casual user-grouped folder)
+  if (!targetGroup || !hasWorkflow || spokePersonas.length === 0) {
     return (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center bg-[#fafbfc] p-6">
         <div className="flex max-w-[260px] flex-col items-center text-center">
           <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-slate-200/80 bg-white shadow-2xs">
-            <PersonaAvatar
-              avatar={leadPersona?.avatar}
-              name={leadPersona?.name || activeRoom.name}
-              unknown={leadPersona?.profileInitialized === false}
-              className="h-9 w-9 rounded-xl"
-              emojiClassName="text-lg"
-            />
+            <GitBranch className="h-5 w-5 text-slate-400" />
           </div>
           <div className="mt-3 text-[13px] font-medium text-slate-700">
-            {isEn ? "Solo Chat · Idle" : "单人对话 · 空闲状态"}
+            {isEn ? "No Active Workflow" : "暂无工作流脑图"}
           </div>
           <p className="mt-1.5 text-[11.5px] leading-relaxed text-slate-400">
             {isEn
-              ? "When a group task is started, the main goal and each member's progress will show here like a mind map."
-              : "当前没有进行中的多角色分工。拉起群聊或分派任务后，这里会自动展示主任务与成员进度脑图。"}
+              ? "When AI decides a task needs multi-role pipelined collaboration, the Task Map will appear here automatically."
+              : "日常单聊与手动聚合群保持轻量化。当 AI 判断需要拆解多角色工作流时，任务脑图会自动在此出现。"}
           </p>
         </div>
       </div>

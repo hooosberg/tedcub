@@ -21,6 +21,11 @@ if [[ -f "${ICON_SRC}" ]]; then
   cp "${ICON_SRC}" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
+if [[ "${TEDCUB_SKIP_SERVER_BUILD:-0}" != "1" ]]; then
+  echo "[Tedcub macOS] Building precompiled Node core server bundle..."
+  npm --prefix "${PROTOTYPE_DIR}" run build:server
+fi
+
 echo "[Tedcub macOS] Compiling native Swift WKWebView thin shell..."
 swiftc \
   -O \

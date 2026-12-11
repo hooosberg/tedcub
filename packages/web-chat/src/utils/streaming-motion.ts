@@ -109,11 +109,35 @@ export function useFramePacedText(
       return;
     }
 
+    // When document is hidden/occluded, skip rAF pacing frames entirely and catch up when visible
+    if (typeof document !== "undefined" && document.hidden) {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      lastTsRef.current = null;
+      budgetRef.current = 0;
+      shownLenRef.current = targetText.length;
+      setShownLen(targetText.length);
+      return;
+    }
+
     if (rafRef.current !== null) {
       return;
     }
 
     const tick = (now: number) => {
+      if (typeof document !== "undefined" && document.hidden) {
+        rafRef.current = null;
+        lastTsRef.current = null;
+        budgetRef.current = 0;
+        const fullLen = targetRef.current.length;
+        if (shownLenRef.current !== fullLen) {
+          shownLenRef.current = fullLen;
+          setShownLen(fullLen);
+        }
+        return;
+      }
       const target = targetRef.current;
       const current = shownLenRef.current;
 

@@ -54,7 +54,7 @@ const ZH_CN = {
   "chat.loadEarlierDay": "加载前一天 / 更早记录",
   "chat.loadingOlder": "正在加载更早记录…",
   "chat.emptyGroup":
-    "直接说话会由群主持人自动接话；输入 @ 可指定成员或 @所有人 并行交叉审核",
+    "直接说话会由当前主线搭档接话；输入 @ 可指定成员或 @所有人 由主控统筹协同",
   "chat.emptyDirectPrefix": "开始和",
   "chat.emptyDirectSuffix": "聊天吧",
   "chat.rewindEdit": "回退编辑",
@@ -67,7 +67,7 @@ const ZH_CN = {
   "chat.crossReviewBadge": "交叉审核",
   "chat.scrollToBottom": "回到底部",
   "chat.composerPlaceholder": "输入消息，可拖入文件、粘贴图片或 @ 搭档接入摘要…",
-  "chat.composerGroupPlaceholder": "直接发言或 @ 指定成员 / @所有人 交叉审核…",
+  "chat.composerGroupPlaceholder": "直接发言或 @ 指定成员 / @所有人 主控统筹协同…",
 
   // Settings Navigation
   "settings.title": "设置",

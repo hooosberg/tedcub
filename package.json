@@ -1,7 +1,7 @@
 {
   "name": "tedcub",
-  "version": "0.1.11",
-  "tedcubBuild": "013",
+  "version": "0.1.12",
+  "tedcubBuild": "014",
   "description": "Tedcub — Bring-Your-Own-AI SOP-native desktop chat OS powered by Pi Agent Core & SOP.md.",
   "license": "MIT",
   "private": true,
@@ -17,6 +17,8 @@
     "dev": "concurrently -k -n api,web -c cyan,green \"npm --workspace @chat-sop/server run dev\" \"npm --workspace @chat-sop/web-chat run dev\"",
     "dev:server": "npm --workspace @chat-sop/server run dev",
     "dev:web": "npm --workspace @chat-sop/web-chat run dev",
+    "build:server": "node scripts/build-server.mjs",
+    "start:server": "node packages/server/dist/server.mjs",
     "test:clis": "tsx packages/harness-pi/src/verify-external-clis.ts",
     "build:web": "npm --workspace @chat-sop/web-chat run build",
     "build:macos:app": "bash shells/macos/build-app.sh",
@@ -31,6 +33,7 @@
   },
   "devDependencies": {
     "concurrently": "^9.1.2",
+    "esbuild": "^0.28.2",
     "tsx": "^4.19.3",
     "typescript": "^5.8.2"
   }

@@ -1310,9 +1310,24 @@ export class SquadPipelineRunner {
       }
     }
 
-    const effectiveSelectedDelegates = selectedDelegates.filter(
+    const leadBaseName = leadPersona ? normalizePersonBaseName(leadPersona.name) : "";
+    const leadFullLower = leadPersona ? leadPersona.name.trim().toLowerCase() : "";
+    const isSelfLeadSpec = (name: string): boolean => {
+      if (!leadPersona) return false;
+      const clean = name.trim().toLowerCase();
+      if (clean === leadFullLower) return true;
+      const base = normalizePersonBaseName(name);
+      return Boolean(base && leadBaseName && base === leadBaseName);
+    };
+
+    const rawEffectiveDelegates = selectedDelegates.filter(
       (d) => !isNameInSet(d.name, preservedKeySet),
     );
+    const nonSelfDelegates = rawEffectiveDelegates.filter((d) => !isSelfLeadSpec(d.name));
+    const effectiveSelectedDelegates =
+      sourceRoom.kind === "group" && nonSelfDelegates.length > 0
+        ? nonSelfDelegates
+        : rawEffectiveDelegates;
     const incomingDelegateMembers: SquadMemberRunState[] = effectiveSelectedDelegates.map((d) => ({
       specName: d.name,
       personaName: d.name,
@@ -1365,7 +1380,7 @@ export class SquadPipelineRunner {
         p.id !== leadPersona?.id &&
         !p.id.startsWith("persona_host_") &&
         (p.name.trim().toLowerCase() === spec.name.trim().toLowerCase() ||
-          (baseTarget.length >= 2 && normalizePersonBaseName(p.name) === baseTarget));
+          (baseTarget.length >= 1 && normalizePersonBaseName(p.name) === baseTarget));
       const existing = sourceRoom.personas.find(matchFn) || latestPersonas.find(matchFn);
 
       if (existing) {
@@ -1437,7 +1452,7 @@ export class SquadPipelineRunner {
           (m) =>
             m.id !== leadPersona?.id &&
             (m.name.trim().toLowerCase() === rem.name.trim().toLowerCase() ||
-              (remBase.length >= 2 && normalizePersonBaseName(m.name) === remBase)),
+              (remBase.length >= 1 && normalizePersonBaseName(m.name) === remBase)),
         );
         if (match && groupRoom.personas.length > 1) {
           groupRoom = this.deps.kernel.removePersonaFromGroup(groupRoom.id, match.id);

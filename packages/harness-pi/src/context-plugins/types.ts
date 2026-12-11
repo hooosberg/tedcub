@@ -6,6 +6,8 @@ export interface TurnContextPluginInput {
   summaryService: ConversationSummaryService;
   roomId: string;
   room: VirtualRoom;
+  /** When executing a group member turn via their canonical direct room, carries the parent group context */
+  parentGroup?: VirtualRoom | null;
   activePersona: Persona;
   userText: string;
   locale?: AppLocale;

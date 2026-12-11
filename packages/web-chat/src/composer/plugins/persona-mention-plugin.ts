@@ -94,7 +94,8 @@ function collectRecentMentionTargets(
 export const personaMentionPlugin: ComposerTriggerPlugin = {
   id: "persona-mention",
   trigger: "@",
-  headerText: "选择要提及的搭档或群聊（自动轻量化接入近期摘要与进度）",
+  headerText: "点选 1 人或顺便多选几位搭档（勾选即带上对号）",
+  multiSelect: true,
   emptyText: (query) =>
     query
       ? `未找到名为「${query}」的搭档或群聊`
@@ -139,6 +140,7 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
         sublabel: `并行交叉审核（${ctx.groupMembers.length} 位群成员独立给意见）`,
         avatar: "📢",
         badge: "群聊",
+        disableMultiSelect: true,
       });
       for (const m of ctx.groupMembers) {
         if (m.profileInitialized === false || m.name === "新搭档") continue;

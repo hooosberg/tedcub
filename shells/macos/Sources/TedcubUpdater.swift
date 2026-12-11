@@ -10,8 +10,11 @@ import Security
 enum TedcubUpdaterConfig {
     static let productID = "tedcub"
     static let defaultsLastCheckKey = "hb.tedcub.update.lastCheckAt"
-    static let checkCooldownSeconds: TimeInterval = 24 * 3600
-    static let startupDelaySeconds: TimeInterval = 4.0
+    /// Lightweight startup debounce (5 minutes, matching CDN cache max-age) so relaunching
+    /// after a release immediately detects the new version instead of staying blind for 24h.
+    static let checkCooldownSeconds: TimeInterval = 5 * 60
+    static let periodicCheckIntervalSeconds: TimeInterval = 6 * 3600
+    static let startupDelaySeconds: TimeInterval = 3.0
 
     static var manifestURL: URL {
         if let override = ProcessInfo.processInfo.environment["TEDCUB_UPDATE_URL"],
@@ -161,8 +164,10 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
             finish(.failure(TedcubSelfUpdateError.downloadFailed("下载失败（HTTP \(http.statusCode)）")))
             return
         }
+        let ext = downloadTask.originalRequest?.url?.pathExtension.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let suffix = ext.isEmpty ? ".dmg" : ".\(ext)"
         let tempCopy = FileManager.default.temporaryDirectory
-            .appendingPathComponent("tedcub-update-\(UUID().uuidString)")
+            .appendingPathComponent("tedcub-update-\(UUID().uuidString)\(suffix)")
         do {
             try FileManager.default.moveItem(at: location, to: tempCopy)
             finish(.success(tempCopy))
@@ -187,13 +192,14 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDownloadDelega
 private enum TedcubSelfUpdaterEngine {
     static let atomicReplaceScript = """
     #!/bin/sh
+    exec >/dev/null 2>&1
     PID="$1"
     STAGED="$2"
     TARGET="$3"
     CLEANUP_DIR="$4"
 
     i=0
-    while kill -0 "$PID" 2>/dev/null && [ $i -lt 120 ]; do
+    while kill -0 "$PID" 2>/dev/null && [ $i -lt 150 ]; do
       sleep 0.1
       i=$((i + 1))
     done
@@ -207,7 +213,7 @@ private enum TedcubSelfUpdaterEngine {
       rm -rf "$BACKUP"
       rm -rf "$CLEANUP_DIR"
       xattr -dr com.apple.quarantine "$TARGET" 2>/dev/null || true
-      open -n "$TARGET"
+      open "$TARGET"
       exit 0
     else
       if [ -e "$BACKUP" ]; then
@@ -280,6 +286,8 @@ private enum TedcubSelfUpdaterEngine {
             let proc = Process()
             proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             proc.arguments = ["-xk", downloadedURL.path, extractDir.path]
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
             try proc.run()
             proc.waitUntilExit()
             guard proc.terminationStatus == 0 else {
@@ -318,6 +326,8 @@ private enum TedcubSelfUpdaterEngine {
             let copy = Process()
             copy.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
             copy.arguments = [foundApp.path, stagedAppURL.path]
+            copy.standardOutput = FileHandle.nullDevice
+            copy.standardError = FileHandle.nullDevice
             try copy.run()
             copy.waitUntilExit()
             guard copy.terminationStatus == 0 else {
@@ -362,6 +372,9 @@ private enum TedcubSelfUpdaterEngine {
             targetAppURL.path,
             workDir.path,
         ]
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
     }
 }
@@ -378,6 +391,7 @@ final class TedcubUpdater {
     private var message: String?
     private var checkedAt: Double?
     private var activeSession: URLSession?
+    private var periodicTimer: Timer?
 
     private var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1"
@@ -437,6 +451,16 @@ final class TedcubUpdater {
     }
 
     func scheduleStartupCheckIfDue() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.periodicTimer?.invalidate()
+            self.periodicTimer = Timer.scheduledTimer(
+                withTimeInterval: TedcubUpdaterConfig.periodicCheckIntervalSeconds,
+                repeats: true
+            ) { [weak self] _ in
+                self?.checkNow(manual: false) { _ in }
+            }
+        }
         let now = Date().timeIntervalSince1970
         let last = UserDefaults.standard.double(forKey: TedcubUpdaterConfig.defaultsLastCheckKey)
         guard last <= 0 || (now - last >= TedcubUpdaterConfig.checkCooldownSeconds) else { return }
@@ -454,6 +478,10 @@ final class TedcubUpdater {
             return
         }
 
+        lock.lock()
+        let hadAvailableRelease = availableRelease
+        lock.unlock()
+
         updateState(status: "checking", progress: 0, message: .some(nil))
         var req = URLRequest(url: TedcubUpdaterConfig.manifestURL)
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
@@ -469,6 +497,8 @@ final class TedcubUpdater {
                         message: .some("暂时无法连接更新服务器（\(error.localizedDescription)）"),
                         checkedAt: nowTs
                     )
+                } else if let prev = hadAvailableRelease {
+                    self.updateState(status: "available", release: .some(prev), message: .some("发现新版本 v\(prev.latest_version) (\(prev.latest_build))"))
                 } else {
                     self.updateState(status: "idle", message: .some(nil))
                 }
@@ -487,6 +517,8 @@ final class TedcubUpdater {
                         message: .some(hint),
                         checkedAt: nowTs
                     )
+                } else if let prev = hadAvailableRelease {
+                    self.updateState(status: "available", release: .some(prev), message: .some("发现新版本 v\(prev.latest_version) (\(prev.latest_build))"))
                 } else {
                     self.updateState(status: "idle", message: .some(nil))
                 }
@@ -503,6 +535,8 @@ final class TedcubUpdater {
                         message: .some("更新清单格式校验失败"),
                         checkedAt: nowTs
                     )
+                } else if let prev = hadAvailableRelease {
+                    self.updateState(status: "available", release: .some(prev), message: .some("发现新版本 v\(prev.latest_version) (\(prev.latest_build))"))
                 } else {
                     self.updateState(status: "idle", message: .some(nil))
                 }
@@ -574,6 +608,20 @@ final class TedcubUpdater {
         updateState(status: "downloading", progress: 0.02, message: .some("正在下载 v\(release.latest_version)…"))
         completion(snapshot())
 
+        let fallbackURL: URL? = {
+            guard let raw = release.fallback_download_url,
+                  let url = URL(string: raw),
+                  url != dlURL,
+                  TedcubVersionLogic.isTrustedURL(url) else {
+                return nil
+            }
+            return url
+        }()
+
+        startDownload(release: release, url: dlURL, fallbackURL: fallbackURL)
+    }
+
+    private func startDownload(release: TedcubReleaseManifest, url: URL, fallbackURL: URL?) {
         let delegate = DownloadProgressDelegate(
             onProgress: { [weak self] ratio in
                 self?.updateState(
@@ -589,6 +637,15 @@ final class TedcubUpdater {
 
                 switch result {
                 case .failure(let err):
+                    if let fallbackURL {
+                        self.updateState(
+                            status: "downloading",
+                            progress: 0.02,
+                            message: .some("主下载节点失败，正在切换备用镜像下载 v\(release.latest_version)…")
+                        )
+                        self.startDownload(release: release, url: fallbackURL, fallbackURL: nil)
+                        return
+                    }
                     self.updateState(status: "error", progress: 0, message: .some(err.localizedDescription))
                 case .success(let downloadedURL):
                     DispatchQueue.global(qos: .userInitiated).async {
@@ -599,7 +656,7 @@ final class TedcubUpdater {
                             let currentTeamID = TedcubSelfUpdaterEngine.extractTeamID(for: currentBundleURL)
                             let (stagedAppURL, workDir) = try TedcubSelfUpdaterEngine.verifyAndStagePackage(
                                 downloadedURL: downloadedURL,
-                                originalFilename: dlURL.lastPathComponent,
+                                originalFilename: url.lastPathComponent,
                                 expectedSHA256: release.sha256,
                                 currentTeamID: currentTeamID
                             )
@@ -623,6 +680,6 @@ final class TedcubUpdater {
 
         let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
         activeSession = session
-        session.downloadTask(with: dlURL).resume()
+        session.downloadTask(with: url).resume()
     }
 }

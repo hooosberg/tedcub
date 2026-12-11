@@ -173,13 +173,16 @@ final class TedcubWebView: WKWebView {
     }
 }
 
-final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
+final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate, NSSoundDelegate {
     private var window: NSWindow!
     private var webView: WKWebView!
     private var spawnedServerProcess: Process?
     private let permissionPanel = PermissionDragPanelController()
     private var appearanceObservation: NSKeyValueObservation?
     private var lastReportedSystemAppearance: String?
+    private var lastReportedWindowOccluded: Bool?
+    private var activePreviewSound: NSSound?
+    private var activeNotificationSounds: [ObjectIdentifier: NSSound] = [:]
     private let defaultPort: Int = {
         if let raw = ProcessInfo.processInfo.environment["PORT"], let p = Int(raw), p > 0 {
             return p
@@ -205,6 +208,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         setupMainMenu()
         setupWindow()
         setupAppearanceObservers()
+        setupPowerAndOcclusionObservers()
         loadStartupSplash()
         ensureCoreAndLoad()
         TedcubUpdater.shared.onStateChanged = { [weak self] state in
@@ -255,6 +259,11 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     func windowDidDeminiaturize(_ notification: Notification) {
         repositionTrafficLights()
         pushSystemAppearanceToWeb(force: false)
+        pushWindowOcclusionToWeb(force: true)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        pushWindowOcclusionToWeb(force: false)
     }
 
     private func repositionTrafficLights() {
@@ -327,6 +336,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         DistributedNotificationCenter.default().removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         appearanceObservation?.invalidate()
         appearanceObservation = nil
         if let proc = spawnedServerProcess, proc.isRunning {
@@ -351,6 +361,42 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
         return "light"
+    }
+
+    private func setupPowerAndOcclusionObservers() {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillSleep),
+            name: NSWorkspace.willSleepNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleSystemWillSleep(_ notification: Notification) {
+        guard let url = URL(string: "http://127.0.0.1:\(defaultPort)/api/runtime/trim-idle") else {
+            return
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 1.0
+        URLSession.shared.dataTask(with: req).resume()
+    }
+
+    private func pushWindowOcclusionToWeb(force: Bool) {
+        guard let window = self.window else { return }
+        let occluded = !window.occlusionState.contains(.visible)
+        if !force && lastReportedWindowOccluded == occluded {
+            return
+        }
+        lastReportedWindowOccluded = occluded
+        let val = occluded ? "true" : "false"
+        let js = """
+        (() => {
+          document.documentElement.dataset.tedcubOccluded = '\(val)';
+          window.dispatchEvent(new CustomEvent('tedcub:window-occlusion', { detail: { occluded: \(val) } }));
+        })();
+        """
+        webView?.evaluateJavaScript(js, completionHandler: nil)
     }
 
     private func setupAppearanceObservers() {
@@ -562,6 +608,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             getUpdateState: () => invoke('getUpdateState'),
             checkForUpdates: () => invoke('checkForUpdates'),
             installUpdate: () => invoke('installUpdate'),
+            playNotificationSound: (payload) => invoke('playNotificationSound', payload || {}),
           };
         })();
         """
@@ -571,6 +618,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
         let config = WKWebViewConfiguration()
         config.userContentController = contentController
+        config.mediaTypesRequiringUserActionForPlayback = []
         if #available(macOS 12.3, *) {
             config.preferences.isElementFullscreenEnabled = true
         }
@@ -858,7 +906,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         return (ver, bld)
     }
 
-    private func computeExpectedBackendCodeMtimeMs(rootDir: String) -> Double {
+    private func computeExpectedBackendSourceMtimeMs(rootDir: String) -> Double {
         let fm = FileManager.default
         var latestMs: Double = 0
         func record(_ path: String) {
@@ -886,6 +934,17 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         record((rootDir as NSString).appendingPathComponent("package.json"))
         for pkg in ["sop-kernel", "harness-auth", "provider-plugins", "harness-pi", "server"] {
             walk((rootDir as NSString).appendingPathComponent("packages/\(pkg)/src"))
+        }
+        return latestMs
+    }
+
+    private func computeExpectedBackendCodeMtimeMs(rootDir: String) -> Double {
+        var latestMs = computeExpectedBackendSourceMtimeMs(rootDir: rootDir)
+        let distPath = (rootDir as NSString).appendingPathComponent("packages/server/dist/server.mjs")
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: distPath),
+           let date = attrs[.modificationDate] as? Date {
+            let ms = date.timeIntervalSince1970 * 1000.0
+            if ms > latestMs { latestMs = ms }
         }
         return latestMs
     }
@@ -967,28 +1026,33 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         terminateProcessTree(rootPid: rootPid)
     }
 
-    private func findPrototypeRoot() -> String? {
+    private func hasServerEntry(atRoot root: String) -> Bool {
         let fm = FileManager.default
+        return fm.fileExists(atPath: (root as NSString).appendingPathComponent("packages/server/dist/server.mjs")) ||
+               fm.fileExists(atPath: (root as NSString).appendingPathComponent("packages/server/src/index.ts"))
+    }
+
+    private func findPrototypeRoot() -> String? {
         if let envRoot = ProcessInfo.processInfo.environment["TEDCUB_PROTOTYPE_DIR"],
-           fm.fileExists(atPath: (envRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+           hasServerEntry(atRoot: envRoot) {
             return envRoot
         }
         // Standalone bundled server inside Tedcub.app/Contents/Resources/prototype (works outside source tree / DMG)
         if let resPath = Bundle.main.resourcePath {
             let embeddedRoot = (resPath as NSString).appendingPathComponent("prototype")
-            if fm.fileExists(atPath: (embeddedRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+            if hasServerEntry(atRoot: embeddedRoot) {
                 return embeddedRoot
             }
         }
         if let plistRoot = Bundle.main.object(forInfoDictionaryKey: "TedcubPrototypePath") as? String,
            !plistRoot.isEmpty,
-           fm.fileExists(atPath: (plistRoot as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+           hasServerEntry(atRoot: plistRoot) {
             return plistRoot
         }
         // Check ancestor directories of .app bundle (e.g., prototype/dist/macos/Tedcub.app)
         var cursor = (Bundle.main.bundlePath as NSString).deletingLastPathComponent
         for _ in 0..<5 {
-            if fm.fileExists(atPath: (cursor as NSString).appendingPathComponent("packages/server/src/index.ts")) {
+            if hasServerEntry(atRoot: cursor) {
                 return cursor
             }
             cursor = (cursor as NSString).deletingLastPathComponent
@@ -1045,23 +1109,46 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard let root = findPrototypeRoot(), let nodeBin = findNodeBinary() else {
             return false
         }
+        let fm = FileManager.default
+        let serverDist = (root as NSString).appendingPathComponent("packages/server/dist/server.mjs")
         let tsxCli = (root as NSString).appendingPathComponent("node_modules/tsx/dist/cli.mjs")
         let serverEntry = (root as NSString).appendingPathComponent("packages/server/src/index.ts")
-        guard FileManager.default.fileExists(atPath: tsxCli),
-              FileManager.default.fileExists(atPath: serverEntry) else {
+        let isEmbeddedRoot = Bundle.main.resourcePath.map { root.hasPrefix($0) } ?? false
+        let distExists = fm.fileExists(atPath: serverDist)
+        let distMtimeMs: Double = {
+            guard distExists,
+                  let attrs = try? fm.attributesOfItem(atPath: serverDist),
+                  let date = attrs[.modificationDate] as? Date else {
+                return 0
+            }
+            return date.timeIntervalSince1970 * 1000.0
+        }()
+        let sourceMtimeMs = computeExpectedBackendSourceMtimeMs(rootDir: root)
+        let canUsePrebuiltDist = distExists && (
+            isEmbeddedRoot ||
+            !fm.fileExists(atPath: tsxCli) ||
+            distMtimeMs + 1000.0 >= sourceMtimeMs
+        )
+
+        let launchArgs: [String]
+        if canUsePrebuiltDist {
+            launchArgs = [serverDist]
+        } else if fm.fileExists(atPath: tsxCli), fm.fileExists(atPath: serverEntry) {
+            launchArgs = [tsxCli, serverEntry]
+        } else {
             return false
         }
 
         let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/Tedcub")
-        try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
+        try? fm.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logFile = (logDir as NSString).appendingPathComponent("core.log")
-        FileManager.default.createFile(atPath: logFile, contents: nil)
+        fm.createFile(atPath: logFile, contents: nil)
         let logHandle = FileHandle(forWritingAtPath: logFile)
         logHandle?.seekToEndOfFile()
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: nodeBin)
-        proc.arguments = [tsxCli, serverEntry]
+        proc.arguments = launchArgs
         proc.currentDirectoryURL = URL(fileURLWithPath: root)
 
         var env = ProcessInfo.processInfo.environment
@@ -1131,6 +1218,8 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         pushSystemAppearanceToWeb(force: true)
+        pushWindowOcclusionToWeb(force: true)
+        emitUpdateStateToWebView(TedcubUpdater.shared.snapshot())
     }
 
     func webView(
@@ -1215,6 +1304,22 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         case "installUpdate":
             TedcubUpdater.shared.installAvailableUpdate { [weak self] state in
                 self?.resolveBridge(id: id, ok: true, payload: state)
+            }
+
+        case "playNotificationSound":
+            let soundId = (args["soundId"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let relUrl = (args["url"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let volume = (args["volume"] as? NSNumber)?.doubleValue ?? 0.72
+            let isPreview = args["isPreview"] as? Bool ?? false
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let played = self.playNativeNotificationSound(
+                    soundId: soundId,
+                    relativeUrl: relUrl,
+                    volume: volume,
+                    isPreview: isPreview
+                )
+                self.resolveBridge(id: id, ok: true, payload: played)
             }
 
         case "pickDirectory":
@@ -1555,6 +1660,96 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             }
         }
         return nil
+    }
+
+    // MARK: - Native Notification Sound Playback (`NSSound`)
+
+    private func resolveSoundFileURL(soundId: String, relativeUrl: String) -> URL? {
+        let rawName: String
+        if !relativeUrl.isEmpty,
+           let parsed = URL(string: relativeUrl),
+           !parsed.lastPathComponent.isEmpty {
+            rawName = parsed.lastPathComponent
+        } else if !soundId.isEmpty {
+            rawName = "\(soundId).mp3"
+        } else {
+            return nil
+        }
+
+        let safeName = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !safeName.isEmpty,
+              !safeName.contains(".."),
+              !safeName.contains("/"),
+              !safeName.contains("\\") else {
+            return nil
+        }
+        let ext = (safeName as NSString).pathExtension.lowercased()
+        guard ["mp3", "wav", "m4a", "aac", "aiff"].contains(ext) else {
+            return nil
+        }
+
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let resURL = Bundle.main.resourceURL {
+            candidates.append(resURL.appendingPathComponent("sounds/\(safeName)"))
+            candidates.append(resURL.appendingPathComponent("prototype/packages/web-chat/dist/sounds/\(safeName)"))
+        }
+        if let root = findPrototypeRoot() {
+            let rootURL = URL(fileURLWithPath: root, isDirectory: true)
+            candidates.append(rootURL.appendingPathComponent("packages/web-chat/public/sounds/\(safeName)"))
+            candidates.append(rootURL.appendingPathComponent("packages/web-chat/dist/sounds/\(safeName)"))
+        }
+        for url in candidates {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue {
+                return url
+            }
+        }
+        return nil
+    }
+
+    private func playNativeNotificationSound(
+        soundId: String,
+        relativeUrl: String,
+        volume: Double,
+        isPreview: Bool
+    ) -> Bool {
+        let clampedVol = min(1.0, max(0.0, volume))
+        if clampedVol <= 0.005 {
+            return true
+        }
+        guard let fileURL = resolveSoundFileURL(soundId: soundId, relativeUrl: relativeUrl),
+              let sound = NSSound(contentsOf: fileURL, byReference: true) else {
+            return false
+        }
+        if isPreview, let prev = activePreviewSound {
+            prev.stop()
+            activeNotificationSounds.removeValue(forKey: ObjectIdentifier(prev))
+            activePreviewSound = nil
+        }
+        sound.volume = Float(clampedVol)
+        sound.delegate = self
+        let key = ObjectIdentifier(sound)
+        activeNotificationSounds[key] = sound
+        if isPreview {
+            activePreviewSound = sound
+        }
+        if !sound.play() {
+            activeNotificationSounds.removeValue(forKey: key)
+            if activePreviewSound === sound {
+                activePreviewSound = nil
+            }
+            return false
+        }
+        return true
+    }
+
+    func sound(_ sound: NSSound, didFinishPlaying flag: Bool) {
+        let key = ObjectIdentifier(sound)
+        activeNotificationSounds.removeValue(forKey: key)
+        if activePreviewSound === sound {
+            activePreviewSound = nil
+        }
     }
 
     private func resolveBridge(id: Int, ok: Bool, payload: Any) {

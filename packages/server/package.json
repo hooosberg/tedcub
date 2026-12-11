@@ -5,7 +5,9 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
-    "start": "tsx src/index.ts"
+    "build": "node ../../scripts/build-server.mjs",
+    "start": "node dist/server.mjs",
+    "start:dev": "tsx src/index.ts"
   },
   "dependencies": {
     "@chat-sop/sop-kernel": "*",

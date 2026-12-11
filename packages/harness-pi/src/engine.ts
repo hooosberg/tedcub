@@ -205,7 +205,7 @@ export type GroupReviewStreamEvent =
       type: "review_started";
       reviewId: string;
       topicMessage: ChatMessage;
-      members: Array<{ personaId: string; name: string; avatar: string; role: string }>;
+      members: Array<{ personaId: string; name: string; avatar: string; role: string; focus?: string }>;
       sopActivation?: SopActivationSummary;
     }
   | {
@@ -231,6 +231,27 @@ export type GroupReviewStreamEvent =
       error?: string;
     }
   | {
+      type: "review_lead_start";
+      reviewId: string;
+      personaId: string;
+      personaName: string;
+      personaAvatar: string;
+      personaRole: string;
+    }
+  | {
+      type: "review_lead_delta";
+      reviewId: string;
+      personaId: string;
+      text: string;
+    }
+  | {
+      type: "review_lead_done";
+      reviewId: string;
+      personaId: string;
+      message?: ChatMessage;
+      error?: string;
+    }
+  | {
       type: "review_aborted";
       reviewId: string;
       room: VirtualRoom;
@@ -243,6 +264,7 @@ export type GroupReviewStreamEvent =
       room: VirtualRoom;
       topicMessage: ChatMessage;
       opinions: ChatMessage[];
+      leadSummaryMessage?: ChatMessage;
     };
 
 export interface GroupReviewResult {
@@ -250,6 +272,7 @@ export interface GroupReviewResult {
   room: VirtualRoom;
   topicMessage: ChatMessage;
   opinions: ChatMessage[];
+  leadSummaryMessage?: ChatMessage;
   sopActivation?: SopActivationSummary;
   aborted?: boolean;
 }
@@ -435,6 +458,7 @@ export class ChatSopEngine {
   private lastOllamaTagsSyncAt = 0;
   private activeControllers = new Map<string, AbortController>();
   private abortOptionsByRoom = new Map<string, { reason?: string; keepUserMessage?: boolean }>();
+  private delegatedDirectRoomByGroupRoom = new Map<string, string>();
   private steerCheckpointsByRoom = new Map<string, { timestamp: number; summary: string }>();
   private summaryService = new ConversationSummaryService();
   private localMcpEndpoint: { url: string; authToken?: string } | null = null;
@@ -2683,19 +2707,26 @@ export class ChatSopEngine {
     reason?: string,
     options?: { keepUserMessage?: boolean },
   ): boolean {
+    const delegatedDirectId = this.delegatedDirectRoomByGroupRoom.get(roomId);
     const controller = this.activeControllers.get(roomId);
     if (!controller) {
       // Never leave a stale abortOptions entry behind if the turn already finished naturally
       this.abortOptionsByRoom.delete(roomId);
+      if (delegatedDirectId) this.abortOptionsByRoom.delete(delegatedDirectId);
       return false;
     }
     if (options?.keepUserMessage || reason === "user_append_steer") {
-      this.abortOptionsByRoom.set(roomId, {
+      const abortOpts = {
         reason: reason || "user_append_steer",
         keepUserMessage: true,
-      });
+      };
+      this.abortOptionsByRoom.set(roomId, abortOpts);
+      if (delegatedDirectId) {
+        this.abortOptionsByRoom.set(delegatedDirectId, abortOpts);
+      }
     } else {
       this.abortOptionsByRoom.delete(roomId);
+      if (delegatedDirectId) this.abortOptionsByRoom.delete(delegatedDirectId);
     }
     controller.abort(reason ? new Error(reason) : undefined);
     return true;
@@ -2758,10 +2789,16 @@ export class ChatSopEngine {
     killedPids: number[];
   } {
     const force = options?.force !== false;
+    const delegatedDirectId = this.delegatedDirectRoomByGroupRoom.get(roomId);
     const abortedController = this.abortRoomTurn(roomId, reason);
-    const cancelledApprovals = this.authManager.cancelPendingForRoom(roomId, {
+    let cancelledApprovals = this.authManager.cancelPendingForRoom(roomId, {
       clearSessionGrants: options?.clearSessionGrants,
     });
+    if (delegatedDirectId) {
+      cancelledApprovals += this.authManager.cancelPendingForRoom(delegatedDirectId, {
+        clearSessionGrants: options?.clearSessionGrants,
+      });
+    }
     const guardRes = processGuard.terminateRoom(roomId, reason, { force });
     const disposedDaemons = disposeAgyAcpDaemonForRoom(roomId, force);
     return {
@@ -3051,6 +3088,7 @@ export class ChatSopEngine {
       steerContinuation?: boolean;
       llmOverride?: { mode?: EngineMode; model?: string };
       initialAuthPreset?: PermissionProfilePreset;
+      preserveRestoreOnAbort?: boolean;
     },
   ): Promise<SendMessageResult> {
     const t0 = Date.now();
@@ -3066,6 +3104,21 @@ export class ChatSopEngine {
     const turnSignal = turnController.signal;
 
     try {
+      const preRoom = this.kernel.getRoom(roomId);
+      if (preRoom && preRoom.kind === "group" && !options?.groupContextId) {
+        const delegatedTarget = this.resolveGroupDelegatedMemberTarget(preRoom, userText, options);
+        if (delegatedTarget) {
+          return await this.sendGroupMemberTurnViaDirectRoom({
+            groupRoom: preRoom,
+            targetPersona: delegatedTarget,
+            userText,
+            turnSignal,
+            onEvent,
+            options,
+          });
+        }
+      }
+
       const stepsMap = new Map<string, ExecutionStep>();
       const emitStep = (step: ExecutionStep) => {
         stepsMap.set(step.id, step);
@@ -3094,7 +3147,6 @@ export class ChatSopEngine {
 
     // 1. Real per-turn upstream SOP.md kernel activation (`cmd_activate` + `cmd_smell`),
     //    with zero-subprocess Single-File Fast-Path for explicit single-file micro-Q&A.
-    const preRoom = this.kernel.getRoom(roomId);
     const hadHotContextBeforeTurn = Boolean(
       preRoom?.segments.find((s) => s.segmentId === preRoom.activeSegmentId)?.hotContextSnapshot !== undefined,
     );
@@ -3325,6 +3377,7 @@ export class ChatSopEngine {
           summaryService: this.summaryService,
           roomId,
           room: context.room,
+          parentGroup: context.parentGroup ?? null,
           activePersona: context.persona,
           userText,
           locale: turnLocale,
@@ -4799,9 +4852,10 @@ export class ChatSopEngine {
         meta: { kind: "normal", aborted: true, steps: finalSteps },
       };
       const isSystemDispatchTurn =
-        Boolean(options?.skipPersistUserMessage) ||
-        Boolean(options?.groupContextId) ||
-        /^\[(主线派单|Task Dispatch)(?=[\s·:\]]|$)/i.test(userText.trim());
+        !options?.preserveRestoreOnAbort &&
+        (Boolean(options?.skipPersistUserMessage) ||
+          Boolean(options?.groupContextId) ||
+          /^\[(主线派单|Task Dispatch)(?=[\s·:\]]|$)/i.test(userText.trim()));
       onEvent?.({
         type: "aborted",
         roomId,
@@ -5006,7 +5060,248 @@ export class ChatSopEngine {
       if (this.activeControllers.get(roomId) === turnController) {
         this.abortOptionsByRoom.delete(roomId);
       }
+      this.delegatedDirectRoomByGroupRoom.delete(roomId);
       releaseTurn();
+    }
+  }
+
+  /**
+   * Determines whether a group turn is equivalent to a 1-on-1 direct conversation with a specific
+   * member (e.g. `@Member` in any group, or continuing in a casual user-organized folder group)
+   * rather than an orchestration turn handled by a Squad Lead / Group Host in the group timeline.
+   */
+  private resolveGroupDelegatedMemberTarget(
+    groupRoom: VirtualRoom,
+    userText: string,
+    options?: { personaId?: string; autoHostIfUnspecified?: boolean },
+  ): Persona | null {
+    if (groupRoom.kind !== "group" || groupRoom.personas.length === 0) return null;
+
+    const mentionedPersona = !options?.personaId
+      ? this.kernel.resolvePersonaMentionInGroup(groupRoom, userText)
+      : null;
+
+    let candidate: Persona | undefined;
+    if (options?.personaId) {
+      candidate = groupRoom.personas.find((p) => p.id === options.personaId);
+    } else if (mentionedPersona) {
+      candidate = mentionedPersona;
+    } else if (!options?.autoHostIfUnspecified) {
+      candidate =
+        groupRoom.personas.find((p) => p.id === groupRoom.activePersonaId) ||
+        groupRoom.personas[0];
+    } else {
+      // Unspecified turn with autoHostIfUnspecified: either Lead exists or Host will be conjured in group
+      const existingLead = this.kernel.resolveGroupLeadPersona(groupRoom);
+      if (existingLead) candidate = existingLead;
+    }
+
+    if (!candidate) return null;
+    if (candidate.id.startsWith("persona_host_")) return null;
+
+    const isSquadGroup = Boolean(
+      (groupRoom.squadState && groupRoom.squadState.nodes.length > 0) ||
+        groupRoom.personas.some((p) =>
+          (p.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"),
+        ),
+    );
+    const squadLead = isSquadGroup ? this.kernel.resolveGroupLeadPersona(groupRoom) : null;
+    if (isSquadGroup && squadLead && squadLead.id === candidate.id) {
+      return null;
+    }
+    return candidate;
+  }
+
+  /**
+   * Executes a group member turn against that member's canonical 1-on-1 direct room
+   * (preserving full personal history, CLI session, assets & context) and mirrors the
+   * resulting messages cleanly back into the group room timeline.
+   */
+  private async sendGroupMemberTurnViaDirectRoom(params: {
+    groupRoom: VirtualRoom;
+    targetPersona: Persona;
+    userText: string;
+    turnSignal: AbortSignal;
+    onEvent?: (event: StreamTurnEvent) => void;
+    options?: {
+      attachments?: ChatAttachment[];
+      locale?: AppLocale;
+      disabledContextPlugins?: string[];
+      skipPersistUserMessage?: boolean;
+      steerContinuation?: boolean;
+      llmOverride?: { mode?: EngineMode; model?: string };
+      initialAuthPreset?: PermissionProfilePreset;
+    };
+  }): Promise<SendMessageResult> {
+    const { groupRoom, targetPersona, userText, turnSignal, onEvent, options } = params;
+    const directRoom = this.kernel.ensureDirectRoomForPersona(targetPersona.id, groupRoom.id, {
+      repackIfUnsetOnly: true,
+    });
+    this.delegatedDirectRoomByGroupRoom.set(groupRoom.id, directRoom.id);
+
+    let mirroredUserMsg: ChatMessage | undefined;
+    let mirroredAsstMsg: ChatMessage | undefined;
+
+    const mirrorTurnIntoGroup = (
+      srcUser: ChatMessage | undefined,
+      srcAsst: ChatMessage | undefined,
+      personaIdForReply: string,
+    ) => {
+      const liveGroup = this.kernel.getRoom(groupRoom.id);
+      if (!liveGroup || liveGroup.archived || liveGroup.deletedAt) {
+        return;
+      }
+      if (!options?.skipPersistUserMessage && srcUser) {
+        const uRes = this.kernel.recordRoomMessage(groupRoom.id, {
+          role: "user",
+          content: srcUser.content,
+          attachments: srcUser.attachments,
+          activePersonaId: personaIdForReply,
+          meta: {
+            ...(srcUser.meta || {}),
+            mirroredFromDirectRoomId: directRoom.id,
+            mirroredSourceMessageId: srcUser.id,
+          },
+        });
+        mirroredUserMsg = uRes.message;
+      }
+      if (srcAsst) {
+        const topic = this.kernel.getRoom(directRoom.id)?.latestTopicSummary;
+        const aRes = this.kernel.recordRoomMessage(groupRoom.id, {
+          role: "assistant",
+          personaId: personaIdForReply,
+          content: srcAsst.content,
+          activePersonaId: personaIdForReply,
+          latestTopicSummary: topic ? `${targetPersona.name}：${topic}` : undefined,
+          meta: {
+            ...(srcAsst.meta || {}),
+            mirroredFromDirectRoomId: directRoom.id,
+            mirroredSourceMessageId: srcAsst.id,
+          },
+        });
+        mirroredAsstMsg = aRes.message;
+      }
+    };
+
+    try {
+      const effectiveLlmOverride =
+        options?.llmOverride ?? (!directRoom.preferredLlm ? groupRoom.preferredLlm as { mode?: EngineMode; model?: string } | undefined : undefined);
+
+      const directResult = await this.sendMessage(
+        directRoom.id,
+        userText,
+        (ev) => {
+          if (ev.type === "speaker_resolved") {
+            const latestGroup =
+              this.kernel.updateRoom(groupRoom.id, { activePersonaId: ev.persona.id }) ||
+              groupRoom;
+            onEvent?.({ type: "speaker_resolved", persona: ev.persona, room: latestGroup });
+            return;
+          }
+          if (ev.type === "persona_initialized") {
+            const latestGroup = this.kernel.getRoom(groupRoom.id) || groupRoom;
+            const syncedPersonas = latestGroup.personas.map((p) =>
+              p.id === ev.persona.id ? ev.persona : p,
+            );
+            const savedGroup = this.kernel.updateRoom(groupRoom.id, {
+              personas: syncedPersonas,
+              activePersonaId: ev.persona.id,
+            });
+            onEvent?.({ type: "persona_initialized", persona: ev.persona, room: savedGroup });
+            return;
+          }
+          if (ev.type === "done") {
+            const replyPersonaId = ev.result.assistantMessage.personaId || targetPersona.id;
+            mirrorTurnIntoGroup(ev.result.userMessage, ev.result.assistantMessage, replyPersonaId);
+            const latestGroup = this.kernel.getRoom(groupRoom.id) || groupRoom;
+            onEvent?.({
+              type: "done",
+              result: {
+                ...ev.result,
+                userMessage: mirroredUserMsg || ev.result.userMessage,
+                assistantMessage: mirroredAsstMsg || ev.result.assistantMessage,
+                rollover: { triggered: false },
+                room: latestGroup,
+              },
+            });
+            return;
+          }
+          if (ev.type === "aborted") {
+            if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
+              mirrorTurnIntoGroup(
+                ev.userMessage,
+                ev.assistantMessage,
+                ev.assistantMessage.personaId || targetPersona.id,
+              );
+              const latestGroup = this.kernel.getRoom(groupRoom.id) || groupRoom;
+              onEvent?.({
+                type: "aborted",
+                roomId: groupRoom.id,
+                partialSaved: true,
+                userMessage: mirroredUserMsg || ev.userMessage,
+                assistantMessage: mirroredAsstMsg || ev.assistantMessage,
+                room: latestGroup,
+              });
+              return;
+            }
+            if (!ev.partialSaved && !ev.restoredUserText && !options?.skipPersistUserMessage) {
+              const liveGroup = this.kernel.getRoom(groupRoom.id);
+              if (liveGroup && !liveGroup.archived && !liveGroup.deletedAt) {
+                // keepUserOnAbort (mid-flight steer): mirror user message into group timeline
+                const uRes = this.kernel.recordRoomMessage(groupRoom.id, {
+                  role: "user",
+                  content: userText,
+                  attachments: options?.attachments,
+                  activePersonaId: targetPersona.id,
+                  meta: { kind: "normal", mirroredFromDirectRoomId: directRoom.id },
+                });
+                mirroredUserMsg = uRes.message;
+                onEvent?.({
+                  type: "aborted",
+                  roomId: groupRoom.id,
+                  partialSaved: false,
+                  room: uRes.room,
+                });
+                return;
+              }
+            }
+            const latestGroup = this.kernel.getRoom(groupRoom.id) || groupRoom;
+            onEvent?.({
+              type: "aborted",
+              roomId: groupRoom.id,
+              partialSaved: false,
+              ...(ev.restoredUserText ? { restoredUserText: ev.restoredUserText } : {}),
+              ...(ev.restoredAttachments ? { restoredAttachments: ev.restoredAttachments } : {}),
+              room: latestGroup,
+            });
+            return;
+          }
+          onEvent?.(ev);
+        },
+        {
+          groupContextId: groupRoom.id,
+          attachments: options?.attachments,
+          signal: turnSignal,
+          locale: options?.locale,
+          disabledContextPlugins: options?.disabledContextPlugins,
+          skipPersistUserMessage: options?.skipPersistUserMessage,
+          steerContinuation: options?.steerContinuation,
+          llmOverride: effectiveLlmOverride,
+          initialAuthPreset: options?.initialAuthPreset,
+          preserveRestoreOnAbort: true,
+        },
+      );
+
+      const finalGroup = this.kernel.getRoom(groupRoom.id) || groupRoom;
+      return {
+        ...directResult,
+        userMessage: mirroredUserMsg || directResult.userMessage,
+        assistantMessage: mirroredAsstMsg || directResult.assistantMessage,
+        rollover: { triggered: false },
+        room: finalGroup,
+      };
+    } finally {
+      this.delegatedDirectRoomByGroupRoom.delete(groupRoom.id);
     }
   }
 
@@ -5020,7 +5315,14 @@ export class ChatSopEngine {
     groupId: string,
     topic: string,
     onEvent?: (event: GroupReviewStreamEvent) => void,
-    options?: { memberPersonaIds?: string[]; signal?: AbortSignal; locale?: AppLocale },
+    options?: {
+      memberPersonaIds?: string[];
+      memberFocusById?: Record<string, string>;
+      leadPersonaId?: string;
+      skipTopicMessage?: boolean;
+      signal?: AbortSignal;
+      locale?: AppLocale;
+    },
   ): Promise<GroupReviewResult> {
     const turnLocale = resolveTurnLocale(topic, options?.locale);
     const isZhTurn = turnLocale === "zh-CN";
@@ -5080,26 +5382,42 @@ export class ChatSopEngine {
         };
       }
 
-      const { topicMessage } = this.kernel.recordGroupReviewTopic(
-        groupId,
-        topic,
-        reviewId,
-        sopActivation,
-        reviewModelInfo,
-      );
+      const topicMessage: ChatMessage = options?.skipTopicMessage
+        ? {
+            id: `review_topic_virtual_${reviewId}`,
+            segmentId: group.activeSegmentId || "seg_001",
+            role: "user",
+            content: topic,
+            createdAt: new Date().toISOString(),
+            estimatedTokens: 0,
+            meta: { kind: "group_review_topic", reviewId, sopActivation },
+          }
+        : this.kernel.recordGroupReviewTopic(
+            groupId,
+            topic,
+            reviewId,
+            sopActivation,
+            reviewModelInfo,
+          ).topicMessage;
 
       onEvent?.({
         type: "review_started",
         reviewId,
         topicMessage,
-        members: selectedMembers.map((p) => ({
-          personaId: p.id,
-          name: p.name,
-          avatar: p.avatar,
-          role: p.role,
-        })),
+        members: selectedMembers.map((p) => {
+          const focus = options?.memberFocusById?.[p.id]?.trim();
+          return {
+            personaId: p.id,
+            name: p.name,
+            avatar: p.avatar,
+            role: p.role,
+            ...(focus ? { focus } : {}),
+          };
+        }),
         sopActivation,
       });
+
+      const participatingNames = selectedMembers.map((m) => m.name);
 
       const runOneMember = async (persona: Persona): Promise<ChatMessage | null> => {
         if (turnSignal.aborted) return null;
@@ -5113,10 +5431,19 @@ export class ChatSopEngine {
           personaRole: persona.role,
         });
 
+        const memberFocus = options?.memberFocusById?.[persona.id]?.trim();
+        const effectiveMemberPrompt = memberFocus
+          ? isZhTurn
+            ? `【本轮专属审阅焦点】${memberFocus}\n\n【总议题】${topic}`
+            : `[Your Assigned Focus] ${memberFocus}\n\n[Topic] ${topic}`
+          : topic;
+
         const ctx = this.kernel.buildMemberReviewContext(groupId, persona.id, {
           sopActivation,
           sopPromptBlock,
           locale: turnLocale,
+          focus: memberFocus,
+          participatingNames,
         });
 
         let text = "";
@@ -5145,7 +5472,7 @@ export class ChatSopEngine {
                   ].join("\n")
                 : "",
               isZhTurn ? "=== 本次群会审评审议题 ===" : "=== Group Cross-Review Topic ===",
-              topic,
+              effectiveMemberPrompt,
             ].join("\n");
 
             const reviewOpts: AgyCliRunOptions = {
@@ -5281,7 +5608,7 @@ export class ChatSopEngine {
             turnSignal.addEventListener("abort", onMemberAbort, { once: true });
             try {
               if (!turnSignal.aborted) {
-                await agent.prompt(topic);
+                await agent.prompt(effectiveMemberPrompt);
               }
             } finally {
               turnSignal.removeEventListener("abort", onMemberAbort);
@@ -5384,7 +5711,8 @@ export class ChatSopEngine {
           aborted: true,
         };
       }
-      const updatedGroup = this.kernel.finishGroupReview(groupId, topic);
+
+      let updatedGroup = this.kernel.finishGroupReview(groupId, topic);
 
       if (turnSignal.aborted) {
         onEvent?.({
@@ -5404,12 +5732,111 @@ export class ChatSopEngine {
         };
       }
 
+      // Main-line Lead Synthesis: return to the sticky/main-line partner to report consolidated conclusions
+      let leadSummaryMessage: ChatMessage | undefined;
+      const leadPersona = options?.leadPersonaId
+        ? updatedGroup.personas.find((p) => p.id === options.leadPersonaId)
+        : undefined;
+      if (leadPersona && opinions.length > 0 && !turnSignal.aborted) {
+        onEvent?.({
+          type: "review_lead_start",
+          reviewId,
+          personaId: leadPersona.id,
+          personaName: leadPersona.name,
+          personaAvatar: leadPersona.avatar,
+          personaRole: leadPersona.role,
+        });
+
+        const opinionLines = opinions.map((op) => {
+          const roleLabel = op.meta?.personaRole ? `（${op.meta.personaRole}）` : "";
+          const focus = op.personaId ? options?.memberFocusById?.[op.personaId] : undefined;
+          const focusLabel = focus ? `[视角: ${focus}] ` : "";
+          return `- ${op.personaName || "成员"}${roleLabel}：${focusLabel}${op.content.trim()}`;
+        });
+        const synthPrompt = isZhTurn
+          ? [
+              `你刚才围绕「${topic}」拉起群内成员从各自专业视角完成了一轮讨论，以下是大家的独立意见：`,
+              ...opinionLines,
+              "",
+              "请你作为用户的单线主控回到主线汇报：用自然、通俗、简洁的语言汇总各方的核心共识、关键风险/冲突点，以及最建议用户先拍板或动手的下一步（不必逐字复述卡片，不要输出 ```tedcub-review 或 ```tedcub-squad 代码块）。",
+            ].join("\n")
+          : [
+              `The team just completed their focused discussion on "${topic}". Here are their independent inputs:`,
+              ...opinionLines,
+              "",
+              "As the user's main-line coordinator, wrap up concisely in plain language: synthesize key consensus, conflicts/risks, and recommended next decisions/actions without repeating cards verbatim or emitting any ```tedcub-review / ```tedcub-squad block.",
+            ].join("\n");
+
+        let leadErr: string | undefined;
+        try {
+          const leadRes = await this.sendGroupMemberTurnViaDirectRoom({
+            groupRoom: updatedGroup,
+            targetPersona: leadPersona,
+            userText: synthPrompt,
+            turnSignal,
+            onEvent: (ev) => {
+              if (ev.type === "delta") {
+                onEvent?.({
+                  type: "review_lead_delta",
+                  reviewId,
+                  personaId: leadPersona.id,
+                  text: ev.text,
+                });
+              }
+            },
+            options: {
+              locale: turnLocale,
+              skipPersistUserMessage: true,
+              disabledContextPlugins: ["squad-dispatch"],
+            },
+          });
+          if (!leadRes.aborted) {
+            leadSummaryMessage = leadRes.assistantMessage;
+            updatedGroup =
+              this.kernel.updateRoom(groupId, { activePersonaId: leadPersona.id }) ||
+              leadRes.room ||
+              updatedGroup;
+          }
+        } catch (err) {
+          leadErr = (err as Error).message || "主控汇总失败";
+        }
+
+        onEvent?.({
+          type: "review_lead_done",
+          reviewId,
+          personaId: leadPersona.id,
+          message: leadSummaryMessage,
+          error: leadErr,
+        });
+
+        if (turnSignal.aborted || !this.isRoomStillEligibleForTurn(groupId, reviewStartedAt)) {
+          const latestGroup = this.kernel.getRoom(groupId) || updatedGroup;
+          onEvent?.({
+            type: "review_aborted",
+            reviewId,
+            room: latestGroup,
+            topicMessage,
+            opinions,
+          });
+          return {
+            reviewId,
+            room: latestGroup,
+            topicMessage,
+            opinions,
+            leadSummaryMessage,
+            sopActivation,
+            aborted: true,
+          };
+        }
+      }
+
       onEvent?.({
         type: "review_done",
         reviewId,
         room: updatedGroup,
         topicMessage,
         opinions,
+        ...(leadSummaryMessage ? { leadSummaryMessage } : {}),
       });
 
       return {
@@ -5417,6 +5844,7 @@ export class ChatSopEngine {
         room: updatedGroup,
         topicMessage,
         opinions,
+        ...(leadSummaryMessage ? { leadSummaryMessage } : {}),
         sopActivation,
       };
     } finally {

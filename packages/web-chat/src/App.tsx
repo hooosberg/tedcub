@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { AlertTriangle, RotateCcw } from "lucide-react";
+import { AlertTriangle, RotateCcw, Users } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import {
   api,
@@ -32,6 +32,7 @@ import { ContactsSidebar } from "./components/ContactsSidebar";
 import { DraftStage } from "./components/DraftStage";
 import type { LiveReviewState } from "./components/GroupReviewStage";
 import { HistorySearchDialog } from "./components/HistorySearchDialog";
+import { PersonaAvatar } from "./components/PersonaAvatar";
 import { PersonaProfileModal } from "./components/PersonaProfileModal";
 import { ResizableDivider } from "./components/ResizableDivider";
 import {
@@ -42,6 +43,7 @@ import {
 import { RoomAuthModal } from "./components/RoomAuthModal";
 import { SettingsWindow, type SettingsTabId } from "./components/SettingsWindow";
 import { Sidebar } from "./components/Sidebar";
+import { shellBridge, type AppUpdateState } from "./shell-bridge";
 import { SummaryBatonDialog } from "./components/SummaryBatonDialog";
 import type { LiveTaskPlanState } from "./components/TaskPlanTray";
 import {
@@ -68,6 +70,7 @@ import {
   connectSquadBackendSync,
   createSquadBoardTab,
   executeShallowSquadDispatch,
+  extractGroupReviewFromMessage,
   extractSquadPlanFromMessage,
   findLatestSquadRecordForRoom,
   getActiveSquadGroupForRoom,
@@ -75,12 +78,17 @@ import {
   getPausedSquadRecordForRoom,
   getSquadDispatchRecord,
   getSquadLiveFlow,
+  hasGroupActiveWorkflow,
   isAutoConjuredHostPersona,
   isEphemeralSquadPersona,
   isShortExecuteConfirmation,
   pauseSquadFlowForSteer,
   recordSquadFollowUpForGroup,
+  resolveExplicitMentionInGroupClient,
+  resolveGroupDefaultSpeakerClient,
   resolveGroupLeadPersonaClient,
+  resolveGroupReviewTargets,
+  resolveSquadWorkflowTargetGroup,
   resumeSquadFlow,
   SQUAD_BOARD_PLUGIN_ID,
   SQUAD_BOARD_TAB_ID,
@@ -389,6 +397,7 @@ export default function App() {
   const [settingsSubTabs, setSettingsSubTabs] = useState<SettingsSubTabState>(
     initialWorkspace?.settings.subTabs ?? DEFAULT_SETTINGS_SUB_TABS,
   );
+  const [appUpdateState, setAppUpdateState] = useState<AppUpdateState | null>(null);
   const [showSearch, setShowSearch] = useState<boolean>(
     Boolean(initialWorkspace?.stage.kind === "room" && initialWorkspace.overlays.historySearch),
   );
@@ -421,6 +430,13 @@ export default function App() {
     onDone?: () => void;
   } | null>(null);
   const [batchDeletingRooms, setBatchDeletingRooms] = useState<boolean>(false);
+  const [confirmBatchCreateGroup, setConfirmBatchCreateGroup] = useState<{
+    rooms: VirtualRoom[];
+    personas: Persona[];
+    onDone?: () => void;
+  } | null>(null);
+  const [batchGroupNameDraft, setBatchGroupNameDraft] = useState<string>("");
+  const [batchCreatingGroup, setBatchCreatingGroup] = useState<boolean>(false);
   const [confirmBatchCleanContacts, setConfirmBatchCleanContacts] = useState<{
     rooms: VirtualRoom[];
     personas: Persona[];
@@ -1841,6 +1857,26 @@ export default function App() {
     };
   }, [openSettingsWindow]);
 
+  // Sync software update state globally (for bottom-left Settings dot & About tab badge)
+  useEffect(() => {
+    let active = true;
+    shellBridge
+      .getUpdateState?.()
+      .then((st) => {
+        if (active && st) setAppUpdateState(st);
+      })
+      .catch(() => {});
+    const onUpdateState = (ev: Event) => {
+      const detail = (ev as CustomEvent<AppUpdateState>).detail;
+      if (detail) setAppUpdateState(detail);
+    };
+    window.addEventListener("tedcub:update-state", onUpdateState);
+    return () => {
+      active = false;
+      window.removeEventListener("tedcub:update-state", onUpdateState);
+    };
+  }, []);
+
   const handleResolveApproval = useCallback(
     async (requestId: string, decision: ApprovalDecision) => {
       try {
@@ -2276,6 +2312,7 @@ export default function App() {
                     name: m.name,
                     avatar: m.avatar,
                     role: m.role,
+                    ...(m.focus ? { focus: m.focus } : {}),
                     status: "waiting",
                     text: "",
                   })),
@@ -2326,6 +2363,55 @@ export default function App() {
                               }
                             : m,
                         ),
+                      }
+                    : prev,
+                );
+              },
+              onReviewLeadStart: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        leadSummary: {
+                          personaId: ev.personaId,
+                          name: ev.personaName,
+                          avatar: ev.personaAvatar,
+                          role: ev.personaRole,
+                          status: "streaming",
+                          text: "",
+                        },
+                      }
+                    : prev,
+                );
+              },
+              onReviewLeadDelta: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev?.leadSummary
+                    ? {
+                        ...prev,
+                        leadSummary: {
+                          ...prev.leadSummary,
+                          status: "streaming",
+                          text: prev.leadSummary.text + ev.text,
+                        },
+                      }
+                    : prev,
+                );
+              },
+              onReviewLeadDone: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                setLiveReview((prev) =>
+                  prev?.leadSummary
+                    ? {
+                        ...prev,
+                        leadSummary: {
+                          ...prev.leadSummary,
+                          status: ev.error ? "error" : "done",
+                          text: ev.message?.content || prev.leadSummary.text,
+                          ...(ev.error ? { error: ev.error } : {}),
+                        },
                       }
                     : prev,
                 );
@@ -2432,6 +2518,24 @@ export default function App() {
                 clearStopFallbackTimer();
                 clearLiveRoomTurnStatus(res.room.id);
                 invalidateRoomMessagesCache(res.room.id);
+        if (res.room.kind === "group" && res.assistantMessage?.personaId) {
+          const replyPid = res.assistantMessage.personaId;
+          for (const r of roomsRef.current) {
+            if (
+              r.kind === "direct" &&
+              (r.primaryPersonaId === replyPid || r.personas[0]?.id === replyPid)
+            ) {
+              invalidateRoomMessagesCache(r.id);
+            }
+          }
+          void api
+            .listRooms()
+            .then((listed) => {
+              setRooms(listed.rooms);
+              setPersonas(listed.personas);
+            })
+            .catch(() => {});
+        }
                 finalizeLiveTaskPlan(targetRoomId, "completing", res.plan);
                 setRooms((prev) =>
                   prev.some((r) => r.id === res.room.id)
@@ -2789,6 +2893,7 @@ export default function App() {
         Boolean(confirmRewind) ||
         Boolean(confirmDissolveGroup) ||
         Boolean(confirmBatchDeleteRooms) ||
+        Boolean(confirmBatchCreateGroup) ||
         Boolean(confirmBatchCleanContacts)
       ) {
         return;
@@ -2810,11 +2915,21 @@ export default function App() {
     confirmRewind,
     confirmDissolveGroup,
     confirmBatchDeleteRooms,
+    confirmBatchCreateGroup,
     confirmBatchCleanContacts,
     handleStopGeneration,
   ]);
 
-  const runParallelGroupReview = async (groupRoom: VirtualRoom, topic: string) => {
+  const runParallelGroupReview = async (
+    groupRoom: VirtualRoom,
+    topic: string,
+    reviewOptions?: {
+      memberPersonaIds?: string[];
+      memberFocusById?: Record<string, string>;
+      leadPersonaId?: string;
+      skipTopicMessage?: boolean;
+    },
+  ) => {
     const streamController = new AbortController();
     const clientRunId = createClientRunId();
     let currentRunId = clientRunId;
@@ -2841,17 +2956,25 @@ export default function App() {
       delete copy[groupRoom.id];
       return copy;
     });
+    const initialMembers =
+      reviewOptions?.memberPersonaIds && reviewOptions.memberPersonaIds.length > 0
+        ? groupRoom.personas.filter((p) => reviewOptions.memberPersonaIds!.includes(p.id))
+        : groupRoom.personas;
     setLiveReview({
       reviewId: `pending_${Date.now()}`,
       topic,
-      members: groupRoom.personas.map((p) => ({
-        personaId: p.id,
-        name: p.name,
-        avatar: p.avatar,
-        role: p.role,
-        status: "waiting",
-        text: "",
-      })),
+      members: initialMembers.map((p) => {
+        const focus = reviewOptions?.memberFocusById?.[p.id];
+        return {
+          personaId: p.id,
+          name: p.name,
+          avatar: p.avatar,
+          role: p.role,
+          ...(focus ? { focus } : {}),
+          status: "waiting",
+          text: "",
+        };
+      }),
     });
 
     const isDetached = () => detachedStreamsRef.current.has(streamController);
@@ -2878,6 +3001,7 @@ export default function App() {
                 name: m.name,
                 avatar: m.avatar,
                 role: m.role,
+                ...(m.focus ? { focus: m.focus } : {}),
                 status: "waiting",
                 text: "",
               })),
@@ -2932,6 +3056,55 @@ export default function App() {
                 : prev,
             );
           },
+          onLeadStart: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    leadSummary: {
+                      personaId: ev.personaId,
+                      name: ev.personaName,
+                      avatar: ev.personaAvatar,
+                      role: ev.personaRole,
+                      status: "streaming",
+                      text: "",
+                    },
+                  }
+                : prev,
+            );
+          },
+          onLeadDelta: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev?.leadSummary
+                ? {
+                    ...prev,
+                    leadSummary: {
+                      ...prev.leadSummary,
+                      status: "streaming",
+                      text: prev.leadSummary.text + ev.text,
+                    },
+                  }
+                : prev,
+            );
+          },
+          onLeadDone: (ev) => {
+            if (isDetached()) return;
+            setLiveReview((prev) =>
+              prev?.leadSummary
+                ? {
+                    ...prev,
+                    leadSummary: {
+                      ...prev.leadSummary,
+                      status: ev.error ? "error" : "done",
+                      text: ev.message?.content || prev.leadSummary.text,
+                      ...(ev.error ? { error: ev.error } : {}),
+                    },
+                  }
+                : prev,
+            );
+          },
           onAborted: async (ev) => {
             if (isDetached()) return;
             clearStopFallbackTimer();
@@ -2959,10 +3132,15 @@ export default function App() {
             setLiveReview(null);
           },
         },
-        undefined,
+        reviewOptions?.memberPersonaIds,
         streamController.signal,
         clientRunId,
         language,
+        {
+          memberFocusById: reviewOptions?.memberFocusById,
+          leadPersonaId: reviewOptions?.leadPersonaId,
+          skipTopicMessage: reviewOptions?.skipTopicMessage,
+        },
       );
     } catch (err) {
       if (!streamController.signal.aborted && !isDetached()) {
@@ -3212,27 +3390,98 @@ export default function App() {
       }
     }
 
-    // In squad-orchestrated groups (including paused groups!), when user speaks without `@mention`:
-    // 1. Sync appended follow-up into `room.squadState` so backend Lead sees authoritative Task Map.
-    // 2. Route directly to the group's real Lead persona (NEVER conjuring a phantom "群主持人").
+    // `@所有人` / `@全体` / `@all` inside a group:
+    // - When squad-board is enabled and a real main-line coordinator exists in a >=2-member group,
+    //   route FIRST to the main-line partner so AI decides: direct answer vs focused parallel
+    //   discussion (`tedcub-review` + lead report) vs Task Map pipeline (`tedcub-squad`).
+    // - Otherwise fall back to direct parallel review (still returning to lead if available).
+    const reviewMentionRe = /@(?:所有人|全体|all)(?=\s|$|[，。！？,.!?:：])/i;
     let explicitLeadPersonaId: string | undefined;
-    if (!isDraftTurn && effectiveTargetRoom && isGroup) {
-      const hasExplicitMention = effectiveTargetRoom.personas.some(
-        (p) => p.name && text.includes(`@${p.name}`),
+    let shouldAutoHostGroup = false;
+    let coordinatedBroadcastLeadId: string | undefined;
+
+    if (!isDraftTurn && effectiveTargetRoom && isGroup && reviewMentionRe.test(text)) {
+      const baseTopic = text
+        .replace(/@(?:所有人|全体|all)(?:\s|[，。！？,.!?:：])*/gi, "")
+        .trim();
+      const attSummary = outgoingAttachments
+        ? outgoingAttachments
+            .map((a) =>
+              a.textExcerpt?.trim()
+                ? `[附件 ${a.name}]\n${a.textExcerpt.trim().slice(0, 1200)}`
+                : `[附件 ${a.name}]`,
+            )
+            .join("\n")
+        : "";
+      const cleanedTopic = [baseTopic, attSummary].filter(Boolean).join("\n\n").trim();
+      if (!cleanedTopic) {
+        appendSystemNotice("请在 @所有人 后输入需要大家讨论或协同处理的事情", effectiveTargetRoom.id);
+        return;
+      }
+
+      const pausedForThisGroup =
+        pausedSquadRecord?.groupRoomId === effectiveTargetRoom.id
+          ? pausedSquadRecord
+          : getPausedSquadRecordForRoom(effectiveTargetRoom.id);
+      const defaultTarget = resolveGroupDefaultSpeakerClient(effectiveTargetRoom, {
+        hasPausedRecord: pausedForThisGroup?.groupRoomId === effectiveTargetRoom.id,
+        liveLeadPersonaId: pausedForThisGroup?.leadPersonaId,
+      });
+      const candidateLead =
+        defaultTarget.persona &&
+        !isEphemeralSquadPersona(defaultTarget.persona) &&
+        !isAutoConjuredHostPersona(defaultTarget.persona)
+          ? defaultTarget.persona
+          : resolveGroupLeadPersonaClient(effectiveTargetRoom, pausedForThisGroup?.leadPersonaId);
+
+      if (
+        uiPlugins["squad-board"] &&
+        candidateLead &&
+        !isAutoConjuredHostPersona(candidateLead) &&
+        effectiveTargetRoom.personas.length >= 2
+      ) {
+        explicitLeadPersonaId = candidateLead.id;
+        coordinatedBroadcastLeadId = candidateLead.id;
+      } else {
+        await runParallelGroupReview(effectiveTargetRoom, cleanedTopic, {
+          ...(candidateLead && !isAutoConjuredHostPersona(candidateLead)
+            ? { leadPersonaId: candidateLead.id }
+            : {}),
+        });
+        return;
+      }
+    }
+
+    // Group routing:
+    // - Explicit `@Member` routes to that member (via their direct room) and updates sticky `activePersonaId`.
+    // - Without `@`: active/paused pipeline coordinates via Lead; otherwise sticks to `activePersonaId`
+    //   so subsequent messages keep talking to the last `@`-mentioned member without burning all-member tokens.
+    if (!isDraftTurn && effectiveTargetRoom && isGroup && !coordinatedBroadcastLeadId) {
+      const mentionedMember = resolveExplicitMentionInGroupClient(
+        effectiveTargetRoom,
+        text,
+        rooms,
       );
-      if (!hasExplicitMention) {
+      if (mentionedMember) {
+        if (steerContinuation && mentionedMember.id !== effectiveTargetRoom.activePersonaId) {
+          steerContinuation = false;
+        }
+      } else {
         const pausedForThisGroup =
           pausedSquadRecord?.groupRoomId === effectiveTargetRoom.id
             ? pausedSquadRecord
             : getPausedSquadRecordForRoom(effectiveTargetRoom.id);
-        const resolvedLead = resolveGroupLeadPersonaClient(
-          effectiveTargetRoom,
-          pausedForThisGroup?.leadPersonaId,
-        );
-        if (resolvedLead && !isAutoConjuredHostPersona(resolvedLead)) {
-          explicitLeadPersonaId = resolvedLead.id;
+        const defaultTarget = resolveGroupDefaultSpeakerClient(effectiveTargetRoom, {
+          hasPausedRecord: pausedForThisGroup?.groupRoomId === effectiveTargetRoom.id,
+          liveLeadPersonaId: pausedForThisGroup?.leadPersonaId,
+        });
+        if (defaultTarget.persona) {
+          explicitLeadPersonaId = defaultTarget.persona.id;
+        } else if (defaultTarget.shouldAutoHost) {
+          shouldAutoHostGroup = true;
         }
         if (
+          defaultTarget.isPipelineCoordinated &&
           !steerContinuation &&
           (pausedForThisGroup?.groupRoomId === effectiveTargetRoom.id ||
             Boolean(effectiveTargetRoom.squadState))
@@ -3255,31 +3504,6 @@ export default function App() {
     if (!uiPlugins["persona-mention"]) disabledContextPlugins.push("persona-mention-summary");
     if (!uiPlugins["squad-board"]) disabledContextPlugins.push("squad-dispatch");
     if (!uiPlugins.scheduler) disabledContextPlugins.push("scheduler");
-
-    // `@所有人` / `@全体` / `@all` inside a group triggers parallel cross-review directly in the unified stream!
-    // Note: JS `\b` does NOT match after Chinese characters (\W), so we match explicit boundary lookahead.
-    const reviewMentionRe = /@(?:所有人|全体|all)(?=\s|$|[，。！？,.!?:：])/i;
-    if (!isDraftTurn && effectiveTargetRoom && isGroup && reviewMentionRe.test(text)) {
-      const baseTopic = text
-        .replace(/@(?:所有人|全体|all)(?:\s|[，。！？,.!?:：])*/gi, "")
-        .trim();
-      const attSummary = outgoingAttachments
-        ? outgoingAttachments
-            .map((a) =>
-              a.textExcerpt?.trim()
-                ? `[附件 ${a.name}]\n${a.textExcerpt.trim().slice(0, 1200)}`
-                : `[附件 ${a.name}]`,
-            )
-            .join("\n")
-        : "";
-      const cleanedTopic = [baseTopic, attSummary].filter(Boolean).join("\n\n").trim();
-      if (!cleanedTopic) {
-        appendSystemNotice("请在 @所有人 后输入需要大家交叉审核的议题", effectiveTargetRoom.id);
-        return;
-      }
-      await runParallelGroupReview(effectiveTargetRoom, cleanedTopic);
-      return;
-    }
 
     // If user was viewing an older segment, snap back to active segment cleanly
     if (
@@ -3385,6 +3609,15 @@ export default function App() {
         plan: SquadPlanSpec;
         recordKey: string;
         room: VirtualRoom;
+      } | null;
+    } = { current: null };
+    const pendingAutoReviewRef: {
+      current: {
+        groupRoom: VirtualRoom;
+        topic: string;
+        memberPersonaIds: string[];
+        memberFocusById: Record<string, string>;
+        leadPersonaId?: string;
       } | null;
     } = { current: null };
 
@@ -3566,6 +3799,24 @@ export default function App() {
           clearLiveRoomTurnStatus(res.room.id);
         }
         invalidateRoomMessagesCache(res.room.id);
+        if (res.room.kind === "group" && res.assistantMessage?.personaId) {
+          const replyPid = res.assistantMessage.personaId;
+          for (const r of roomsRef.current) {
+            if (
+              r.kind === "direct" &&
+              (r.primaryPersonaId === replyPid || r.personas[0]?.id === replyPid)
+            ) {
+              invalidateRoomMessagesCache(r.id);
+            }
+          }
+          void api
+            .listRooms()
+            .then((listed) => {
+              setRooms(listed.rooms);
+              setPersonas(listed.personas);
+            })
+            .catch(() => {});
+        }
 
         setRooms((prev) => {
           const exists = prev.some((r) => r.id === res.room.id);
@@ -3616,14 +3867,14 @@ export default function App() {
           .then((t) => setTrails(t.trails))
           .catch(() => {});
 
-        // If Lead emitted a merge replan with explicit `autoExecute: true` inside an existing group,
-        // schedule seamless auto-execution right after this turn's `finally` releases `sending`.
+        // If Lead emitted a Task Map plan with `autoExecute: true` (either fresh manual-group dispatch
+        // or merge replan), OR emitted a focused `tedcub-review` discussion plan, schedule seamless
+        // execution right after `finally` releases `sending`.
         if (uiPlugins["squad-board"] && isGroup && res.assistantMessage?.content) {
           const parsedAuto = extractSquadPlanFromMessage(res.assistantMessage.content, language);
           const autoKey = `${res.room.id}:${res.assistantMessage.id}`;
           if (
             parsedAuto.plan &&
-            parsedAuto.plan.mode === "merge" &&
             parsedAuto.plan.autoExecute &&
             !getSquadDispatchRecord(autoKey)
           ) {
@@ -3632,6 +3883,30 @@ export default function App() {
               recordKey: autoKey,
               room: res.room,
             };
+          } else {
+            const parsedReview = extractGroupReviewFromMessage(
+              res.assistantMessage.content,
+              language,
+            );
+            if (parsedReview.reviewPlan) {
+              const leadIdForReview =
+                coordinatedBroadcastLeadId ||
+                explicitLeadPersonaId ||
+                res.assistantMessage.personaId ||
+                res.room.activePersonaId;
+              const targets = resolveGroupReviewTargets(
+                res.room,
+                parsedReview.reviewPlan,
+                leadIdForReview,
+              );
+              pendingAutoReviewRef.current = {
+                groupRoom: res.room,
+                topic: parsedReview.reviewPlan.topic,
+                memberPersonaIds: targets.memberPersonaIds,
+                memberFocusById: targets.memberFocusById,
+                leadPersonaId: leadIdForReview,
+              };
+            }
           }
         }
       },
@@ -3692,7 +3967,7 @@ export default function App() {
         await api.sendMessageStream(effectiveTargetRoom.id, displayContent, handlers, {
           personaId: explicitLeadPersonaId,
           attachments: outgoingAttachments,
-          autoHostIfUnspecified: isGroup && !explicitLeadPersonaId,
+          autoHostIfUnspecified: shouldAutoHostGroup,
           steerContinuation,
           signal: streamController.signal,
           locale: language,
@@ -3816,6 +4091,17 @@ export default function App() {
               toRun.plan.removeMembers,
               toRun.room,
             );
+          }, 0);
+        } else if (pendingAutoReviewRef.current) {
+          const toReview = pendingAutoReviewRef.current;
+          pendingAutoReviewRef.current = null;
+          window.setTimeout(() => {
+            void runParallelGroupReview(toReview.groupRoom, toReview.topic, {
+              memberPersonaIds: toReview.memberPersonaIds,
+              memberFocusById: toReview.memberFocusById,
+              leadPersonaId: toReview.leadPersonaId,
+              skipTopicMessage: true,
+            });
           }, 0);
         }
       }
@@ -4010,6 +4296,45 @@ export default function App() {
     }
   };
 
+  const handleConfirmBatchCreateGroup = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!confirmBatchCreateGroup || batchCreatingGroup) return;
+    const { personas: targetPersonas, onDone } = confirmBatchCreateGroup;
+    const personaIds = Array.from(new Set(targetPersonas.map((p) => p.id).filter(Boolean)));
+    if (personaIds.length === 0) {
+      setConfirmBatchCreateGroup(null);
+      return;
+    }
+    setBatchCreatingGroup(true);
+    try {
+      const created = await api.createGroup({
+        name: batchGroupNameDraft.trim() || undefined,
+        personaIds,
+      });
+      setRooms(created.rooms);
+      if ((sending || reviewRunning) && created.room.id !== activeRoomId) {
+        detachForegroundTurnToBackground();
+      }
+      clearUnreadRoomStatus(created.room.id);
+      setDraftMode(false);
+      setDraftNotices([]);
+      setActiveRoomId(created.room.id);
+      loadComposerDraftForKey(created.room.id);
+      setMobileSidebarOpen(false);
+      setConfirmBatchCreateGroup(null);
+      setBatchGroupNameDraft("");
+      onDone?.();
+    } catch (err) {
+      appendSystemNotice(
+        language === "en"
+          ? `Failed to create group: ${(err as Error).message}`
+          : `建群失败：${(err as Error).message}`,
+      );
+    } finally {
+      setBatchCreatingGroup(false);
+    }
+  };
+
   const handleConfirmBatchCleanContacts = async () => {
     if (!confirmBatchCleanContacts || batchCleaningContacts) return;
     const { rooms: targetRooms, personas: targetPersonas, onDone } = confirmBatchCleanContacts;
@@ -4164,6 +4489,17 @@ export default function App() {
       setRooms(res.rooms);
       setPersonas(res.personas);
       invalidateRoomMessagesCache(group.id);
+      for (const rid of res.releasedRoomIds || []) {
+        invalidateRoomMessagesCache(rid);
+      }
+      for (const m of group.personas) {
+        const direct = res.rooms.find(
+          (r) =>
+            r.kind === "direct" &&
+            (r.primaryPersonaId === m.id || r.personas[0]?.id === m.id),
+        );
+        if (direct) invalidateRoomMessagesCache(direct.id);
+      }
       clearLastRewindForRoom(group.id);
       clearUnreadRoomStatus(group.id);
       clearLiveRoomTurnStatus(group.id);
@@ -4248,11 +4584,38 @@ export default function App() {
     }
   };
 
-  // Keep unified Chat Info & Task Map tab titles/subtitles synced with active room & language
+  const workflowTargetGroup = useMemo(() => {
+    if (!uiPlugins["squad-board"] || !selectedRoom || draftMode) return null;
+    const latestRec = findLatestSquadRecordForRoom(selectedRoom.id);
+    return resolveSquadWorkflowTargetGroup(selectedRoom, rooms, {
+      preferredGroupRoomId: preferredSquadGroupId,
+      latestRecordForActiveRoom: latestRec,
+      liveSquadFlowsByGroup,
+    });
+  }, [uiPlugins, selectedRoom, draftMode, rooms, preferredSquadGroupId, liveSquadFlowsByGroup]);
+
+  const hasActiveWorkflowForSelectedRoom = useMemo(() => {
+    if (!uiPlugins["squad-board"] || !workflowTargetGroup) return false;
+    const latestRec = findLatestSquadRecordForRoom(workflowTargetGroup.id);
+    const liveFlow = liveSquadFlowsByGroup[workflowTargetGroup.id] || null;
+    return hasGroupActiveWorkflow(workflowTargetGroup, latestRec, liveFlow);
+  }, [uiPlugins, workflowTargetGroup, liveSquadFlowsByGroup]);
+
+  // Keep unified Chat Info & Task Map tab titles/subtitles synced with active room & language,
+  // and automatically hide the Task Map tab when the active chat has no AI-formed workflow.
   useEffect(() => {
     setRightPaneTabs((prev) => {
       let changed = false;
-      const next = prev.map((tab) => {
+      const filtered = hasActiveWorkflowForSelectedRoom
+        ? prev
+        : prev.filter((tab) => {
+            if (tab.id === SQUAD_BOARD_TAB_ID) {
+              changed = true;
+              return false;
+            }
+            return true;
+          });
+      const next = filtered.map((tab) => {
         if (tab.id === CHAT_INFO_TAB_ID) {
           const fresh = createChatInfoTab(selectedRoom, language);
           if (tab.title !== fresh.title || tab.subtitle !== fresh.subtitle) {
@@ -4260,7 +4623,7 @@ export default function App() {
             return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
           }
         } else if (tab.id === SQUAD_BOARD_TAB_ID) {
-          const fresh = createSquadBoardTab(selectedRoom, language);
+          const fresh = createSquadBoardTab(workflowTargetGroup || selectedRoom, language);
           if (tab.title !== fresh.title || tab.subtitle !== fresh.subtitle) {
             changed = true;
             return { ...tab, title: fresh.title, subtitle: fresh.subtitle };
@@ -4276,7 +4639,19 @@ export default function App() {
       });
       return changed ? next : prev;
     });
-  }, [selectedRoom, language]);
+  }, [
+    selectedRoom,
+    workflowTargetGroup,
+    hasActiveWorkflowForSelectedRoom,
+    language,
+  ]);
+
+  useEffect(() => {
+    if (!hasActiveWorkflowForSelectedRoom && activeRightTabId === SQUAD_BOARD_TAB_ID) {
+      const remaining = rightPaneTabs.filter((tab) => tab.id !== SQUAD_BOARD_TAB_ID);
+      setActiveRightTabId(remaining[0]?.id ?? null);
+    }
+  }, [hasActiveWorkflowForSelectedRoom, activeRightTabId, rightPaneTabs]);
 
   const handleOpenChatInfo = useCallback(() => {
     const tab = createChatInfoTab(selectedRoom, language);
@@ -5066,11 +5441,25 @@ export default function App() {
         subtitle: isEn ? "Members & chat settings" : "成员管理与会话设置",
       });
     }
-    if (uiPlugins["squad-board"] && selectedRoom) {
+    if (uiPlugins["squad-board"] && selectedRoom && hasActiveWorkflowForSelectedRoom) {
+      const targetLive = workflowTargetGroup
+        ? liveSquadFlowsByGroup[workflowTargetGroup.id]
+        : undefined;
+      const targetPhase = targetLive?.phase || workflowTargetGroup?.squadState?.phase;
       items.push({
         pluginId: SQUAD_BOARD_PLUGIN_ID,
         title: isEn ? "Task Map" : "任务脑图",
         subtitle: isEn ? "Main task & member progress" : "主任务与成员分工进度",
+        badge:
+          targetPhase === "dispatching" || targetPhase === "assembling" || targetPhase === "summarizing"
+            ? isEn
+              ? "Active"
+              : "推进中"
+            : targetPhase === "paused"
+              ? isEn
+                ? "Paused"
+                : "已暂停"
+              : undefined,
       });
     }
     if (uiPlugins.scheduler) {
@@ -5099,7 +5488,16 @@ export default function App() {
       });
     }
     return items;
-  }, [selectedRoom, uiPlugins, language, activeScheduleCount, iosSimStatus]);
+  }, [
+    selectedRoom,
+    uiPlugins,
+    hasActiveWorkflowForSelectedRoom,
+    workflowTargetGroup,
+    liveSquadFlowsByGroup,
+    language,
+    activeScheduleCount,
+    iosSimStatus,
+  ]);
 
   const handleToggleArtifactDrawer = useCallback(() => {
     if (rightPaneOpen) {
@@ -5589,6 +5987,15 @@ export default function App() {
     [],
   );
 
+  const handleRequestBatchCreateGroupStable = useCallback(
+    (targetRooms: VirtualRoom[], targetPersonas: Persona[], onDone?: () => void) => {
+      if (targetPersonas.length === 0) return;
+      setBatchGroupNameDraft("");
+      setConfirmBatchCreateGroup({ rooms: targetRooms, personas: targetPersonas, onDone });
+    },
+    [],
+  );
+
   const handleRequestBatchCleanContactsStable = useCallback(
     (payload: { rooms: VirtualRoom[]; personas: Persona[] }, onDone?: () => void) => {
       if (payload.rooms.length === 0 && payload.personas.length === 0) return;
@@ -5722,6 +6129,7 @@ export default function App() {
             schedulerActive={isPreviewOpen && isSchedulerOpen}
             activeScheduleCount={activeScheduleCount}
             health={health}
+            appUpdateState={appUpdateState}
             onSelectRail={handleSelectRailStable}
             onOpenScheduler={handleToggleSchedulerFromRailStable}
             onOpenSettings={handleOpenGeneralSettingsStable}
@@ -5744,6 +6152,12 @@ export default function App() {
                 activeTurnStartedAtByRoom={projectedLiveTurnStartedAt}
                 draftMode={draftMode}
                 health={health}
+                hasAppUpdate={
+                  appUpdateState?.status === "available" ||
+                  appUpdateState?.status === "downloading" ||
+                  appUpdateState?.status === "verifying" ||
+                  appUpdateState?.status === "installing"
+                }
                 showBrandAndSettings
                 onStartDraft={() => handleStartDraft()}
                 onSelectRoom={handleSelectRoom}
@@ -5753,6 +6167,7 @@ export default function App() {
                 onTogglePin={handleTogglePin}
                 onRequestDeleteRoom={(r) => setConfirmDeleteRoom(r)}
                 onRequestBatchDeleteRooms={handleRequestBatchDeleteRoomsStable}
+                onRequestBatchCreateGroup={handleRequestBatchCreateGroupStable}
                 onOpenSettings={() => {
                   setMobileSidebarOpen(false);
                   openSettingsWindow("general");
@@ -5811,6 +6226,7 @@ export default function App() {
                       onTogglePin={handleTogglePin}
                       onRequestDeleteRoom={handleRequestDeleteRoomStable}
                       onRequestBatchDeleteRooms={handleRequestBatchDeleteRoomsStable}
+                      onRequestBatchCreateGroup={handleRequestBatchCreateGroupStable}
                       onOpenSettings={handleOpenGeneralSettingsStable}
                     />
                   </div>
@@ -6053,6 +6469,10 @@ export default function App() {
                           <ChatInfoSheet
                             room={selectedRoom}
                             allPersonas={personas}
+                            allRooms={rooms}
+                            roomStatusMap={roomStatusMap}
+                            typingRoomIds={typingRoomIds}
+                            activeTurnStartedAtByRoom={projectedLiveTurnStartedAt}
                             focusNameRequestSeq={chatInfoFocusNameSeq}
                             onClose={() => handleCloseRightTab(CHAT_INFO_TAB_ID)}
                             onOpenPersonaProfile={(p) => setProfilePersona(p)}
@@ -6264,6 +6684,8 @@ export default function App() {
           // SopInspectorDrawer renders quiet inline feedback directly inside SettingsWindow
         }}
         onLoadTabData={handleLoadSettingsTabData}
+        appUpdateState={appUpdateState}
+        onAppUpdateStateChange={setAppUpdateState}
       />
 
       {/* History Search & Segment Bookmarks Dialog (Accessed via `...` -> 查找聊天记录) */}
@@ -6470,6 +6892,95 @@ export default function App() {
                     : "确认解散"}
               </button>
             </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Batch Create Group Confirmation Dialog */}
+      <Dialog.Root
+        open={Boolean(confirmBatchCreateGroup)}
+        onOpenChange={(v) => {
+          if (!v && !batchCreatingGroup) {
+            setConfirmBatchCreateGroup(null);
+            setBatchGroupNameDraft("");
+          }
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <form onSubmit={(e) => void handleConfirmBatchCreateGroup(e)}>
+              <div className="mb-3 flex items-center gap-2.5 text-slate-800">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100">
+                  <Users className="h-5 w-5" />
+                </span>
+                <Dialog.Title className="text-base font-semibold text-slate-900">
+                  {language === "en"
+                    ? `Create group with ${confirmBatchCreateGroup?.personas.length || 0} members?`
+                    : `确认创建 ${confirmBatchCreateGroup?.personas.length || 0} 人群聊？`}
+                </Dialog.Title>
+              </div>
+              <p className="mb-3 text-xs leading-relaxed text-slate-600">
+                {language === "en"
+                  ? "Selected partners will be grouped into a new chat room (zero broadcast in daily use, parallel review on demand)."
+                  : "将把所选搭档拉入同一个新群聊（平时零广播原位续聊，关键节点可随时发起群会审）。"}
+              </p>
+              {confirmBatchCreateGroup && confirmBatchCreateGroup.personas.length > 0 && (
+                <div className="mb-3 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 p-2.5">
+                  {confirmBatchCreateGroup.personas.map((p) => (
+                    <span
+                      key={p.id}
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-slate-200/80 bg-white px-2 py-1 text-[11.5px] font-medium text-slate-700"
+                    >
+                      <PersonaAvatar
+                        avatar={p.avatar}
+                        name={p.name}
+                        unknown={p.profileInitialized === false}
+                        className="h-4 w-4 rounded-sm"
+                        emojiClassName="text-[11px]"
+                      />
+                      <span className="truncate">{p.name}</span>
+                    </span>
+                  ))}
+                </div>
+              )}
+              <input
+                type="text"
+                value={batchGroupNameDraft}
+                onChange={(e) => setBatchGroupNameDraft(e.target.value)}
+                disabled={batchCreatingGroup}
+                placeholder={
+                  language === "en"
+                    ? "Group name (optional, auto-generated if empty)"
+                    : "群名称（可选，留空自动按成员名生成）"
+                }
+                className="mb-4 w-full rounded-xl border border-slate-200 px-3 py-2 text-xs text-slate-800 outline-none focus:border-slate-400 disabled:opacity-50"
+              />
+              <div className="flex justify-end gap-2">
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    disabled={batchCreatingGroup}
+                    className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {language === "en" ? "Cancel" : "取消"}
+                  </button>
+                </Dialog.Close>
+                <button
+                  type="submit"
+                  disabled={batchCreatingGroup}
+                  className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                >
+                  {batchCreatingGroup
+                    ? language === "en"
+                      ? "Creating…"
+                      : "创建中…"
+                    : language === "en"
+                      ? "Confirm"
+                      : "确认建群"}
+                </button>
+              </div>
+            </form>
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

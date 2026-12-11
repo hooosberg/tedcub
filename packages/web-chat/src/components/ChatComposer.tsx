@@ -207,6 +207,7 @@ export function ChatComposer({
   draftAuthPreset = null,
   pluginRegistry = defaultComposerPluginRegistry,
   enableMentions = true,
+  mentionStatusHint,
   autoFocus = false,
   minRows = 1,
   onChange,
@@ -240,6 +241,7 @@ export function ChatComposer({
   draftAuthPreset?: PermissionProfilePreset | null;
   pluginRegistry?: ComposerPluginRegistry;
   enableMentions?: boolean;
+  mentionStatusHint?: string;
   autoFocus?: boolean;
   minRows?: number;
   onChange: (val: string) => void;
@@ -266,6 +268,9 @@ export function ChatComposer({
   const [dragActive, setDragActive] = useState(false);
   const [activeCaret, setActiveCaret] = useState<number | null>(null);
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState<number>(0);
+  const [selectedMentionMap, setSelectedMentionMap] = useState<Map<string, ComposerSuggestion>>(
+    () => new Map(),
+  );
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
   const [authPickerOpen, setAuthPickerOpen] = useState(false);
@@ -410,10 +415,18 @@ export function ChatComposer({
     }
   }, [value]);
 
+  // Always reset multi-select picks whenever the `@` popup closes or room switches
+  useEffect(() => {
+    if (!activeTrigger) {
+      setSelectedMentionMap((prev) => (prev.size === 0 ? prev : new Map()));
+    }
+  }, [activeTrigger]);
+
   // Clear transient composer UI state when switching rooms/roles
   useEffect(() => {
     setActiveCaret(null);
     setDragActive(false);
+    setSelectedMentionMap(new Map());
   }, [currentRoomId]);
 
   const syncTriggerState = (text: string, caret: number) => {
@@ -424,20 +437,49 @@ export function ChatComposer({
     setActiveCaret(caret);
   };
 
-  const applySuggestion = (cand: ComposerSuggestion) => {
+  const insertTextsAtTrigger = (texts: string[]) => {
     const el = textareaRef.current;
-    if (!activeTrigger) return;
+    if (!activeTrigger || texts.length === 0) return;
     const startIdx = activeTrigger.match.startIndex;
     const caret = el?.selectionStart ?? activeCaret ?? value.length;
-    const next = value.slice(0, startIdx) + cand.insertText + value.slice(caret);
+    const joined = texts.join("");
+    const next = value.slice(0, startIdx) + joined + value.slice(caret);
     onChange(next);
+    setSelectedMentionMap(new Map());
     setActiveCaret(null);
     requestAnimationFrame(() => {
       if (!el) return;
-      const pos = startIdx + cand.insertText.length;
+      const pos = startIdx + joined.length;
       el.focus();
       el.setSelectionRange(pos, pos);
     });
+  };
+
+  const toggleSuggestionSelection = (cand: ComposerSuggestion) => {
+    setSelectedMentionMap((prev) => {
+      const next = new Map(prev);
+      if (next.has(cand.id)) {
+        next.delete(cand.id);
+      } else {
+        next.set(cand.id, cand);
+      }
+      return next;
+    });
+  };
+
+  const applySuggestion = (cand: ComposerSuggestion, forceSingleInsert = false) => {
+    if (!activeTrigger) return;
+    if (activeTrigger.plugin.multiSelect && !cand.disableMultiSelect && !forceSingleInsert) {
+      toggleSuggestionSelection(cand);
+      return;
+    }
+    insertTextsAtTrigger([cand.insertText]);
+  };
+
+  const confirmSelectedMentions = () => {
+    if (selectedMentionMap.size === 0) return;
+    const texts = Array.from(selectedMentionMap.values()).map((c) => c.insertText);
+    insertTextsAtTrigger(texts);
   };
 
   const currentRoomIdRef = useRef(currentRoomId);
@@ -671,54 +713,141 @@ export function ChatComposer({
       onDrop={handleDrop}
       className="relative w-full min-w-0"
     >
-      {/* Modular Context Editor Trigger Popover (`@` Persona Mention) */}
+      {/* Modular Context Editor Trigger Popover (`@` Persona Mention with Default Multi-Select) */}
       {activeTrigger && (
-        <div className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-64 overflow-y-auto rounded-2xl border border-slate-200/90 bg-white p-1.5 shadow-xl">
+        <div className="absolute bottom-full left-0 right-0 z-30 mb-2 flex max-h-72 flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xl">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-1.5">
+            <span className="text-[10.5px] font-medium text-slate-500">
+              {activeTrigger.plugin.headerText}
+            </span>
+            {mentionStatusHint && (
+              <span className="inline-flex max-w-full items-center gap-1 truncate rounded-full bg-white px-2 py-0.5 text-[10px] font-medium text-slate-600 ring-1 ring-slate-200/80">
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+                <span className="truncate">{mentionStatusHint}</span>
+              </span>
+            )}
+          </div>
           {suggestions.length > 0 ? (
-            <>
-              <div className="px-2.5 py-1 text-[10.5px] font-medium text-slate-400">
-                {activeTrigger.plugin.headerText}
-              </div>
-              {suggestions.map((cand, idx) => (
-                <button
-                  key={cand.id}
-                  type="button"
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    applySuggestion(cand);
-                  }}
-                  className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
-                    idx === activeSuggestionIdx
-                      ? "bg-slate-100 text-slate-900"
-                      : "text-slate-700 hover:bg-slate-50"
-                  }`}
-                >
-                  <PersonaAvatar
-                    avatar={cand.avatar}
-                    name={cand.label}
-                    className="h-6 w-6 shrink-0 rounded-lg"
-                    emojiClassName="text-sm"
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate font-medium text-slate-900">
-                        {cand.label}
-                      </span>
-                      {cand.badge && (
-                        <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
-                          {cand.badge}
+            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+              {suggestions.map((cand, idx) => {
+                const isMultiItem = Boolean(
+                  activeTrigger.plugin.multiSelect && !cand.disableMultiSelect,
+                );
+                const isChecked = isMultiItem && selectedMentionMap.has(cand.id);
+                return (
+                  <button
+                    key={cand.id}
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      applySuggestion(cand);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.preventDefault();
+                      applySuggestion(cand, true);
+                    }}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-xs transition ${
+                      isChecked
+                        ? "bg-blue-50/80 text-slate-900"
+                        : idx === activeSuggestionIdx
+                          ? "bg-slate-100 text-slate-900"
+                          : "text-slate-700 hover:bg-slate-50"
+                    }`}
+                  >
+                    <PersonaAvatar
+                      avatar={cand.avatar}
+                      name={cand.label}
+                      className="h-6 w-6 shrink-0 rounded-lg"
+                      emojiClassName="text-sm"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate font-medium text-slate-900">
+                          {cand.label}
                         </span>
-                      )}
+                        {cand.badge && (
+                          <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                            {cand.badge}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate text-[11px] text-slate-400">{cand.sublabel}</div>
                     </div>
-                    <div className="truncate text-[11px] text-slate-400">{cand.sublabel}</div>
-                  </div>
-                </button>
-              ))}
-            </>
+                    {isMultiItem ? (
+                      <span
+                        className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border transition ${
+                          isChecked
+                            ? "border-blue-600 bg-blue-600 text-white shadow-2xs"
+                            : "border-slate-300 bg-white text-transparent"
+                        }`}
+                      >
+                        <Check className="h-2.5 w-2.5" strokeWidth={3} />
+                      </span>
+                    ) : (
+                      <span className="shrink-0 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600">
+                        {isZh ? "全员并行" : "All"}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
           ) : (
-            <div className="flex items-center gap-2 px-3 py-2 text-xs text-slate-500">
+            <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-slate-500">
               <AtSign className="h-3.5 w-3.5 text-slate-400" />
               <span>{activeTrigger.plugin.emptyText(activeTrigger.match.query)}</span>
+            </div>
+          )}
+          {activeTrigger.plugin.multiSelect && suggestions.length > 0 && (
+            <div className="flex items-center justify-between gap-2 border-t border-slate-100 bg-slate-50/75 px-3 py-1.5">
+              {selectedMentionMap.size > 0 ? (
+                <>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="truncate text-[11px] font-medium text-slate-700">
+                      {isZh
+                        ? `已选 ${selectedMentionMap.size} 位${
+                            selectedMentionMap.size === 1 ? "（可继续多选）" : "（本轮一次性接入）"
+                          }`
+                        : `${selectedMentionMap.size} selected`}
+                    </span>
+                    <button
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        setSelectedMentionMap(new Map());
+                      }}
+                      className="shrink-0 text-[11px] text-slate-400 transition hover:text-slate-700"
+                    >
+                      {isZh ? "清空" : "Clear"}
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      confirmSelectedMentions();
+                    }}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white shadow-2xs transition hover:bg-blue-700"
+                  >
+                    <Check className="h-3 w-3" strokeWidth={2.5} />
+                    <span>
+                      {selectedMentionMap.size === 1
+                        ? isZh
+                          ? `插入 ${Array.from(selectedMentionMap.values())[0].insertText.trim()}`
+                          : `Insert ${Array.from(selectedMentionMap.values())[0].insertText.trim()}`
+                        : isZh
+                          ? `确认插入 (${selectedMentionMap.size})`
+                          : `Insert (${selectedMentionMap.size})`}
+                    </span>
+                  </button>
+                </>
+              ) : (
+                <span className="text-[10.5px] text-slate-400">
+                  {isZh
+                    ? "点击勾选 1 人或多人，按 Enter 插入高亮项（Tab 可勾选）"
+                    : "Click to multi-select, Enter to insert highlighted, Tab to toggle"}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -894,9 +1023,21 @@ export function ChatComposer({
                   setActiveSuggestionIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
                   return;
                 }
-                if (e.key === "Enter" || e.key === "Tab") {
+                if (e.key === "Tab") {
                   e.preventDefault();
-                  applySuggestion(suggestions[activeSuggestionIdx]);
+                  const cand = suggestions[activeSuggestionIdx];
+                  if (cand) {
+                    applySuggestion(cand);
+                  }
+                  return;
+                }
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  if (activeTrigger.plugin.multiSelect && selectedMentionMap.size > 0) {
+                    confirmSelectedMentions();
+                  } else {
+                    applySuggestion(suggestions[activeSuggestionIdx], true);
+                  }
                   return;
                 }
               }

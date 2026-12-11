@@ -20,6 +20,13 @@ import {
   X,
 } from "lucide-react";
 import { createRandomPixelAvatar, type Persona, type VirtualRoom } from "../api";
+import { useAppPreferences } from "../preferences";
+import { formatSidebarListTime } from "../utils/chat-time";
+import {
+  isActiveRoomStatus,
+  sortSidebarRooms,
+  type RoomActivityStatus,
+} from "../utils/room-status";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 type InfoSubView = "overview" | "pick_member" | "create_persona";
@@ -28,6 +35,10 @@ export function ChatInfoSheet({
   open = true,
   room,
   allPersonas,
+  allRooms = [],
+  roomStatusMap,
+  typingRoomIds,
+  activeTurnStartedAtByRoom,
   onClose,
   onOpenPersonaProfile,
   onAddPersonaToChat,
@@ -50,6 +61,10 @@ export function ChatInfoSheet({
   open?: boolean;
   room: VirtualRoom | null;
   allPersonas: Persona[];
+  allRooms?: VirtualRoom[];
+  roomStatusMap?: Record<string, RoomActivityStatus>;
+  typingRoomIds?: string[];
+  activeTurnStartedAtByRoom?: Record<string, number>;
   focusNameRequestSeq?: number;
   onClose?: () => void;
   onOpenPersonaProfile: (persona: Persona) => void;
@@ -77,6 +92,7 @@ export function ChatInfoSheet({
   onOpenScheduler?: () => void;
   onOpenRoomAuth?: () => void;
 }) {
+  const { language } = useAppPreferences();
   const [subView, setSubView] = useState<InfoSubView>("overview");
   const [removingMode, setRemovingMode] = useState(false);
   const [groupSettingsExpanded, setGroupSettingsExpanded] = useState(false);
@@ -141,6 +157,61 @@ export function ChatInfoSheet({
       onTogglePersonaContacts,
   );
 
+  const candidateMetaByPersonaId = useMemo(() => {
+    const activeGroupIds = new Set(
+      allRooms.filter((r) => r.kind === "group" && !r.archived).map((r) => r.id),
+    );
+    const typingRoomSet = new Set(typingRoomIds || []);
+    const directRooms = allRooms.filter((r) => r.kind === "direct");
+    const nonArchivedDirects = directRooms.filter((r) => !r.archived);
+    const sortedActiveDirects = sortSidebarRooms(nonArchivedDirects, {
+      roomStatusMap,
+      typingRoomSet,
+      activeStartedAtByRoom: activeTurnStartedAtByRoom,
+    });
+
+    const rankMap = new Map<
+      string,
+      { tier: number; order: number; room: VirtualRoom; activeStatus: RoomActivityStatus }
+    >();
+
+    // Tier 0: Exact visible outer chat-list direct rooms in exact sidebar order
+    let tier0Idx = 0;
+    for (const r of sortedActiveDirects) {
+      const pid = r.primaryPersonaId || r.personas[0]?.id;
+      if (!pid || rankMap.has(pid)) continue;
+      const isPackedInActiveGroup = Boolean(r.parentGroupId && activeGroupIds.has(r.parentGroupId));
+      if (!isPackedInActiveGroup) {
+        const status =
+          roomStatusMap?.[r.id] ?? (typingRoomSet.has(r.id) ? "typing" : "idle");
+        rankMap.set(pid, { tier: 0, order: tier0Idx++, room: r, activeStatus: status });
+      }
+    }
+
+    // Tier 1: Active direct rooms packed inside another group, keeping recency/heat order
+    let tier1Idx = 0;
+    for (const r of sortedActiveDirects) {
+      const pid = r.primaryPersonaId || r.personas[0]?.id;
+      if (!pid || rankMap.has(pid)) continue;
+      const status =
+        roomStatusMap?.[r.id] ?? (typingRoomSet.has(r.id) ? "typing" : "idle");
+      rankMap.set(pid, { tier: 1, order: tier1Idx++, room: r, activeStatus: status });
+    }
+
+    // Tier 2: Archived direct rooms (fallback metadata)
+    const archivedDirects = [...directRooms.filter((r) => r.archived)].sort((a, b) =>
+      b.updatedAt.localeCompare(a.updatedAt),
+    );
+    let tier2Idx = 0;
+    for (const r of archivedDirects) {
+      const pid = r.primaryPersonaId || r.personas[0]?.id;
+      if (!pid || rankMap.has(pid)) continue;
+      rankMap.set(pid, { tier: 2, order: tier2Idx++, room: r, activeStatus: "idle" });
+    }
+
+    return rankMap;
+  }, [allRooms, roomStatusMap, typingRoomIds, activeTurnStartedAtByRoom]);
+
   const availablePersonas = useMemo(() => {
     if (!room) return [];
     const base = allPersonas
@@ -152,9 +223,17 @@ export function ChatInfoSheet({
           !room.personas.some((member) => member.id === p.id),
       )
       .sort((a, b) => {
-        const aStar = a.inContacts === true ? 1 : 0;
-        const bStar = b.inContacts === true ? 1 : 0;
-        if (aStar !== bStar) return bStar - aStar;
+        const metaA = candidateMetaByPersonaId.get(a.id);
+        const metaB = candidateMetaByPersonaId.get(b.id);
+        const tierA = metaA ? metaA.tier : 3;
+        const tierB = metaB ? metaB.tier : 3;
+        if (tierA !== tierB) return tierA - tierB;
+        if (metaA && metaB) {
+          if (metaA.order !== metaB.order) return metaA.order - metaB.order;
+        }
+        const tsA = Date.parse(a.updatedAt || a.createdAt || "") || 0;
+        const tsB = Date.parse(b.updatedAt || b.createdAt || "") || 0;
+        if (tsB !== tsA) return tsB - tsA;
         return a.name.localeCompare(b.name);
       });
     const q = memberFilter.trim().toLowerCase();
@@ -163,9 +242,12 @@ export function ChatInfoSheet({
       (p) =>
         p.name.toLowerCase().includes(q) ||
         (p.role || "").toLowerCase().includes(q) ||
-        (p.bio || "").toLowerCase().includes(q),
+        (p.bio || "").toLowerCase().includes(q) ||
+        (candidateMetaByPersonaId.get(p.id)?.room.latestTopicSummary || "")
+          .toLowerCase()
+          .includes(q),
     );
-  }, [allPersonas, room, memberFilter]);
+  }, [allPersonas, room, memberFilter, candidateMetaByPersonaId]);
 
   if (!open) return null;
 
@@ -335,6 +417,21 @@ export function ChatInfoSheet({
               ) : (
                 availablePersonas.map((p) => {
                   const checked = selectedIds.includes(p.id);
+                  const meta = candidateMetaByPersonaId.get(p.id);
+                  const directRoom = meta?.room;
+                  const isLive = meta ? isActiveRoomStatus(meta.activeStatus) : false;
+                  const rawTopic = directRoom?.latestTopicSummary?.trim();
+                  const cleanedTopic = rawTopic
+                    ? rawTopic
+                        .replace(/^由首轮对话初始化[：:]\s*[「「"]?/, "")
+                        .replace(/[」」"]$/, "")
+                        .trim()
+                    : "";
+                  const subtitle = cleanedTopic || p.bio || p.role || "AI 搭档";
+                  const timeLabel =
+                    directRoom && !directRoom.archived
+                      ? formatSidebarListTime(directRoom.updatedAt, language)
+                      : "";
                   return (
                     <button
                       key={p.id}
@@ -364,11 +461,22 @@ export function ChatInfoSheet({
                         emojiClassName="text-base"
                       />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[13px] font-medium text-slate-900">
-                          {p.name}
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate text-[13px] font-medium text-slate-900">
+                            {p.name}
+                          </span>
+                          {isLive ? (
+                            <span className="shrink-0 text-[10.5px] font-medium text-emerald-600">
+                              {meta?.activeStatus === "waiting_approval" ? "待确认" : "处理中"}
+                            </span>
+                          ) : timeLabel ? (
+                            <span className="shrink-0 text-[10.5px] text-slate-400">
+                              {timeLabel}
+                            </span>
+                          ) : null}
                         </div>
                         <div className="truncate text-[11px] text-slate-500">
-                          {p.bio || p.role || "AI 搭档"}
+                          {subtitle}
                         </div>
                       </div>
                     </button>

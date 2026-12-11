@@ -31,8 +31,16 @@ type PermissionRpcHandler = (
   params: Record<string, any>,
 ) => Promise<{ optionId: string }>;
 
-const IDLE_SHUTDOWN_MS = 5 * 60 * 1000;
-const MAX_IDLE_DAEMONS = 6;
+const IDLE_SHUTDOWN_MS = Math.max(
+  15_000,
+  Number(process.env.TEDCUB_ACP_IDLE_SHUTDOWN_MS || 75_000) || 75_000,
+);
+const MAX_IDLE_DAEMONS = Math.max(
+  0,
+  Number.isFinite(Number(process.env.TEDCUB_ACP_MAX_IDLE_DAEMONS))
+    ? Number(process.env.TEDCUB_ACP_MAX_IDLE_DAEMONS)
+    : 1,
+);
 const HOST_RULE_FILE_RE = /^(?:gemini|agents)\.md(?:\..+)?$/i;
 
 const TEDCUB_ISOLATED_GEMINI_MD = [
@@ -428,6 +436,8 @@ class WarmAgyAcpDaemon {
   }
 
   private async boot(): Promise<void> {
+    // Reclaim older idle daemons (and their 3 MCP sub-processes) before spawning a new daemon
+    evictExcessIdleDaemons(Math.max(0, MAX_IDLE_DAEMONS - 1), this.scopeKey);
     const detached = process.platform !== "win32";
     const acpArgs = ["acp"];
     if (isRealAgyBinary(this.bin)) {
@@ -740,11 +750,11 @@ class WarmAgyAcpDaemon {
 
 const daemonByKey = new Map<string, WarmAgyAcpDaemon>();
 
-function evictExcessIdleDaemons(): void {
+function evictExcessIdleDaemons(maxKeep = MAX_IDLE_DAEMONS, excludeScopeKey?: string): void {
   const idleDaemons = Array.from(daemonByKey.values())
-    .filter((d) => d.isIdle() && d.getPid() !== undefined)
+    .filter((d) => d.scopeKey !== excludeScopeKey && d.isIdle() && d.getPid() !== undefined)
     .sort((a, b) => a.getLastActiveAt() - b.getLastActiveAt());
-  while (idleDaemons.length > MAX_IDLE_DAEMONS) {
+  while (idleDaemons.length > maxKeep) {
     const victim = idleDaemons.shift();
     victim?.dispose(false);
   }
@@ -773,6 +783,17 @@ export function disposeAgyAcpDaemonForRoom(roomId: string, force = true): number
   let count = 0;
   for (const d of Array.from(daemonByKey.values())) {
     if (d.roomId === roomId) {
+      d.dispose(force);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+export function disposeIdleAgyAcpDaemons(force = false): number {
+  let count = 0;
+  for (const d of Array.from(daemonByKey.values())) {
+    if (d.isIdle() && d.getPid() !== undefined) {
       d.dispose(force);
       count += 1;
     }

@@ -15,9 +15,20 @@ export interface ActiveGroupReviewMemberState {
   name: string;
   avatar: string;
   role: string;
+  focus?: string;
   status: "waiting" | "streaming" | "done" | "error";
   text: string;
   durationMs?: number;
+  error?: string;
+}
+
+export interface ActiveGroupReviewLeadSummaryState {
+  personaId: string;
+  name: string;
+  avatar: string;
+  role: string;
+  status: "streaming" | "done" | "error";
+  text: string;
   error?: string;
 }
 
@@ -25,6 +36,7 @@ export interface ActiveGroupReviewState {
   reviewId: string;
   topic: string;
   members: ActiveGroupReviewMemberState[];
+  leadSummary?: ActiveGroupReviewLeadSummaryState;
 }
 
 export interface ActiveTurnSnapshot {
@@ -355,6 +367,7 @@ export class ActiveTurnHub {
           name: m.name,
           avatar: m.avatar,
           role: m.role,
+          ...(m.focus ? { focus: m.focus } : {}),
           status: "waiting",
           text: "",
         })),
@@ -394,6 +407,43 @@ export class ActiveTurnHub {
                 }
               : m,
           ),
+        };
+      }
+    } else if (ev.type === "review_lead_start") {
+      if (run.review) {
+        run.review = {
+          ...run.review,
+          leadSummary: {
+            personaId: ev.personaId,
+            name: ev.personaName,
+            avatar: ev.personaAvatar,
+            role: ev.personaRole,
+            status: "streaming",
+            text: "",
+          },
+        };
+      }
+    } else if (ev.type === "review_lead_delta") {
+      if (run.review?.leadSummary) {
+        run.review = {
+          ...run.review,
+          leadSummary: {
+            ...run.review.leadSummary,
+            status: "streaming",
+            text: run.review.leadSummary.text + ev.text,
+          },
+        };
+      }
+    } else if (ev.type === "review_lead_done") {
+      if (run.review?.leadSummary) {
+        run.review = {
+          ...run.review,
+          leadSummary: {
+            ...run.review.leadSummary,
+            status: ev.error ? "error" : "done",
+            text: ev.message?.content || run.review.leadSummary.text,
+            ...(ev.error ? { error: ev.error } : {}),
+          },
         };
       }
     } else if (ev.type === "review_done" || ev.type === "review_aborted") {
@@ -645,6 +695,7 @@ export class ActiveTurnHub {
             reviewId: run.review.reviewId,
             topic: run.review.topic,
             members: run.review.members.map((m) => ({ ...m })),
+            ...(run.review.leadSummary ? { leadSummary: { ...run.review.leadSummary } } : {}),
           }
         : undefined,
     };

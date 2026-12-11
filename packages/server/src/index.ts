@@ -24,6 +24,7 @@ import type {
 import {
   ChatSopEngine,
   detectInstalledExternalClis,
+  disposeIdleAgyAcpDaemons,
   getPiCapabilitiesSnapshot,
   handleTedcubMcpRequestAsync,
   IosSimulatorPluginManager,
@@ -101,6 +102,7 @@ function computeBackendCodeMtimeMs(rootDir: string): number {
     }
   };
   checkFile(path.join(rootDir, "package.json"));
+  checkFile(path.join(rootDir, "packages", "server", "dist", "server.mjs"));
   for (const pkg of ["sop-kernel", "harness-auth", "provider-plugins", "harness-pi", "server"]) {
     walkSrc(path.join(rootDir, "packages", pkg, "src"));
   }
@@ -386,15 +388,51 @@ const stopPeriodicWhitelistReaper = (() => {
     1_000,
     Number(process.env.PROCESS_WHITELIST_REAPER_MS || 5_000) || 5_000,
   );
-  const timer = setInterval(() => {
-    try {
-      reconcileAllWithWhitelist("periodic_whitelist_reaper");
-    } catch (err) {
-      console.warn("[ProcessGuard:Reaper] sweep warning:", err);
+  let timer: NodeJS.Timeout | null = null;
+  let disposed = false;
+
+  const hasActiveWork = () =>
+    processGuard.getActiveCount() > 0 ||
+    activeTurnHub.listRunningRoomIds().length > 0 ||
+    engine.authManager.listPending().length > 0;
+
+  const syncTimer = () => {
+    if (disposed) return;
+    if (hasActiveWork()) {
+      if (!timer) {
+        timer = setInterval(() => {
+          try {
+            reconcileAllWithWhitelist("periodic_whitelist_reaper");
+          } catch (err) {
+            console.warn("[ProcessGuard:Reaper] sweep warning:", err);
+          } finally {
+            if (!hasActiveWork() && timer) {
+              clearInterval(timer);
+              timer = null;
+            }
+          }
+        }, intervalMs);
+        timer.unref();
+      }
+    } else if (timer) {
+      clearInterval(timer);
+      timer = null;
     }
-  }, intervalMs);
-  timer.unref();
-  return () => clearInterval(timer);
+  };
+
+  const unsubGuard = processGuard.onActiveCountChange(() => syncTimer());
+  const unsubTurns = activeTurnHub.subscribeGlobalStatus(() => syncTimer());
+  syncTimer();
+
+  return () => {
+    disposed = true;
+    unsubGuard();
+    unsubTurns();
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
 })();
 
 /**
@@ -619,6 +657,151 @@ app.post("/api/sop/activate", async (c) => {
 app.get("/api/sop/check-update", async (c) => {
   const result = await kernel.checkUpstreamCoreUpdate();
   return c.json(result, result.ok ? 200 : 502);
+});
+
+function parseSemverParts(raw: string): number[] {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/^[vV]/, "");
+  if (!cleaned) return [0];
+  return cleaned.split(".").map((part) => {
+    const m = part.match(/^\d+/);
+    return m ? Number(m[0]) : 0;
+  });
+}
+
+function isRemoteVersionNewer(
+  remoteVersion: string,
+  remoteBuild: number,
+  localVersion: string,
+  localBuild: number,
+): boolean {
+  const pa = parseSemverParts(remoteVersion);
+  const pb = parseSemverParts(localVersion);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const va = i < pa.length ? pa[i] : 0;
+    const vb = i < pb.length ? pb[i] : 0;
+    if (va !== vb) return va > vb;
+  }
+  return remoteBuild > localBuild;
+}
+
+app.get("/api/update/check", async (c) => {
+  const manifestUrl =
+    process.env.TEDCUB_UPDATE_URL?.trim() ||
+    "https://tedcub.hooosberg.com/downloads/tedcub/version.json";
+  const lang = c.req.query("lang") === "en" ? "en" : "zh-Hans";
+  const currentVersion = appVersionMeta.version;
+  const currentBuild = Number.parseInt(appVersionMeta.build, 10) || 1;
+  const checkedAt = Date.now();
+
+  try {
+    const res = await fetch(manifestUrl, {
+      cache: "no-store",
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) {
+      return c.json({
+        status: res.status === 404 ? "up_to_date" : "error",
+        currentVersion,
+        currentBuild,
+        progress: 0,
+        checkedAt,
+        manifestUrl,
+        message:
+          res.status === 404
+            ? lang === "en"
+              ? "You are on the latest version."
+              : "当前已是最新版本"
+            : lang === "en"
+              ? `Update server unavailable (HTTP ${res.status})`
+              : `更新服务暂不可用（HTTP ${res.status}）`,
+      });
+    }
+    const manifest = (await res.json()) as {
+      product_id?: string;
+      latest_version?: string;
+      latest_build?: number;
+      published_at?: string;
+      download_url?: string;
+      fallback_download_url?: string;
+      release_page_url?: Record<string, string>;
+      size_bytes?: number;
+      notes?: Record<string, string>;
+    };
+    if (manifest.product_id !== "tedcub" || !manifest.latest_version || !manifest.download_url) {
+      return c.json({
+        status: "error",
+        currentVersion,
+        currentBuild,
+        progress: 0,
+        checkedAt,
+        manifestUrl,
+        message: lang === "en" ? "Invalid update manifest format" : "更新清单格式校验失败",
+      });
+    }
+    const remoteBuild = Number(manifest.latest_build) || 0;
+    const newer = isRemoteVersionNewer(
+      manifest.latest_version,
+      remoteBuild,
+      currentVersion,
+      currentBuild,
+    );
+    if (newer) {
+      const notes =
+        manifest.notes?.[lang] ??
+        manifest.notes?.["zh-Hans"] ??
+        manifest.notes?.en;
+      const releasePageUrl =
+        manifest.release_page_url?.[lang] ??
+        manifest.release_page_url?.["zh-Hans"] ??
+        manifest.release_page_url?.en;
+      return c.json({
+        status: "available",
+        currentVersion,
+        currentBuild,
+        progress: 0,
+        checkedAt,
+        manifestUrl,
+        message:
+          lang === "en"
+            ? `New version v${manifest.latest_version} (${remoteBuild}) available`
+            : `发现新版本 v${manifest.latest_version} (${remoteBuild})`,
+        release: {
+          version: manifest.latest_version,
+          build: remoteBuild,
+          downloadUrl: manifest.download_url,
+          ...(manifest.published_at ? { publishedAt: manifest.published_at } : {}),
+          ...(manifest.size_bytes ? { sizeBytes: manifest.size_bytes } : {}),
+          ...(notes ? { notes } : {}),
+          ...(releasePageUrl ? { releasePageUrl } : {}),
+        },
+      });
+    }
+    return c.json({
+      status: "up_to_date",
+      currentVersion,
+      currentBuild,
+      progress: 0,
+      checkedAt,
+      manifestUrl,
+      message: lang === "en" ? "You are on the latest version." : "当前已是最新版本",
+    });
+  } catch (err) {
+    return c.json({
+      status: "error",
+      currentVersion,
+      currentBuild,
+      progress: 0,
+      checkedAt,
+      manifestUrl,
+      message:
+        lang === "en"
+          ? `Unable to reach update server (${(err as Error).message})`
+          : `暂时无法连接更新服务器（${(err as Error).message}）`,
+    });
+  }
 });
 
 app.get("/api/sop/validate", (c) => {
@@ -1877,6 +2060,19 @@ app.post("/api/groups/:id/review/stream", async (c) => {
   const memberPersonaIds = Array.isArray(body.memberPersonaIds)
     ? body.memberPersonaIds.map(String)
     : undefined;
+  const memberFocusById =
+    body.memberFocusById && typeof body.memberFocusById === "object"
+      ? Object.fromEntries(
+          Object.entries(body.memberFocusById as Record<string, unknown>)
+            .filter(([, v]) => typeof v === "string" && v.trim())
+            .map(([k, v]) => [String(k), String(v).trim()]),
+        )
+      : undefined;
+  const leadPersonaId =
+    typeof body.leadPersonaId === "string" && body.leadPersonaId.trim()
+      ? body.leadPersonaId.trim()
+      : undefined;
+  const skipTopicMessage = Boolean(body.skipTopicMessage);
   if (!topic) return c.json({ error: "Review topic is required" }, 400);
 
   const group = kernel.getRoom(groupId);
@@ -1902,14 +2098,18 @@ app.post("/api/groups/:id/review/stream", async (c) => {
     initialReview: {
       reviewId: `pending_${Date.now()}`,
       topic,
-      members: selectedMembers.map((p) => ({
-        personaId: p.id,
-        name: p.name,
-        avatar: p.avatar,
-        role: p.role,
-        status: "waiting",
-        text: "",
-      })),
+      members: selectedMembers.map((p) => {
+        const focus = memberFocusById?.[p.id];
+        return {
+          personaId: p.id,
+          name: p.name,
+          avatar: p.avatar,
+          role: p.role,
+          ...(focus ? { focus } : {}),
+          status: "waiting",
+          text: "",
+        };
+      }),
     },
   });
   run.room = group;
@@ -1919,6 +2119,9 @@ app.post("/api/groups/:id/review/stream", async (c) => {
       void engine
         .runGroupReview(groupId, topic, (ev) => activeTurnHub.pushEvent(run, ev), {
           memberPersonaIds,
+          memberFocusById,
+          leadPersonaId,
+          skipTopicMessage,
           locale,
           signal: run.abortController.signal,
         })
@@ -2402,6 +2605,15 @@ app.post("/api/diagnostics/processes/reconcile", (c) => {
   return c.json({
     ok: true,
     result,
+    processGuard: processGuard.getSnapshot(),
+  });
+});
+
+app.post("/api/runtime/trim-idle", (c) => {
+  const disposedIdleDaemons = disposeIdleAgyAcpDaemons(false);
+  return c.json({
+    ok: true,
+    disposedIdleDaemons,
     processGuard: processGuard.getSnapshot(),
   });
 });
@@ -3337,6 +3549,29 @@ const MIME_TYPES: Record<string, string> = {
   ".woff": "font/woff",
 };
 
+const STATIC_ASSET_404_EXTS = new Set([
+  ".js",
+  ".mjs",
+  ".css",
+  ".json",
+  ".map",
+  ".svg",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".webp",
+  ".ico",
+  ".gif",
+  ".mp3",
+  ".m4a",
+  ".wav",
+  ".ogg",
+  ".mp4",
+  ".mov",
+  ".woff2",
+  ".woff",
+]);
+
 app.get("*", (c) => {
   if (c.req.path.startsWith("/api/")) {
     return c.json({ error: "Not Found" }, 404);
@@ -3349,21 +3584,70 @@ app.get("*", (c) => {
   }
   const relPath = c.req.path === "/" ? "index.html" : c.req.path.replace(/^\/+/, "");
   const resolved = path.resolve(webDistDir, relPath);
-  const safePath =
-    resolved.startsWith(webDistDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile()
-      ? resolved
-      : path.join(webDistDir, "index.html");
+  const reqExt = path.extname(relPath).toLowerCase();
+  const resolvedExists =
+    resolved.startsWith(webDistDir) && fs.existsSync(resolved) && fs.statSync(resolved).isFile();
+
+  // Never serve index.html as a fallback for missing audio/media/JS/CSS assets
+  if (!resolvedExists && (relPath.startsWith("sounds/") || relPath.startsWith("assets/") || STATIC_ASSET_404_EXTS.has(reqExt))) {
+    return c.text("Not Found", 404);
+  }
+
+  const safePath = resolvedExists ? resolved : path.join(webDistDir, "index.html");
   if (!fs.existsSync(safePath)) {
     return c.text("index.html not found", 404);
   }
   const ext = path.extname(safePath).toLowerCase();
   const mime = MIME_TYPES[ext] || "application/octet-stream";
+  const cacheControl = ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable";
   const content = fs.readFileSync(safePath);
+  const total = content.byteLength;
+  const rangeHeader = c.req.header("range");
+
+  if (rangeHeader) {
+    const match = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+    if (!match) {
+      return new Response(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${total}` },
+      });
+    }
+    const startRaw = match[1];
+    const endRaw = match[2];
+    let start = startRaw ? Number.parseInt(startRaw, 10) : 0;
+    let end = endRaw ? Number.parseInt(endRaw, 10) : total - 1;
+    if (!startRaw && endRaw) {
+      const suffixLen = Number.parseInt(endRaw, 10);
+      start = Math.max(0, total - suffixLen);
+      end = total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
+      return new Response(null, {
+        status: 416,
+        headers: { "Content-Range": `bytes */${total}` },
+      });
+    }
+    end = Math.min(end, total - 1);
+    const slice = content.subarray(start, end + 1);
+    return new Response(slice, {
+      status: 206,
+      headers: {
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
+        "Content-Range": `bytes ${start}-${end}/${total}`,
+        "Content-Length": String(slice.byteLength),
+        "Cache-Control": cacheControl,
+      },
+    });
+  }
+
   return new Response(content, {
     status: 200,
     headers: {
       "Content-Type": mime,
-      "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable",
+      "Accept-Ranges": "bytes",
+      "Content-Length": String(total),
+      "Cache-Control": cacheControl,
     },
   });
 });

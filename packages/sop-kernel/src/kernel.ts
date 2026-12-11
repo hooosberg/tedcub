@@ -1241,12 +1241,16 @@ export class SopKernel {
           : existing.parentGroupId !== parentGroupId || Boolean(existing.archived);
 
         if (shouldRepack) {
+          const wasArchived = Boolean(existing.archived);
           existing.parentGroupId = parentGroupId;
           if (!options?.repackIfUnsetOnly) {
             existing.archived = false;
             existing.archivedAt = undefined;
           }
-          existing.updatedAt = now;
+          // Preserve original updatedAt so dissolving/unpacking restores exact chat-list position
+          if (wasArchived && !existing.archived) {
+            existing.updatedAt = now;
+          }
           this.storage.saveRoom(existing);
         }
       }
@@ -1454,6 +1458,43 @@ export class SopKernel {
     return { room: targetRoom, createdNewGroup: false, alreadyMember: false, addedPersona: persona };
   }
 
+  /**
+   * Releases a member's direct room from `groupId` without clobbering its original `updatedAt`,
+   * so the member returns to their exact prior position in the outer chat list.
+   */
+  private releaseDirectRoomFromGroup(
+    directRoom: VirtualRoom,
+    groupId: string,
+    allRooms: VirtualRoom[],
+    now: string,
+  ): void {
+    const pid = directRoom.primaryPersonaId || directRoom.personas[0]?.id;
+    const otherGroup = pid
+      ? allRooms.find(
+          (g) =>
+            g.kind === "group" &&
+            g.id !== groupId &&
+            !g.archived &&
+            g.personas.some((p) => p.id === pid),
+        )
+      : undefined;
+    directRoom.parentGroupId = otherGroup ? otherGroup.id : undefined;
+    if (!otherGroup && !directRoom.userInitiatedDirect) {
+      const persona = pid
+        ? this.getPersona(pid) || directRoom.personas.find((p) => p.id === pid)
+        : undefined;
+      const isUnregisteredTemp =
+        persona?.inContacts === false ||
+        Boolean(persona?.id.startsWith("persona_host_")) ||
+        Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
+      if (isUnregisteredTemp) {
+        directRoom.archived = true;
+        directRoom.archivedAt = now;
+      }
+    }
+    this.storage.saveRoom(directRoom);
+  }
+
   removePersonaFromGroup(roomId: string, personaId: string): VirtualRoom {
     const room = this.requireRoom(roomId);
     if (room.kind !== "group") {
@@ -1478,27 +1519,13 @@ export class SopKernel {
 
     // Losslessly release member's direct chat back to outer sidebar (or another group they still belong to)
     const allRooms = this.storage.listRooms();
-    const otherGroup = allRooms.find(
-      (r) => r.kind === "group" && r.id !== roomId && !r.archived && r.personas.some((p) => p.id === personaId),
-    );
     const directRoom = allRooms.find(
       (r) =>
         r.kind === "direct" &&
         (r.primaryPersonaId === personaId || r.personas[0]?.id === personaId),
     );
     if (directRoom && directRoom.parentGroupId === roomId) {
-      directRoom.parentGroupId = otherGroup ? otherGroup.id : undefined;
-      const persona = this.getPersona(personaId) || directRoom.personas.find((p) => p.id === personaId);
-      const isUnregisteredTemp =
-        persona?.inContacts === false ||
-        Boolean(persona?.id.startsWith("persona_host_")) ||
-        Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
-      if (!otherGroup && isUnregisteredTemp && !directRoom.userInitiatedDirect) {
-        directRoom.archived = true;
-        directRoom.archivedAt = now;
-      }
-      directRoom.updatedAt = now;
-      this.storage.saveRoom(directRoom);
+      this.releaseDirectRoomFromGroup(directRoom, roomId, allRooms, now);
     }
 
     return room;
@@ -1506,7 +1533,7 @@ export class SopKernel {
 
   /**
    * Dissolves a group chat: releases all packed member direct chats back to the outer list
-   * without losing a single message, then removes the group container.
+   * without losing a single message or changing their original sort position, then removes the group container.
    */
   dissolveGroup(groupId: string): {
     dissolvedGroupId: string;
@@ -1523,29 +1550,7 @@ export class SopKernel {
 
     for (const r of allRooms) {
       if (r.kind === "direct" && r.parentGroupId === groupId) {
-        const pid = r.primaryPersonaId || r.personas[0]?.id;
-        const otherGroup = allRooms.find(
-          (g) =>
-            g.kind === "group" &&
-            g.id !== groupId &&
-            !g.archived &&
-            g.personas.some((p) => p.id === pid),
-        );
-        r.parentGroupId = otherGroup ? otherGroup.id : undefined;
-        // Keep unregistered background squad delegates from flooding the outer Sidebar on dissolve
-        if (!otherGroup && !r.userInitiatedDirect) {
-          const persona = pid ? this.getPersona(pid) || r.personas.find((p) => p.id === pid) : undefined;
-          const isUnregisteredTemp =
-            persona?.inContacts === false ||
-            Boolean(persona?.id.startsWith("persona_host_")) ||
-            Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
-          if (isUnregisteredTemp) {
-            r.archived = true;
-            r.archivedAt = now;
-          }
-        }
-        r.updatedAt = now;
-        this.storage.saveRoom(r);
+        this.releaseDirectRoomFromGroup(r, groupId, allRooms, now);
         if (!r.archived) {
           releasedRoomIds.push(r.id);
         }
@@ -1581,30 +1586,7 @@ export class SopKernel {
       const allRooms = this.storage.listRooms();
       for (const r of allRooms) {
         if (r.kind === "direct" && r.parentGroupId === roomId) {
-          const pid = r.primaryPersonaId || r.personas[0]?.id;
-          const otherGroup = pid
-            ? allRooms.find(
-                (g) =>
-                  g.kind === "group" &&
-                  g.id !== roomId &&
-                  !g.archived &&
-                  g.personas.some((p) => p.id === pid),
-              )
-            : undefined;
-          r.parentGroupId = otherGroup ? otherGroup.id : undefined;
-          if (!otherGroup && !r.userInitiatedDirect) {
-            const persona = pid ? this.getPersona(pid) || r.personas.find((p) => p.id === pid) : undefined;
-            const isUnregisteredTemp =
-              persona?.inContacts === false ||
-              Boolean(persona?.id.startsWith("persona_host_")) ||
-              Boolean((persona?.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"));
-            if (isUnregisteredTemp) {
-              r.archived = true;
-              r.archivedAt = now;
-            }
-          }
-          r.updatedAt = now;
-          this.storage.saveRoom(r);
+          this.releaseDirectRoomFromGroup(r, roomId, allRooms, now);
         }
       }
     }
@@ -1991,6 +1973,8 @@ export class SopKernel {
       sharedBrief?: string;
       latestTopicSummary?: string;
       primaryPersonaId?: string;
+      activePersonaId?: string;
+      personas?: Persona[];
       squadState?: RoomSquadState | null;
       preferredLlm?: { mode: string; model: string } | null;
       authState?: RoomAuthState | null;
@@ -2044,6 +2028,15 @@ export class SopKernel {
       room.personas.some((p) => p.id === patch.primaryPersonaId)
     ) {
       room.primaryPersonaId = patch.primaryPersonaId;
+    }
+    if (Array.isArray(patch.personas)) {
+      room.personas = patch.personas.map((p) => ({ ...p }));
+    }
+    if (
+      patch.activePersonaId !== undefined &&
+      room.personas.some((p) => p.id === patch.activePersonaId)
+    ) {
+      room.activePersonaId = patch.activePersonaId;
     }
     if (patch.squadState !== undefined) {
       room.squadState = patch.squadState === null ? undefined : patch.squadState;
@@ -3001,17 +2994,14 @@ export class SopKernel {
       : "";
     const tokens = estimateTokens(userText + (attachmentContextText ? `\n${attachmentContextText}` : ""));
 
-    // Resolve speaker via explicit personaId or `@PersonaName` mention in message (longest name first to avoid prefix shadowing)
+    // Resolve speaker via explicit personaId or `@PersonaName` / `@ShortName` mention in message
     let targetPersonaId = options?.personaId || room.activePersonaId;
     let matchedExplicitMention = false;
     if (!options?.personaId && room.personas.length > 1) {
-      const sortedByNameLen = [...room.personas].sort((a, b) => b.name.length - a.name.length);
-      for (const p of sortedByNameLen) {
-        if (p.name && userText.includes(`@${p.name}`)) {
-          targetPersonaId = p.id;
-          matchedExplicitMention = true;
-          break;
-        }
+      const mentionedPersona = this.resolvePersonaMentionInGroup(room, userText);
+      if (mentionedPersona) {
+        targetPersonaId = mentionedPersona.id;
+        matchedExplicitMention = true;
       }
     }
 
@@ -3642,12 +3632,19 @@ export class SopKernel {
   /**
    * Builds an isolated, lightweight WorkingContext for a single member participating in
    * a parallel Group Review (`📢 群会审`): combines their persona + their own recent context
-   * + the group's shared SOP anchor + activated SOP guardrails. No cross-member looping.
+   * + the group's shared SOP anchor + activated SOP guardrails + optional tailored focus angle.
+   * No cross-member looping.
    */
   buildMemberReviewContext(
     groupId: string,
     personaId: string,
-    options?: { sopActivation?: SopActivationSummary; sopPromptBlock?: string; locale?: AppLocale },
+    options?: {
+      sopActivation?: SopActivationSummary;
+      sopPromptBlock?: string;
+      locale?: AppLocale;
+      focus?: string;
+      participatingNames?: string[];
+    },
   ): WorkingContext {
     const group = this.requireRoom(groupId);
     const persona = group.personas.find((p) => p.id === personaId);
@@ -3679,19 +3676,40 @@ export class SopKernel {
       locale: reviewLocale,
     });
 
+    const participants =
+      options?.participatingNames && options.participatingNames.length > 0
+        ? options.participatingNames
+        : group.personas.map((p) => p.name);
+    const otherNames = participants.filter((n) => n !== persona.name);
+    const focusClean = (options?.focus || "").trim();
+
     const reviewInstruction = isZh
       ? [
           "",
           "=== 📢 群会审模式（单轮独立评审，审完即止） ===",
-          `用户正在协作群「${group.name}」发起一轮并行交叉会审，参与评审成员：${group.personas.map((p) => p.name).join("、")}。`,
-          `请你严格立足自己「${persona.name}（${persona.role}）」的专业视角与人设，结合你自己的上下文记忆与群共享 SOP 锚点，给出 1 份独立、直击要害、可执行的评审意见（建议包含：核心判断 / 风险或盲区 / 具体改进建议）。`,
+          `用户正在协作群「${group.name}」发起一轮并行交叉会审，参与评审成员：${participants.join("、")}。`,
+          ...(focusClean
+            ? [
+                `本轮主控分配给你的专属审阅焦点：「${focusClean}」。`,
+                `请你严格围绕这一专属焦点展开，立足自己「${persona.name}（${persona.role}）」的专业视角与人设，给出 1 份独立、直击要害、可执行的评审意见（核心判断 / 风险盲区 / 具体改进建议）${otherNames.length > 0 ? `，避免重复其他成员（${otherNames.join("、")}）负责的方向` : ""}。`,
+              ]
+            : [
+                `请你严格立足自己「${persona.name}（${persona.role}）」的专业视角与人设，结合你自己的上下文记忆与群共享 SOP 锚点，给出 1 份独立、直击要害、可执行的评审意见（建议包含：核心判断 / 风险或盲区 / 具体改进建议）。`,
+              ]),
           "注意：不要与其他成员寒暄或互相追问，输出完你的独立评审意见即止，保持精炼高信息密度（简体中文）。",
         ].join("\n")
       : [
           "",
           "=== Group Cross-Review Mode (Single-Turn Independent Review) ===",
-          `The user started a parallel cross-review in group "${group.name}". Participating members: ${group.personas.map((p) => p.name).join(", ")}.`,
-          `Respond strictly from your persona's expertise as "${persona.name} (${persona.role})", drawing on your own context memory and the shared group SOP anchor. Deliver 1 independent, concise, actionable review (key judgment / risks or blind spots / concrete recommendations).`,
+          `The user started a parallel cross-review in group "${group.name}". Participating members: ${participants.join(", ")}.`,
+          ...(focusClean
+            ? [
+                `Your assigned focus angle for this review: "${focusClean}".`,
+                `Stay strictly on your assigned lane as "${persona.name} (${persona.role})" and deliver 1 independent, concise, actionable review (key judgment / risks or blind spots / concrete recommendations)${otherNames.length > 0 ? ` without duplicating what ${otherNames.join(", ")} cover` : ""}.`,
+              ]
+            : [
+                `Respond strictly from your persona's expertise as "${persona.name} (${persona.role})", drawing on your own context memory and the shared group SOP anchor. Deliver 1 independent, concise, actionable review (key judgment / risks or blind spots / concrete recommendations).`,
+              ]),
           "Rule: Do not greet or cross-question other members; stop after your independent review. Reply concisely in English (matching the user's language).",
         ].join("\n");
 
@@ -3927,17 +3945,21 @@ export class SopKernel {
         skipRepack: !targetGroupId,
       });
       let dirty = false;
+      let unarchived = false;
       if (room.archived) {
         room.archived = false;
         room.archivedAt = undefined;
         dirty = true;
+        unarchived = true;
       }
       if (targetGroupId && !room.userInitiatedDirect && room.parentGroupId !== targetGroupId) {
         room.parentGroupId = targetGroupId;
         dirty = true;
       }
       if (dirty) {
-        room.updatedAt = new Date().toISOString();
+        if (unarchived) {
+          room.updatedAt = new Date().toISOString();
+        }
         this.storage.saveRoom(room);
       }
       return { room, rooms: this.storage.listRooms() };
@@ -3945,10 +3967,12 @@ export class SopKernel {
 
     const room = this.ensureDirectRoomForPersona(personaId, undefined, { skipRepack: true });
     let dirty = false;
+    let unarchived = false;
     if (room.archived) {
       room.archived = false;
       room.archivedAt = undefined;
       dirty = true;
+      unarchived = true;
     }
     if (room.parentGroupId) {
       // Surface direct chat cleanly to outer list so user can message them 1-on-1 like WeChat
@@ -3960,10 +3984,115 @@ export class SopKernel {
       dirty = true;
     }
     if (dirty) {
-      room.updatedAt = new Date().toISOString();
+      if (unarchived) {
+        room.updatedAt = new Date().toISOString();
+      }
       this.storage.saveRoom(room);
     }
     return { room, rooms: this.storage.listRooms() };
+  }
+
+  /**
+   * Resolves a single explicit `@Persona` or `@ShortName` sticky speaker switch inside a group room
+   * (longest token first, ignoring broadcast tokens `@所有人` / `@全体` / `@all`).
+   *
+   * When the message mentions 2+ distinct targets (`@A @B ...`) or only external partners,
+   * returns `null` so the turn behaves as a one-shot context injection without overwriting the
+   * group's sticky `activePersonaId`.
+   */
+  resolvePersonaMentionInGroup(room: VirtualRoom, userText: string): Persona | null {
+    if (!userText || !userText.includes("@") || room.personas.length === 0) return null;
+    const reserved = new Set(["所有人", "全体", "all"]);
+    const tokenPairs: Array<{
+      token: string;
+      tokenLower: string;
+      targetKey: string;
+      groupMember?: Persona;
+    }> = [];
+
+    for (const p of room.personas) {
+      const full = (p.name || "").trim();
+      if (!full) continue;
+      const short = (full.split(/\s*[·•・|\-—/]\s*/)[0] || full).trim();
+      for (const tok of new Set([full, short])) {
+        if (!tok || reserved.has(tok.toLowerCase())) continue;
+        tokenPairs.push({
+          token: tok,
+          tokenLower: tok.toLowerCase(),
+          targetKey: `member:${p.id}`,
+          groupMember: p,
+        });
+      }
+    }
+
+    const memberIdSet = new Set(room.personas.map((p) => p.id));
+    for (const r of this.storage.listRooms()) {
+      if (r.archived || r.deletedAt || r.id === room.id) continue;
+      if (r.kind === "group") {
+        const gName = (r.name || "").trim();
+        if (!gName) continue;
+        const gShort = (gName.split(/\s*[·•・|\-—/]\s*/)[0] || gName).trim();
+        for (const tok of new Set([gName, gShort])) {
+          if (!tok || reserved.has(tok.toLowerCase())) continue;
+          tokenPairs.push({
+            token: tok,
+            tokenLower: tok.toLowerCase(),
+            targetKey: `group:${r.id}`,
+          });
+        }
+        continue;
+      }
+      if (r.kind !== "direct") continue;
+      if (r.parentGroupId && !r.userInitiatedDirect) continue;
+      const primary = r.personas.find((p) => p.id === r.primaryPersonaId) || r.personas[0];
+      if (!primary || memberIdSet.has(primary.id)) continue;
+      if (primary.profileInitialized === false || primary.name === "新搭档" || primary.name === "New Partner") {
+        continue;
+      }
+      const full = (primary.name || "").trim();
+      const short = (full.split(/\s*[·•・|\-—/]\s*/)[0] || full).trim();
+      for (const tok of new Set([full, short])) {
+        if (!tok || reserved.has(tok.toLowerCase())) continue;
+        tokenPairs.push({
+          token: tok,
+          tokenLower: tok.toLowerCase(),
+          targetKey: `member:${primary.id}`,
+        });
+      }
+    }
+
+    tokenPairs.sort((a, b) => b.token.length - a.token.length);
+
+    const matchedTargets = new Map<string, Persona | undefined>();
+    const atRegex = /(?:^|(?<=[\s，。！？,.;:：()（）【】\[\]「」]))@([^\n@]{1,40})/g;
+    let m: RegExpExecArray | null;
+    while ((m = atRegex.exec(userText)) !== null) {
+      const afterAt = (m[1] || "").trim();
+      if (!afterAt) continue;
+      const afterLower = afterAt.toLowerCase();
+      const firstWord = afterLower.split(/[\s，。！？,.;:：]/)[0] || "";
+      if (reserved.has(firstWord)) continue;
+
+      for (const pair of tokenPairs) {
+        if (afterLower.startsWith(pair.tokenLower)) {
+          const isAsciiToken = /^[a-z0-9._-]+$/i.test(pair.token);
+          const nextChar = afterAt.slice(pair.token.length, pair.token.length + 1);
+          if (isAsciiToken && nextChar && /[a-z0-9_]/i.test(nextChar)) {
+            continue;
+          }
+          if (!matchedTargets.has(pair.targetKey)) {
+            matchedTargets.set(pair.targetKey, pair.groupMember);
+          }
+          break;
+        }
+      }
+    }
+
+    if (matchedTargets.size !== 1) {
+      return null;
+    }
+    const onlyTarget = Array.from(matchedTargets.values())[0];
+    return onlyTarget || null;
   }
 
   /**
@@ -3977,12 +4106,17 @@ export class SopKernel {
       role: "user" | "assistant" | "system";
       content: string;
       personaId?: string;
+      attachments?: ChatAttachment[];
+      activePersonaId?: string;
+      latestTopicSummary?: string;
       meta?: Record<string, unknown>;
     },
   ): { message: ChatMessage; room: VirtualRoom } {
     const room = this.requireRoom(roomId);
     const trimmed = String(payload.content || "").trim();
-    if (!trimmed) {
+    const attachments =
+      payload.attachments && payload.attachments.length > 0 ? payload.attachments : undefined;
+    if (!trimmed && !attachments) {
       throw new Error("Message content is required");
     }
     const nowMs = Math.max(Date.now(), (room.clearedTs ?? 0) + 1);
@@ -4006,6 +4140,7 @@ export class SopKernel {
       personaName: persona?.name,
       personaAvatar: persona?.avatar,
       content: trimmed,
+      ...(attachments ? { attachments } : {}),
       createdAt: now,
       estimatedTokens: tokens,
       meta: {
@@ -4027,6 +4162,12 @@ export class SopKernel {
       room.lastMessagePreview =
         formatMessagePreview(msg, room.kind === "group" || room.personas.length > 1) ||
         room.lastMessagePreview;
+    }
+    if (payload.activePersonaId && room.personas.some((p) => p.id === payload.activePersonaId)) {
+      room.activePersonaId = payload.activePersonaId;
+    }
+    if (payload.latestTopicSummary?.trim()) {
+      room.latestTopicSummary = payload.latestTopicSummary.trim();
     }
     room.updatedAt = now;
     this.storage.saveRoom(room);

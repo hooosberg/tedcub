@@ -531,7 +531,7 @@ export const ContactsSidebar = React.memo(function ContactsSidebar({
       {multiSelectMode && (
         <div
           data-contacts-multiselect-bar="true"
-          className="shrink-0 border-t border-slate-200/80 bg-white/95 px-3 py-2.5 backdrop-blur-md"
+          className="shrink-0 border-t border-slate-200/80 bg-white/95 px-3 py-2.5"
         >
           {(() => {
             const totalSelected = selectedGroupIds.size + selectedPersonaIds.size;
@@ -613,7 +613,7 @@ export const ContactsSidebar = React.memo(function ContactsSidebar({
           role="menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed z-50 w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl backdrop-blur-md"
+          className="fixed z-50 w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
         >
           <button
             type="button"

@@ -234,6 +234,11 @@ export function DraftStage({
             health={health}
             rooms={rooms}
             enableMentions={enableMentions}
+            mentionStatusHint={
+              language === "en"
+                ? "New chat · @ picks partners for this turn"
+                : "新对话 · 可单选或多选引入搭档"
+            }
             minRows={2}
             placeholder={t("draft.placeholder")}
             onChange={onInputChange}

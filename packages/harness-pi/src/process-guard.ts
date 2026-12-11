@@ -339,8 +339,31 @@ export async function probeProcessTreeActivity(
 export class RoomExecutionGuard {
   private readonly executions = new Map<string, InternalTrackedExecution>();
   private readonly reaperEvents: ProcessReaperEvent[] = [];
+  private readonly presenceListeners = new Set<(activeCount: number) => void>();
   private totalReapedCount = 0;
   private exitHookRegistered = false;
+
+  onActiveCountChange(listener: (activeCount: number) => void): () => void {
+    this.presenceListeners.add(listener);
+    return () => {
+      this.presenceListeners.delete(listener);
+    };
+  }
+
+  getActiveCount(): number {
+    return this.executions.size;
+  }
+
+  private notifyActiveCountChange(): void {
+    const count = this.executions.size;
+    for (const listener of Array.from(this.presenceListeners)) {
+      try {
+        listener(count);
+      } catch {
+        this.presenceListeners.delete(listener);
+      }
+    }
+  }
 
   private ensureExitHook(): void {
     if (this.exitHookRegistered) return;
@@ -394,6 +417,7 @@ export class RoomExecutionGuard {
       terminated: false,
     };
     this.executions.set(id, entry);
+    this.notifyActiveCountChange();
 
     return {
       id,
@@ -406,7 +430,9 @@ export class RoomExecutionGuard {
         if (patch.detail !== undefined) current.detail = patch.detail;
       },
       unregister: () => {
-        this.executions.delete(id);
+        if (this.executions.delete(id)) {
+          this.notifyActiveCountChange();
+        }
       },
     };
   }
@@ -415,6 +441,7 @@ export class RoomExecutionGuard {
     if (entry.terminated) return false;
     entry.terminated = true;
     this.executions.delete(entry.id);
+    this.notifyActiveCountChange();
     this.recordReaperEvent(entry, reason, force);
     try {
       entry.terminate(reason, force);

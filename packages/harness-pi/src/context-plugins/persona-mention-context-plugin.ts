@@ -8,7 +8,7 @@ import {
 import type { TurnContextContribution, TurnContextPlugin, TurnContextPluginInput } from "./types.js";
 
 const RESERVED_MENTIONS = new Set(["所有人", "全体", "all"]);
-const MAX_MENTIONED_PERSONAS = 3;
+const MAX_MENTIONED_PERSONAS = 5;
 
 export function extractPersonaShortName(fullName: string): string {
   const cleaned = fullName.trim();
@@ -50,7 +50,7 @@ function findMentionedSources(
   const seenRoomIds = new Set<string>();
 
   // Find every `@` boundary (start of text or preceded by whitespace / CJK punctuation)
-  const atRegex = /(?:^|[\s，。！？,.;:：()（）【】\[\]「」])@([^\n]{1,40})/g;
+  const atRegex = /(?:^|(?<=[\s，。！？,.;:：()（）【】\[\]「」]))@([^\n@]{1,40})/g;
   let m: RegExpExecArray | null;
   while ((m = atRegex.exec(userText)) !== null) {
     const afterAt = (m[1] || "").trim();
@@ -105,7 +105,7 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
       if (r.kind === "group") {
         const groupName = (r.name || "").trim();
         const groupShort = extractPersonaShortName(groupName);
-        const tokens = Array.from(new Set([groupName, groupShort].filter((t) => t.length >= 2)));
+        const tokens = Array.from(new Set([groupName, groupShort].filter((t) => t.length >= 1)));
         if (tokens.length === 0) continue;
         sources.push({
           kind: "group",
@@ -128,7 +128,7 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
       const roomName = r.name.trim();
       const roomShort = extractPersonaShortName(roomName);
       const tokens = Array.from(
-        new Set([fullName, shortName, roomName, roomShort].filter((t) => t.length >= 2)),
+        new Set([fullName, shortName, roomName, roomShort].filter((t) => t.length >= 1)),
       );
       if (tokens.length === 0) continue;
 

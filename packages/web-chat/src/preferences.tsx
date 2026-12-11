@@ -146,6 +146,25 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     };
     window.addEventListener("tedcub:system-appearance", handleNativeAppearance);
 
+    let nativeOccluded = document.documentElement.dataset.tedcubOccluded === "true";
+    const syncOcclusionDataset = () => {
+      const occluded = nativeOccluded || document.hidden;
+      document.documentElement.dataset.tedcubOccluded = occluded ? "true" : "false";
+    };
+    const handleNativeOcclusion = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ occluded?: boolean }>).detail;
+      if (typeof detail?.occluded === "boolean") {
+        nativeOccluded = detail.occluded;
+        syncOcclusionDataset();
+      }
+    };
+    const handleVisibilityChange = () => {
+      syncOcclusionDataset();
+    };
+    syncOcclusionDataset();
+    window.addEventListener("tedcub:window-occlusion", handleNativeOcclusion);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
     if (isNativeMacShell()) {
       void shellBridge.getSystemAppearance?.().then((appearance) => {
         if (!cancelled && (appearance === "dark" || appearance === "light")) {
@@ -156,6 +175,8 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       return () => {
         cancelled = true;
         window.removeEventListener("tedcub:system-appearance", handleNativeAppearance);
+        window.removeEventListener("tedcub:window-occlusion", handleNativeOcclusion);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
       };
     }
 
@@ -163,6 +184,8 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       return () => {
         cancelled = true;
         window.removeEventListener("tedcub:system-appearance", handleNativeAppearance);
+        window.removeEventListener("tedcub:window-occlusion", handleNativeOcclusion);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
       };
     }
 
@@ -175,6 +198,8 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     return () => {
       cancelled = true;
       window.removeEventListener("tedcub:system-appearance", handleNativeAppearance);
+      window.removeEventListener("tedcub:window-occlusion", handleNativeOcclusion);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
       mq.removeEventListener("change", onChange);
     };
   }, []);

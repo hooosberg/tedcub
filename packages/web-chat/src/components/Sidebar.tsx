@@ -13,12 +13,14 @@ import {
   Search,
   Settings,
   Trash2,
+  Users,
   X,
 } from "lucide-react";
 import {
   api,
   type GlobalMessageSearchResult,
   type HealthInfo,
+  type Persona,
   type VirtualRoom,
 } from "../api";
 import { isAutoConjuredHostPersona, isEphemeralSquadPersona } from "../plugins/squad-board";
@@ -40,6 +42,7 @@ interface SidebarProps {
   activeTurnStartedAtByRoom?: Record<string, number>;
   draftMode: boolean;
   health: HealthInfo | null;
+  hasAppUpdate?: boolean;
   width?: number;
   hideRightBorder?: boolean;
   /** True only in mobile overlay drawer when the desktop ActivityRail is hidden */
@@ -50,6 +53,11 @@ interface SidebarProps {
   onTogglePin: (room: VirtualRoom) => void;
   onRequestDeleteRoom: (room: VirtualRoom) => void;
   onRequestBatchDeleteRooms?: (rooms: VirtualRoom[], onDone?: () => void) => void;
+  onRequestBatchCreateGroup?: (
+    rooms: VirtualRoom[],
+    personas: Persona[],
+    onDone?: () => void,
+  ) => void;
   onOpenSettings: () => void;
 }
 
@@ -306,6 +314,7 @@ export const Sidebar = React.memo(function Sidebar({
   activeTurnStartedAtByRoom,
   draftMode,
   health,
+  hasAppUpdate = false,
   width,
   hideRightBorder = false,
   showBrandAndSettings = false,
@@ -315,6 +324,7 @@ export const Sidebar = React.memo(function Sidebar({
   onTogglePin,
   onRequestDeleteRoom,
   onRequestBatchDeleteRooms,
+  onRequestBatchCreateGroup,
   onOpenSettings,
 }: SidebarProps) {
   const { language, t } = useAppPreferences();
@@ -510,6 +520,32 @@ export const Sidebar = React.memo(function Sidebar({
     [visibleRooms, visibleLimit, isSearching, showAllSearchRooms],
   );
   const remainingRoomsCount = Math.max(0, visibleRooms.length - renderedRooms.length);
+
+  const selectedRooms = useMemo(() => {
+    if (!multiSelectMode || selectedRoomIds.size === 0) return [];
+    return visibleRooms.filter((r) => selectedRoomIds.has(r.id));
+  }, [multiSelectMode, selectedRoomIds, visibleRooms]);
+
+  const selectedGroupPersonas = useMemo(() => {
+    if (selectedRooms.length === 0) return [];
+    const seen = new Set<string>();
+    const result: Persona[] = [];
+    for (const room of selectedRooms) {
+      const candidates =
+        room.kind === "group"
+          ? room.personas.filter(
+              (p) => !isEphemeralSquadPersona(p) && !isAutoConjuredHostPersona(p),
+            )
+          : room.personas;
+      const list = candidates.length > 0 ? candidates : room.personas;
+      for (const p of list) {
+        if (!p?.id || seen.has(p.id)) continue;
+        seen.add(p.id);
+        result.push(p);
+      }
+    }
+    return result;
+  }, [selectedRooms]);
 
   // Ensure externally jumped rooms (e.g. clicking Chats rail icon to jump to next unread) are visible & scrolled in view
   useEffect(() => {
@@ -911,7 +947,7 @@ export const Sidebar = React.memo(function Sidebar({
       {multiSelectMode && (
         <div
           data-sidebar-multiselect-bar="true"
-          className="shrink-0 border-t border-slate-200/80 bg-white/95 px-3 py-2.5 backdrop-blur-md"
+          className="shrink-0 border-t border-slate-200/80 bg-white/95 px-3 py-2.5"
         >
           <div className="mb-2 flex items-center justify-between text-[11.5px]">
             <span className="font-medium text-slate-700">
@@ -953,27 +989,46 @@ export const Sidebar = React.memo(function Sidebar({
               </button>
             </div>
           </div>
-          <button
-            type="button"
-            disabled={selectedRoomIds.size === 0}
-            onClick={() => {
-              const targets = visibleRooms.filter((r) => selectedRoomIds.has(r.id));
-              if (targets.length === 0) return;
-              if (onRequestBatchDeleteRooms) {
-                onRequestBatchDeleteRooms(targets, exitMultiSelect);
-              } else if (targets.length === 1) {
-                onRequestDeleteRoom(targets[0]);
-              }
-            }}
-            className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>
-              {language === "en"
-                ? `Delete (${selectedRoomIds.size})`
-                : `批量删除 (${selectedRoomIds.size})`}
-            </span>
-          </button>
+          <div className={onRequestBatchCreateGroup ? "grid grid-cols-2 gap-2" : ""}>
+            {onRequestBatchCreateGroup && (
+              <button
+                type="button"
+                disabled={selectedGroupPersonas.length === 0}
+                onClick={() => {
+                  if (selectedRooms.length === 0 || selectedGroupPersonas.length === 0) return;
+                  onRequestBatchCreateGroup(selectedRooms, selectedGroupPersonas, exitMultiSelect);
+                }}
+                className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                <Users className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">
+                  {language === "en"
+                    ? `Group (${selectedGroupPersonas.length})`
+                    : `建群 (${selectedGroupPersonas.length})`}
+                </span>
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={selectedRoomIds.size === 0}
+              onClick={() => {
+                if (selectedRooms.length === 0) return;
+                if (onRequestBatchDeleteRooms) {
+                  onRequestBatchDeleteRooms(selectedRooms, exitMultiSelect);
+                } else if (selectedRooms.length === 1) {
+                  onRequestDeleteRoom(selectedRooms[0]);
+                }
+              }}
+              className="flex w-full items-center justify-center gap-1.5 rounded-xl bg-rose-600 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {language === "en"
+                  ? `Delete (${selectedRoomIds.size})`
+                  : `删除 (${selectedRoomIds.size})`}
+              </span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -983,7 +1038,7 @@ export const Sidebar = React.memo(function Sidebar({
           role="menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed z-50 w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl backdrop-blur-md"
+          className="fixed z-50 w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
         >
           <button
             type="button"
@@ -1050,12 +1105,20 @@ export const Sidebar = React.memo(function Sidebar({
               <Settings className="h-4 w-4 shrink-0 text-slate-500" />
               <span className="truncate font-medium">{t("common.settings")}</span>
             </span>
-            <span
-              title={isLive ? `${t("sidebar.modelOnline")}: ${health?.llm.model}` : t("sidebar.demoMode")}
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                isLive ? "bg-emerald-500" : "bg-amber-400"
-              }`}
-            />
+            <span className="flex shrink-0 items-center gap-1.5">
+              {hasAppUpdate && (
+                <span
+                  title={language === "en" ? "Software update available" : "有可用软件更新"}
+                  className="h-2 w-2 rounded-full bg-rose-500"
+                />
+              )}
+              <span
+                title={isLive ? `${t("sidebar.modelOnline")}: ${health?.llm.model}` : t("sidebar.demoMode")}
+                className={`h-2 w-2 shrink-0 rounded-full ${
+                  isLive ? "bg-emerald-500" : "bg-amber-400"
+                }`}
+              />
+            </span>
           </button>
         </div>
       )}

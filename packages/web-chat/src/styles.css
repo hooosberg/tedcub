@@ -133,6 +133,14 @@
   }
 }
 
+/* Pause infinite decorative animations when window is hidden or occluded to keep idle GPU at 0% */
+html[data-tedcub-occluded="true"] .chat-typing-cursor,
+html[data-tedcub-occluded="true"] .thinking-shimmer-text,
+html[data-tedcub-occluded="true"] .thinking-caret,
+html[data-tedcub-occluded="true"] .animate-pulse {
+  animation-play-state: paused !important;
+}
+
 .thinking-caret {
   display: inline-block;
   width: 1.5px;

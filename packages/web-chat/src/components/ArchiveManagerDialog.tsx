@@ -569,7 +569,7 @@ export function ArchiveManagerDialog({
                 {moreMenuOpen && (
                   <div
                     role="menu"
-                    className="absolute right-0 top-full z-40 mt-1.5 w-48 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl backdrop-blur-md"
+                    className="absolute right-0 top-full z-40 mt-1.5 w-48 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
                   >
                     <a
                       href="/api/archive/export"
@@ -844,7 +844,7 @@ export function ArchiveManagerDialog({
           role="menu"
           style={{ left: `${trashContextMenu.x}px`, top: `${trashContextMenu.y}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed z-[60] w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl backdrop-blur-md"
+          className="fixed z-[60] w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
         >
           <button
             type="button"

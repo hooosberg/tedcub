@@ -66,7 +66,9 @@ import {
   resolveInlineImageUrl,
 } from "../utils/file-link";
 import {
+  extractGroupReviewFromMessage,
   extractSquadPlanFromMessage,
+  resolveGroupDefaultSpeakerClient,
   SquadDispatchCard,
   type SquadDelegateSpec,
   type SquadDispatchRunRecord,
@@ -567,21 +569,30 @@ const LiveStreamingReplyBubble = React.memo(function LiveStreamingReplyBubble({
   const liveSquad = enableSquadPlugin
     ? extractSquadPlanFromMessage(smoothStreamingText, language)
     : { displayMarkdown: smoothStreamingText, plan: null, streamingDraftPending: false };
+  const liveReviewDraft = enableSquadPlugin
+    ? extractGroupReviewFromMessage(liveSquad.displayMarkdown, language)
+    : { displayMarkdown: liveSquad.displayMarkdown, reviewPlan: null, streamingDraftPending: false };
 
   return (
     <div className="w-full min-w-0 py-0.5 text-slate-800">
-      {liveSquad.displayMarkdown && (
+      {liveReviewDraft.displayMarkdown && (
         <MarkdownRenderer
-          text={liveSquad.displayMarkdown}
+          text={liveReviewDraft.displayMarkdown}
           streaming
           onOpenArtifact={onOpenArtifact}
         />
       )}
-      {liveSquad.streamingDraftPending && (
+      {(liveSquad.streamingDraftPending || liveReviewDraft.streamingDraftPending) && (
         <div className="mt-2 inline-flex items-center gap-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] font-medium text-slate-500 ring-1 ring-slate-200/70">
           <Loader2 className="h-3 w-3 animate-spin text-indigo-500" />
           <span>
-            {language === "en" ? "Preparing team plan…" : "正在整理群聊分工方案…"}
+            {liveReviewDraft.streamingDraftPending
+              ? language === "en"
+                ? "Assigning focused review angles…"
+                : "正在为成员分配错位审阅焦点…"
+              : language === "en"
+                ? "Preparing team plan…"
+                : "正在整理群聊分工方案…"}
           </span>
         </div>
       )}
@@ -821,11 +832,18 @@ const ChatMessageList = React.memo(function ChatMessageList({
                       const squadParsed = enableSquadPlugin
                         ? extractSquadPlanFromMessage(msg.content, language)
                         : { displayMarkdown: msg.content, plan: null, streamingDraftPending: false };
+                      const reviewParsed = enableSquadPlugin
+                        ? extractGroupReviewFromMessage(squadParsed.displayMarkdown, language)
+                        : {
+                            displayMarkdown: squadParsed.displayMarkdown,
+                            reviewPlan: null,
+                            streamingDraftPending: false,
+                          };
                       const recordKey = `${room.id}:${msg.id}`;
                       return (
                         <>
                           <MarkdownRenderer
-                            text={squadParsed.displayMarkdown}
+                            text={reviewParsed.displayMarkdown}
                             onOpenArtifact={onOpenArtifact}
                           />
                           {enableSquadPlugin && squadParsed.plan && (
@@ -1056,6 +1074,10 @@ export function ChatStage({
   const isPreventSleepLive = preventSleepEnabled && isRoomProcessRunning;
   const activePersona: Persona | null =
     room.personas.find((p) => p.id === room.activePersonaId) || room.personas[0] || null;
+  const defaultGroupSpeaker = useMemo(
+    () => (isGroup ? resolveGroupDefaultSpeakerClient(room) : null),
+    [isGroup, room],
+  );
   const isViewingHistoricalSegment = Boolean(
     viewingSegmentId && nextSegId && viewingSegmentId !== room.activeSegmentId,
   );
@@ -1282,6 +1304,16 @@ export function ChatStage({
   const startSmoothBottomChase = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
+    if (typeof document !== "undefined" && document.hidden) {
+      stopAutoChase();
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - target) >= 1) {
+        el.scrollTop = target;
+      }
+      lastScrollTopRef.current = el.scrollTop;
+      readingAnchorRef.current = { pinnedBottom: true };
+      return;
+    }
     const chase = scrollChaseRef.current;
     if (!chase.active) {
       chase.active = true;
@@ -2112,9 +2144,16 @@ export function ChatStage({
                           className="h-7 w-7 rounded-lg"
                           emojiClassName="text-sm"
                         />
-                        <span className="truncate text-xs font-semibold text-slate-900">
-                          {m.name}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-slate-900">
+                            {m.name}
+                          </div>
+                          {m.focus && (
+                            <div className="truncate text-[10.5px] text-indigo-600/90">
+                              {m.focus}
+                            </div>
+                          )}
+                        </div>
                       </div>
                       <span className="shrink-0 text-[10.5px] text-slate-400">
                         {m.status === "done" ? (
@@ -2143,6 +2182,45 @@ export function ChatStage({
                   </div>
                 ))}
               </div>
+
+              {liveReview.leadSummary && (
+                <div className="flex items-start gap-2.5 pt-1">
+                  <PersonaAvatar
+                    avatar={liveReview.leadSummary.avatar}
+                    name={liveReview.leadSummary.name}
+                    className="h-8 w-8 shrink-0 rounded-xl"
+                    emojiClassName="text-base"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="mb-1 flex items-center gap-1.5 text-[11px] text-slate-500">
+                      <span className="font-medium text-slate-700">
+                        {liveReview.leadSummary.name}
+                      </span>
+                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600">
+                        {liveReview.leadSummary.status === "streaming" && (
+                          <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                        )}
+                        {language === "en" ? "Main-Line Report" : "主控汇总报告"}
+                      </span>
+                    </div>
+                    <div className="w-full py-0.5 text-slate-800">
+                      {liveReview.leadSummary.text ? (
+                        <MarkdownRenderer
+                          text={liveReview.leadSummary.text}
+                          streaming={liveReview.leadSummary.status === "streaming"}
+                          onOpenArtifact={onOpenArtifact}
+                        />
+                      ) : (
+                        <div className="text-xs text-slate-400">
+                          {language === "en"
+                            ? "Consolidating everyone's feedback…"
+                            : "正在整合各方意见并形成主线结论…"}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -2158,7 +2236,7 @@ export function ChatStage({
               onClick={() => scrollToBottom(true)}
               title={language === "en" ? "Scroll to bottom" : "回到底部"}
               aria-label={language === "en" ? "Scroll to bottom" : "回到底部"}
-              className="absolute bottom-full left-1/2 z-20 mb-2.5 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-slate-200/90 bg-white/95 text-slate-600 shadow-md backdrop-blur-sm transition-all hover:bg-slate-900 hover:text-white"
+              className="absolute bottom-full left-1/2 z-20 mb-2.5 flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-slate-200/90 bg-white/95 text-slate-600 shadow-md transition-all hover:bg-slate-900 hover:text-white"
             >
               <ArrowDown className="h-4 w-4" />
             </button>
@@ -2195,13 +2273,34 @@ export function ChatStage({
               roomPreferredLlm={room.preferredLlm}
               roomAuthState={room.authState}
               enableMentions={enableMentions}
+              mentionStatusHint={
+                isGroup
+                  ? defaultGroupSpeaker?.persona
+                    ? defaultGroupSpeaker.isPipelineCoordinated
+                      ? language === "en"
+                        ? `Lead: ${defaultGroupSpeaker.persona.name}`
+                        : `当前主控：${defaultGroupSpeaker.persona.name} · 多选仅本轮`
+                      : language === "en"
+                        ? `Current: ${defaultGroupSpeaker.persona.name} (1-pick switches, multi is 1-turn)`
+                        : `当前：${defaultGroupSpeaker.persona.name} · 选1人切换，多选仅本轮`
+                    : undefined
+                  : activePersona
+                    ? language === "en"
+                      ? `Main chat: ${activePersona.name} (@ is 1-turn only)`
+                      : `主线：${activePersona.name} · @仅本轮生效`
+                    : undefined
+              }
               placeholder={
                 sending || reviewRunning
                   ? language === "en"
                     ? "Running… type to append & merge mid-flight, or press Esc to stop"
                     : "AI 思考/执行中… 可直接输入追加想法点击发送（断点续传），或按 Esc 停止"
                   : isGroup
-                    ? t("chat.composerGroupPlaceholder")
+                    ? !defaultGroupSpeaker?.isPipelineCoordinated && defaultGroupSpeaker?.persona
+                      ? language === "en"
+                        ? `Message @member like a 1-on-1 chat, or send directly to ${defaultGroupSpeaker.persona.name} (@all for coordinated review/tasks)…`
+                        : `输入 @ 某位搭档如同单独聊天，直接发则继续与「${defaultGroupSpeaker.persona.name}」对话（@所有人 由主控统筹协同）…`
+                      : t("chat.composerGroupPlaceholder")
                     : t("chat.composerPlaceholder")
               }
               onChange={onInputChange}

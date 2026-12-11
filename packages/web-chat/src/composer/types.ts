@@ -22,6 +22,8 @@ export interface ComposerSuggestion {
   sublabel: string;
   avatar: string;
   badge?: string;
+  /** When true, clicking this item immediately inserts & closes instead of toggling multi-select (e.g. `@所有人`). */
+  disableMultiSelect?: boolean;
 }
 
 /**
@@ -33,6 +35,7 @@ export interface ComposerTriggerPlugin {
   readonly id: string;
   readonly trigger: string;
   readonly headerText: string;
+  readonly multiSelect?: boolean;
   readonly emptyText: (query: string) => string;
   match(beforeCaret: string, caretIndex: number): ComposerTriggerMatch | null;
   getSuggestions(query: string, ctx: ComposerPluginContext): ComposerSuggestion[];

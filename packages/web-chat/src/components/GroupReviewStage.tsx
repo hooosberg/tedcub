@@ -9,9 +9,20 @@ export interface LiveReviewMemberState {
   name: string;
   avatar: string;
   role: string;
+  focus?: string;
   status: "waiting" | "streaming" | "done" | "error";
   text: string;
   durationMs?: number;
+  error?: string;
+}
+
+export interface LiveReviewLeadSummaryState {
+  personaId: string;
+  name: string;
+  avatar: string;
+  role: string;
+  status: "streaming" | "done" | "error";
+  text: string;
   error?: string;
 }
 
@@ -19,6 +30,7 @@ export interface LiveReviewState {
   reviewId: string;
   topic: string;
   members: LiveReviewMemberState[];
+  leadSummary?: LiveReviewLeadSummaryState;
 }
 
 interface ReviewRound {

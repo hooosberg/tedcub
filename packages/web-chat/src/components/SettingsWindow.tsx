@@ -23,6 +23,7 @@ import type {
 } from "../api";
 import type { I18nKey } from "../i18n";
 import type { UiPluginId, UiPluginStateMap } from "../plugins";
+import type { AppUpdateState } from "../shell-bridge";
 import type { SettingsSubTabState } from "../workspace-state";
 import { useAppPreferences } from "../preferences";
 import { AboutSettingsPanel } from "./AboutSettingsPanel";
@@ -136,6 +137,8 @@ export function SettingsWindow({
   onTrailAdded,
   onSynced,
   onLoadTabData,
+  appUpdateState,
+  onAppUpdateStateChange,
 }: {
   open: boolean;
   activeTab: SettingsTabId;
@@ -182,6 +185,8 @@ export function SettingsWindow({
   onTrailAdded: (trails: TrailEntry[]) => void;
   onSynced: (msg: string, ok: boolean) => void;
   onLoadTabData?: (tab: SettingsTabId) => void;
+  appUpdateState?: AppUpdateState | null;
+  onAppUpdateStateChange?: (next: AppUpdateState | null) => void;
 }) {
   const { t, language } = useAppPreferences();
   const isZh = language === "zh-CN";
@@ -206,12 +211,32 @@ export function SettingsWindow({
   const systemItems = SETTINGS_NAV_ITEMS.filter((i) => i.group === "system");
   const infoItems = SETTINGS_NAV_ITEMS.filter((i) => i.group === "info");
 
+  const hasAppUpdate =
+    appUpdateState?.status === "available" ||
+    appUpdateState?.status === "downloading" ||
+    appUpdateState?.status === "verifying" ||
+    appUpdateState?.status === "installing";
+
   const renderBadge = (id: SettingsTabId) => {
     if (id === "sop" && hub?.connected) {
       return (
         <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
           {hub.nodes.length}
         </span>
+      );
+    }
+    if (id === "about" && hasAppUpdate) {
+      return (
+        <span
+          title={
+            appUpdateState?.release?.version
+              ? isZh
+                ? `发现新版本 v${appUpdateState.release.version}`
+                : `Update available: v${appUpdateState.release.version}`
+              : undefined
+          }
+          className="h-2 w-2 shrink-0 rounded-full bg-rose-500"
+        />
       );
     }
     return null;
@@ -471,6 +496,8 @@ export function SettingsWindow({
               {activeTab === "about" && (
                 <AboutSettingsPanel
                   health={health}
+                  updateState={appUpdateState}
+                  onUpdateStateChange={onAppUpdateStateChange}
                   onOpenAiSetup={() => onTabChange("model")}
                 />
               )}

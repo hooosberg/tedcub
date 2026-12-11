@@ -217,9 +217,35 @@ function LiveElapsedTimer({ startedAt }: { startedAt: number | null }) {
 
   useEffect(() => {
     const origin = startedAt && startedAt > 0 ? startedAt : Date.now();
-    setElapsedMs(Math.max(0, Date.now() - origin));
-    const timer = window.setInterval(() => setElapsedMs(Math.max(0, Date.now() - origin)), 500);
-    return () => window.clearInterval(timer);
+    let timer: number | null = null;
+
+    const syncNow = () => setElapsedMs(Math.max(0, Date.now() - origin));
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(syncNow, 1_000);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        syncNow();
+        startTimer();
+      }
+    };
+
+    syncNow();
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [startedAt]);
 
   if (elapsedMs < 600) return null;
@@ -422,6 +448,28 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
     };
 
     const ensureLoop = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        const state = animStateRef.current;
+        if (state.rafId !== null) {
+          cancelAnimationFrame(state.rafId);
+          state.rafId = null;
+        }
+        const contentH = trackEl.scrollHeight;
+        const isWanting = wantWaterfallRef.current;
+        const targetHeight = isWanting ? Math.min(contentH, MAX_WATERFALL_HEIGHT_PX) : 0;
+        const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+        state.height = targetHeight;
+        state.offset = targetOffset;
+        state.lastTs = null;
+        viewportEl.style.height = `${Math.max(0, targetHeight).toFixed(2)}px`;
+        viewportEl.style.opacity = isWanting ? "1" : "0";
+        viewportEl.classList.toggle("thinking-waterfall-viewport--faded", targetOffset > 2);
+        trackEl.style.transform = `translate3d(0, -${Math.max(0, targetOffset).toFixed(2)}px, 0)`;
+        if (!isWanting && targetHeight <= 0.4) {
+          setRenderWaterfall(false);
+        }
+        return;
+      }
       if (animStateRef.current.rafId === null) {
         animStateRef.current.lastTs = null;
         animStateRef.current.rafId = requestAnimationFrame(stepMotion);
@@ -436,9 +484,17 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       ro.observe(trackEl);
     }
 
+    const onVisibility = () => {
+      if (!document.hidden) {
+        ensureLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+
     return () => {
       ensureLoopRef.current = null;
       ro?.disconnect();
+      document.removeEventListener("visibilitychange", onVisibility);
       if (animStateRef.current.rafId !== null) {
         cancelAnimationFrame(animStateRef.current.rafId);
         animStateRef.current.rafId = null;

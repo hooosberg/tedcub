@@ -11,6 +11,7 @@ export * from "./service-lifecycle.js";
 export * from "./ios-simulator-plugin.js";
 export * from "./auto-bootstrap.js";
 export * from "./process-guard.js";
+export { disposeIdleAgyAcpDaemons } from "./agy-acp-client.js";
 export * from "./gemini-cli.js";
 export * from "./external-cli.js";
 export * from "./summary.js";

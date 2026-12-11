@@ -78,6 +78,13 @@ export interface NativePickedLocalPathItem {
   mimeType: string;
 }
 
+export interface NativeSoundPlayPayload {
+  soundId: string;
+  url: string;
+  volume: number;
+  isPreview?: boolean;
+}
+
 export interface DesktopShellBridge {
   getShellInfo(): Promise<OsShellInfo>;
   pickDirectory(prompt?: string): Promise<string | null>;
@@ -97,6 +104,7 @@ export interface DesktopShellBridge {
   getUpdateState?(): Promise<AppUpdateState | null>;
   checkForUpdates?(): Promise<AppUpdateState | null>;
   installUpdate?(): Promise<AppUpdateState | null>;
+  playNotificationSound?(payload: NativeSoundPlayPayload): Promise<boolean>;
 }
 
 declare global {
@@ -311,6 +319,17 @@ export const shellBridge: DesktopShellBridge = {
       }
     }
     return null;
+  },
+
+  async playNotificationSound(payload: NativeSoundPlayPayload): Promise<boolean> {
+    if (window.TedcubNativeShell?.playNotificationSound) {
+      try {
+        return Boolean(await window.TedcubNativeShell.playNotificationSound(payload));
+      } catch {
+        return false;
+      }
+    }
+    return false;
   },
 };
 
