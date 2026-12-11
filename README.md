@@ -118,32 +118,85 @@ flowchart LR
 
 ---
 
-## Engineering Deep Dive: Context U-Curve & KV Cache Optimization
+## Engineering Deep Dive: Zero-Compression Chat & KV Cache Optimization
 
-Running long-horizon agent tasks (hundreds of tool calls) creates a sharp tension between cost, latency, and prefix KV Cache reuse. Based on **3,241 real execution steps** across five multi-step workflows (mean growth `g = 2,139 tokens/step`, cold-start base `21,651` tokens), we measured a clear **U-shaped cost curve**:
+> **No Manual `/compact` · No Lossy Context Compression · Continuous Chat**
+> Most AI clients either force users to manually run `/compact` or destructively summarize old turns mid-conversation. **Tedcub uses neither.** The user always sees one unbroken, lossless conversation saved verbatim in local SQLite — while under the hood, Tedcub cuts token throughput by **48%–57%** and lifts KV Cache hit rate from **0% to 88.4%** using four deterministic mechanisms.
+
+### Front-Stage vs. Back-Stage: How Seamless Segmentation Works
+
+```mermaid
+flowchart TB
+    subgraph Front["Front Stage · What You See (Never Breaks, Zero Lossy Summary)"]
+        direction LR
+        T1["Turn 1: Inspect code"] --> T8["Turn 8: Run tests"] --> T9["Turn 9: Build UI (Seamless!)"]
+    end
+    subgraph Back["Back Stage · 1:1 Model Segments (60k Soft / 90k Hard Cutoff)"]
+        direction LR
+        S1["seg_001 · Sealed at 64.2k<br/>Saved verbatim in SQLite"] -->|"1–3ms Baton + 2-turn tail"| S2["seg_002 · Starts at ~23k<br/>New CLI session + frozen prefix"]
+    end
+    Front -. "Silent mapping (no manual /compact)" .-> Back
+```
+
+### Step-by-Step Visual Breakdown (Markdown Edition)
+
+**Step 1 · Byte-Frozen Prefix + Tail State (`0.0%` → `88.4%` KV Cache Hit)**
+Prefix KV Cache requires byte-for-byte identity from Byte 0. Moving dynamic step progress and `room.assets` (which previously grew up to `121` paths / `14k` tokens at Position 0) to `dynamicTurnContext` at the tail keeps the segment prefix `100%` frozen:
+
+```text
+Prompt Layout: [ 🔒 Frozen Persona & SOP ] + [ 🔒 Append-Only Chat ] + [ ⚡ Tail State + New Prompt ]
+                 └─────────────── 88.4% KV Cache Hit ────────────────┘   └──── Compute ~11.6% ────┘
+
+Uncached Input Tokens (Live ACP):
+Before (Dynamic at Byte 0)   ████████████████████  31,416 tok  (0.0% KV hit · 8.30s E2E)
+Tedcub Turn 2 (Frozen Head)  ██                     2,941 tok  (87.0% KV hit)
+Tedcub Turn 3 (Frozen Head)  █                      2,679 tok  (88.4% KV hit · 2.77s E2E, -67%)
+```
+
+**Step 2 · Dual-Track Watermark Normalizer (`98.5%` → `3.0%` False Rollovers)**
+Black-box CLIs (`agy`, `claude`, `codex`, `opencode`) report `inputTokens` summed across every internal tool call in a turn, creating fake overflows. Direct APIs report `per-step` occupancy; CLIs declare `turn-cumulative` and normalize by `toolCount + 1`:
+
+```text
+Single-Turn Watermark (39 Tool Calls):
+Raw CLI Cumulative Report    ████████████████████  171.0k tok  (False overflow -> splits!)
+Tedcub ÷ (39 + 1) Normalized ███████                61.5k tok  (True active window)
+
+66-Turn Historical Replay (False Turn-1 Rollovers):
+Before                       ████████████████████  98.5% (65/66 turns)
+Tedcub (+ 120k safety cap)   █                      3.0% (2/66 turns · ~1.092M cold tokens saved)
+```
+
+**Step 3 · The U-Shaped Cost Curve (`60k Soft / 90k Hard` Sweet Spot)**
+Based on **3,241 real execution steps** across five multi-step workflows (mean growth `g = 2,139 tokens/step`, cold-start base `21,651` tokens), equivalent cost forms a sharp **U-curve**:
 
 <p align="center">
   <img src="./docs/assets/context-kv-u-curve.png" alt="Tedcub U-Curve Context Cost and Cross-Turn KV Cache Benchmark" width="940" />
 </p>
 
-1. **Left wall (rolling over too early)**: Resetting sessions every turn or at low thresholds (`<35k`) forces a full uncached cold-start prompt every turn and drops cross-turn KV Cache reuse to `0%`.
-2. **Right wall (never segmenting)**: Leaving an agent in one growing session pushes the context window to `161k–225k` on average (`277k–364k` peak) on a 550-tool-call workload. In our audit, **32%–60%** of steps crossed the `>=200k` 2x long-context pricing tier, pushing total throughput to **46.77M–57.63M** tokens.
-3. **Sweet spot (`50k–90k`, default `60k soft / 90k hard`)**: Equivalent cost bottoms out between `50k` and `90k` tokens while keeping `>=200k` cliff hits at **0%**. Even before fixing KV Cache reuse, staying inside this band cut total throughput on a 550-tool-call workload to **24.54M tokens (-48% to -57%)**.
+1. **Left wall (`<35k`, rolling over too early)**: Resets cold-start input every turn and drops cross-turn KV Cache reuse to `0%`.
+2. **Right wall (never segmenting)**: On a 550-tool-call workload, average context climbs to `161k–225k` (`277k–364k` peak), pushing **32%–60%** of steps into the `>=200k` 2x long-context pricing cliff (`46.77M–57.63M` total tokens).
+3. **Sweet spot (`50k–90k`, default `60k soft / 90k hard`)**: Keeps `>=200k` cliff hits at **0%** and cuts 550-tool-call throughput nearly in half:
 
-### Two Hidden Traps That Kill KV Cache in Multi-CLI Agents
+```text
+550-Tool-Call Total Throughput:
+Unsegmented High (60% >=200k 2x)  ████████████████████  57.63M tokens
+Unsegmented Low  (32% >=200k 2x)  ████████████████      46.77M tokens
+Tedcub 60k/90k   (0%  >=200k 2x)  ████████              24.54M tokens  (-48% to -57%)
+```
 
-When orchestrating heterogeneous external CLIs (`agy`, `claude`, `codex`, `opencode`) alongside direct APIs, two implementation details silently collapse cross-turn KV Cache hit rates to `0%`:
+**Step 4 · `<5ms` Deterministic Baton & 3-Tier Lazy Tool Profiles (`-71.1%`)**
+At rollover, Tedcub extracts modified paths, decisions, and `trails.log` `[x]` constraints deterministically in `1–3ms` (replacing `2.4–5.3s` blocking LLM summaries, with optional async polish in the background), while self-managed channels load only the tool schema tier needed:
 
-- **Cumulative turn traffic mistaken for active window size**: External agent CLIs report `inputTokens` summed across all internal tool calls within a turn (e.g. 39 tool calls reported as `171k` cumulative tokens when the actual window only holds `~61.5k`). Comparing cumulative traffic directly against a context limit triggered **98.5% (65/66)** false Turn-1 rollovers in historical replay.
-- **Dynamic state placed at Position 0**: Prefix KV Cache requires byte-for-byte identity from the start of the prompt. Putting per-turn step progress, decisions, unbounded `room.assets` lists (which grew up to 121 paths / 14k tokens), or Turn-1 persona headers inside `systemPrompt` invalidated the entire prefix on every turn.
+```text
+Post-Turn Rollover Handoff Latency:
+Sync LLM Summary (Blocking)       ████████████████████  2,436–5,280 ms (Freezes chat box)
+Tedcub Deterministic Baton        ▏                         1–3 ms (>99.8% faster, non-blocking)
 
-### How Tedcub Solves Both Without Breaking Black-Box CLIs
-
-Without modifying any external CLI's private local config files, Tedcub keeps changes inside its generic kernel (`sop-kernel`, `provider-plugins`, `harness-pi`):
-
-- **Dual-track watermark normalizer (`usageSemantics`)**: Direct APIs report `per-step` occupancy; black-box CLIs declare `turn-cumulative` and normalize by `toolCount + 1`, paired with `60k / 90k` rollover thresholds and a Turn-1 anti-thrash guard up to a `120k` emergency ceiling.
-- **Byte-frozen prefix + dynamic tail injection**: `systemPrompt` stays 100% byte-identical for the lifetime of a segment. Per-turn state, 12-item LRU-capped assets (filtering temp/frame noise), and dynamic SOP activations move into `dynamicTurnContext`, prepended only to the latest user message.
-- **Zero-blocking `<5ms` structured baton + lazy tool profiles**: At rollover, Tedcub extracts modified paths, decisions, and hard constraints deterministically in `1–5ms` (replacing `2.4–5.3s` blocking LLM summaries), while optional LLM polish runs asynchronously. Self-managed channels load `chat` (3 tools), `work` (11 tools), or `full` (17 tools), cutting casual-chat tool schema overhead by **71.1%**.
+3-Tier Lazy Tool Schema Footprint:
+chat (3 tools)                    █████                 -71.1% schema overhead
+work (11 tools)                   █████████████         Regular coding & file edits
+full (17 tools)                   ████████████████████  Full SOP orchestration
+```
 
 | Benchmark (Anonymized Aggregate) | Baseline (Before / Unsegmented) | Tedcub Optimized | Measured Delta |
 | :--- | :--- | :--- | :--- |
