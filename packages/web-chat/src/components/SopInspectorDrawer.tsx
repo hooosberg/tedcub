@@ -25,6 +25,7 @@ import {
   type TurnTrace,
   type VirtualRoom,
 } from "../api";
+import { MacOsPermissionsSection } from "./MacOsPermissionsSection";
 
 export function SopInspectorDrawer({
   open,
@@ -631,66 +632,70 @@ export function SopInspectorDrawer({
           </Tabs.Content>
 
           {/* Tab 4: Diagnostics */}
-          <Tabs.Content value="diag" className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-mono text-[11px] text-slate-400">
-                data/diagnostics/traces.jsonl
-              </span>
-              <button
-                type="button"
-                disabled={traces.length === 0}
-                onClick={() => setConfirmClearTraces(true)}
-                className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
-              >
-                <Trash2 className="h-3 w-3" />
-                全部清空
-              </button>
-            </div>
+          <Tabs.Content value="diag" className="flex-1 space-y-5 overflow-y-auto p-4 text-xs">
+            <MacOsPermissionsSection active={open && tab === "diag"} />
 
-            {traces.length === 0 ? (
-              <div className="py-10 text-center text-slate-400">
-                发送消息后这里会记录 SOP 激活耗时、TTFT 与模型延迟
-              </div>
-            ) : (
-              traces.map((tr) => (
-                <div
-                  key={tr.traceId}
-                  className="space-y-1 rounded-xl border border-slate-200/80 bg-white p-3"
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <span className="font-mono text-[11px] text-slate-400">
+                  data/diagnostics/traces.jsonl
+                </span>
+                <button
+                  type="button"
+                  disabled={traces.length === 0}
+                  onClick={() => setConfirmClearTraces(true)}
+                  className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-500 hover:bg-slate-100 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="truncate font-semibold text-slate-900">{tr.model}</span>
-                    <span
-                      className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
-                        tr.status === "error"
-                          ? "bg-rose-100 text-rose-700"
-                          : tr.status === "slow"
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-emerald-100 text-emerald-700"
-                      }`}
-                    >
-                      {(tr.timings.totalMs / 1000).toFixed(2)}s
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-500">
-                    SOP {tr.timings.preTurnMs}ms · 首字 {tr.timings.ttftMs ?? "-"}ms · 模型{" "}
-                    {tr.timings.llmTotalMs}ms
-                  </div>
-                  {tr.sopActivation && (
-                    <div className="text-[11px] text-emerald-700">
-                      SOP 内核：{tr.sopActivation.mode}
-                      {tr.sopActivation.matchedMasterId
-                        ? ` (${tr.sopActivation.matchedMasterId})`
-                        : ""}
-                    </div>
-                  )}
-                  <div className="text-[11px] text-slate-600">{tr.bottleneckHint}</div>
-                  <div className="truncate text-[10.5px] text-slate-400">
-                    「{tr.userPreview}」 · in:{tr.contextStats.inputTokens} out:
-                    {tr.contextStats.outputTokens}
-                  </div>
+                  <Trash2 className="h-3 w-3" />
+                  全部清空
+                </button>
+              </div>
+
+              {traces.length === 0 ? (
+                <div className="py-8 text-center text-slate-400">
+                  发送消息后这里会记录 SOP 激活耗时、TTFT 与模型延迟
                 </div>
-              ))
-            )}
+              ) : (
+                traces.map((tr) => (
+                  <div
+                    key={tr.traceId}
+                    className="space-y-1 rounded-xl border border-slate-200/80 bg-white p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate font-semibold text-slate-900">{tr.model}</span>
+                      <span
+                        className={`rounded-md px-1.5 py-0.5 font-mono text-[10.5px] font-semibold ${
+                          tr.status === "error"
+                            ? "bg-rose-100 text-rose-700"
+                            : tr.status === "slow"
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-emerald-100 text-emerald-700"
+                        }`}
+                      >
+                        {(tr.timings.totalMs / 1000).toFixed(2)}s
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      SOP {tr.timings.preTurnMs}ms · 首字 {tr.timings.ttftMs ?? "-"}ms · 模型{" "}
+                      {tr.timings.llmTotalMs}ms
+                    </div>
+                    {tr.sopActivation && (
+                      <div className="text-[11px] text-emerald-700">
+                        SOP 内核：{tr.sopActivation.mode}
+                        {tr.sopActivation.matchedMasterId
+                          ? ` (${tr.sopActivation.matchedMasterId})`
+                          : ""}
+                      </div>
+                    )}
+                    <div className="text-[11px] text-slate-600">{tr.bottleneckHint}</div>
+                    <div className="truncate text-[10.5px] text-slate-400">
+                      「{tr.userPreview}」 · in:{tr.contextStats.inputTokens} out:
+                      {tr.contextStats.outputTokens}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
           </Tabs.Content>
         </Tabs.Root>
   );

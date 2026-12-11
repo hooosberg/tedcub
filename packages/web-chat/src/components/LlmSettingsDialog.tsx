@@ -1,10 +1,158 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { FolderOpen, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import type { HealthInfo, LlmProviderMode } from "../api";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Download,
+  FolderOpen,
+  Loader2,
+  Lock,
+  RefreshCw,
+  ShieldCheck,
+  Sparkles,
+  Terminal,
+  Wrench,
+  X,
+} from "lucide-react";
+import {
+  api,
+  type HealthInfo,
+  type LlmProviderMode,
+  type ProviderModulePublicState,
+} from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
-import { AiSetupGuidePanel } from "./AiSetupGuidePanel";
+import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
+
+const MODULE_GROUPS: Array<{
+  key: string;
+  titleZh: string;
+  titleEn: string;
+  ids: LlmProviderMode[];
+}> = [
+  {
+    key: "free",
+    titleZh: "免费保底服务（常驻后台 · 开关同步启停）",
+    titleEn: "Free Fallback Services (Managed Background Daemons)",
+    ids: ["ninerouter", "zengate", "ollama"],
+  },
+  {
+    key: "cli",
+    titleZh: "本机外接 CLI（按需拉起 · 零后台常驻）",
+    titleEn: "Local External CLIs (On-Demand · Zero Background Daemon)",
+    ids: ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"],
+  },
+  {
+    key: "custom",
+    titleZh: "独立模型 API（无后台常驻）",
+    titleEn: "Custom Model API (Stateless)",
+    ids: ["openai-compatible"],
+  },
+];
+
+function formatPullBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function getCurrentApiBase(): string {
+  if (typeof window !== "undefined" && /^https?:\/\//i.test(window.location.origin)) {
+    return window.location.origin.replace(/\/$/, "");
+  }
+  return "http://127.0.0.1:3789";
+}
+
+function buildModuleAiSetupPrompt(params: {
+  id: LlmProviderMode;
+  title: string;
+  installCommand?: string;
+  loginCommand?: string;
+  isZh: boolean;
+}): string {
+  const { id, title, installCommand, loginCommand, isZh } = params;
+  const apiBase = getCurrentApiBase();
+  const moduleEndpoint = `${apiBase}/api/config/llm/modules/${encodeURIComponent(id)}`;
+  const healthUrl = `${apiBase}/api/health`;
+
+  if (id === "openai-compatible") {
+    return isZh
+      ? [
+          `请帮我给本机 Tedcub 开启「独立模型 API」模块：`,
+          `1. 询问或读取环境变量中的 Base URL、API Key 与模型名（多个模型用逗号分隔）。`,
+          `2. 调用本地接口持久化配置并开启模块：`,
+          "```bash",
+          `curl -s -X PATCH ${moduleEndpoint} -H "Content-Type: application/json" \\`,
+          `  -d '{"enabled":true,"baseUrl":"<BaseURL>","apiKey":"<API_KEY>","models":["<模型名>"]}'`,
+          "```",
+          `3. 确认返回 \`"applied":true\` 且 \`curl -s ${healthUrl}\` 正常，完成后通知我。`,
+        ].join("\n")
+      : [
+          `Please configure and enable the Custom OpenAI-Compatible API module in local Tedcub:`,
+          `1. Ask me for (or detect from env) Base URL, API Key, and model ID(s).`,
+          `2. Persist and enable the module via:`,
+          "```bash",
+          `curl -s -X PATCH ${moduleEndpoint} -H "Content-Type: application/json" \\`,
+          `  -d '{"enabled":true,"baseUrl":"<BASE_URL>","apiKey":"<API_KEY>","models":["<MODEL_ID>"]}'`,
+          "```",
+          `3. Confirm \`"applied":true\` and \`curl -s ${healthUrl}\` succeeds.`,
+        ].join("\n");
+  }
+
+  const stepsZh: string[] = [`请帮我在本机安装并打通 Tedcub 的「${title}」模块（\`${id}\`）：`];
+  const stepsEn: string[] = [`Please install and enable the "${title}" (\`${id}\`) module in my local Tedcub:`];
+  let stepNo = 1;
+  if (installCommand) {
+    stepsZh.push(`${stepNo}. 若未安装运行环境，请协助执行：\`${installCommand}\``);
+    stepsEn.push(`${stepNo}. If not installed yet, run: \`${installCommand}\``);
+    stepNo += 1;
+  }
+  if (loginCommand) {
+    stepsZh.push(`${stepNo}. 完成登录或启动本机服务：\`${loginCommand}\``);
+    stepsEn.push(`${stepNo}. Sign in or start the local service: \`${loginCommand}\``);
+    stepNo += 1;
+  }
+  if (id === "ollama") {
+    stepsZh.push(
+      `${stepNo}. 如本机尚无模型，可顺手拉取一个常用模型（如 \`ollama pull qwen3:8b\`），然后开启原生 Ollama 模块：`,
+    );
+    stepsEn.push(
+      `${stepNo}. If no models exist in \`ollama list\`, pull one (e.g. \`ollama pull qwen3:8b\`), then enable the native Ollama module:`,
+    );
+  } else {
+    stepsZh.push(`${stepNo}. 调用 Tedcub 模块接口开启该通道：`);
+    stepsEn.push(`${stepNo}. Enable this provider module in Tedcub:`);
+  }
+  const curlBlock = [
+    "```bash",
+    `curl -s -X PATCH ${moduleEndpoint} -H "Content-Type: application/json" -d '{"enabled":true}'`,
+    "```",
+  ].join("\n");
+  stepsZh.push(curlBlock);
+  stepsEn.push(curlBlock);
+  stepNo += 1;
+  stepsZh.push(
+    `${stepNo}. 确认返回 \`"applied":true\` 且 \`curl -s ${healthUrl}\` 中该模块已就绪，完成后告诉我即可。`,
+  );
+  stepsEn.push(
+    `${stepNo}. Confirm \`"applied":true\` and verify readiness via \`curl -s ${healthUrl}\`.`,
+  );
+  return (isZh ? stepsZh : stepsEn).join("\n");
+}
+
+function buildExternalMaintenancePrompt(kind: "install_mcp" | "upgrade", isZh: boolean): string {
+  const apiBase = getCurrentApiBase();
+  if (kind === "install_mcp") {
+    return isZh
+      ? `请帮我给本机 Tedcub 配置外部能力插件（MCP 工具）：\n1. 运行 \`curl -s ${apiBase}/api/setup/diagnostics\` 查看推荐的 \`recommendedMcps\` 清单。\n2. 询问我需要浏览器操控（Playwright）还是 SOP 记忆（sop-md）等插件，并协助完成外部安装与配置（不要修改 Tedcub 源码）。\n3. 完成后验证工具能被正常调用。`
+      : `Help me configure external MCP plugins for local Tedcub:\n1. Inspect \`recommendedMcps\` via \`curl -s ${apiBase}/api/setup/diagnostics\`.\n2. Ask which MCPs I need (e.g., Playwright or sop-md) and install/configure them externally without editing Tedcub source.\n3. Verify they work cleanly.`;
+  }
+  return isZh
+    ? `请帮我检查并更新本机 Tedcub 与 SOP.md 内核：\n1. 查看 \`curl -s ${apiBase}/api/health\` 的当前版本（\`app.displayVersion\` 与 \`sopCore.version\`）。\n2. 对比 https://github.com/hooosberg/tedcub 最新 Release，提示是否有新版本并协助下载升级。`
+    : `Help me check and update local Tedcub & SOP.md core:\n1. Inspect \`curl -s ${apiBase}/api/health\` (\`app.displayVersion\` and \`sopCore.version\`).\n2. Compare with the latest release at https://github.com/hooosberg/tedcub and guide me through upgrading.`;
+}
 
 export function LlmSettingsDialog({
   open,
@@ -36,61 +184,348 @@ export function LlmSettingsDialog({
   const { language } = useAppPreferences();
   const isZh = language === "zh-CN";
 
-  const [viewMode, setViewMode] = useState<"ai_setup" | "manual">(
-    !health || health.llm.mode === "demo" ? "ai_setup" : "manual",
-  );
-  const [mode, setMode] = useState<LlmProviderMode>("gemini-cli");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [model, setModel] = useState("gemini-4-hydrogen-high");
-  const [softTokenLimit, setSoftTokenLimit] = useState(12000);
+  const [showAutoBootstrap, setShowAutoBootstrap] = useState(false);
+
+  // Module interactive state
+  const [expandedModuleId, setExpandedModuleId] = useState<LlmProviderMode | null>(null);
+  const [busyModuleId, setBusyModuleId] = useState<LlmProviderMode | null>(null);
+  const [copiedCmdKey, setCopiedCmdKey] = useState<string | null>(null);
+  const [recheckingId, setRecheckingId] = useState<LlmProviderMode | null>(null);
+  const [moduleNotice, setModuleNotice] = useState<{
+    id: LlmProviderMode;
+    kind: "warn" | "ok";
+    text: string;
+  } | null>(null);
+  const [ollamaPullState, setOllamaPullState] = useState<{
+    model: string;
+    status: string;
+    percent: number;
+    completedBytes?: number;
+    totalBytes?: number;
+    error?: string;
+  } | null>(null);
+  const [ollamaCustomModel, setOllamaCustomModel] = useState("");
+  const ollamaPullAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      ollamaPullAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Custom OpenAI-compatible inline editor state
+  const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customApiKey, setCustomApiKey] = useState("");
+  const [customModelsText, setCustomModelsText] = useState("gpt-4.1");
+
+  // Context & workspace settings state
+  const [softTokenLimit, setSoftTokenLimit] = useState(60000);
   const [autoRolloverBaton, setAutoRolloverBaton] = useState(true);
   const [carryoverTurns, setCarryoverTurns] = useState(2);
   const [sopHubDir, setSopHubDir] = useState("");
   const [workspaceRootDir, setWorkspaceRootDir] = useState("");
-  const [saving, setSaving] = useState(false);
+  const [savingContext, setSavingContext] = useState(false);
+  const [contextSavedFlash, setContextSavedFlash] = useState(false);
+
+  const modulesById = useMemo(() => {
+    const map = new Map<LlmProviderMode, ProviderModulePublicState>();
+    for (const m of health?.modules || []) {
+      map.set(m.id as LlmProviderMode, m);
+    }
+    return map;
+  }, [health?.modules]);
+
+  const providersById = useMemo(() => {
+    const map = new Map<LlmProviderMode, NonNullable<HealthInfo["providers"]>[number]>();
+    for (const p of health?.providers || []) {
+      map.set(p.id as LlmProviderMode, p);
+    }
+    return map;
+  }, [health?.providers]);
 
   useEffect(() => {
-    if (open && health) {
-      setMode(health.llm.mode);
-      setBaseUrl(health.llm.baseUrl || "");
-      setModel(health.llm.model || "gemini-4-hydrogen-high");
-      setApiKey("");
-      setSoftTokenLimit(health.kernelConfig?.rolloverSoftTokenLimit || 12000);
-      setAutoRolloverBaton(health.kernelConfig?.autoRolloverBaton !== false);
-      setCarryoverTurns(health.kernelConfig?.rolloverCarryoverTurns ?? 2);
-      setSopHubDir(health.kernelConfig?.sopHubDir || "");
-      setWorkspaceRootDir(health.kernelConfig?.workspaceRootDir || "");
-    }
+    if (!open || !health) return;
+    const customMod = health.modules?.find((m) => m.id === "openai-compatible");
+    setCustomBaseUrl(
+      customMod?.baseUrl || (health.llm.mode === "openai-compatible" ? health.llm.baseUrl : "") || "",
+    );
+    setCustomApiKey("");
+    setCustomModelsText(
+      customMod?.models && customMod.models.length > 0
+        ? customMod.models.join(", ")
+        : health.llm.mode === "openai-compatible" && health.llm.model
+          ? health.llm.model
+          : "gpt-4.1",
+    );
+    setSoftTokenLimit(health.kernelConfig?.rolloverSoftTokenLimit || 60000);
+    setAutoRolloverBaton(health.kernelConfig?.autoRolloverBaton !== false);
+    setCarryoverTurns(health.kernelConfig?.rolloverCarryoverTurns ?? 2);
+    setSopHubDir(health.kernelConfig?.sopHubDir || "");
+    setWorkspaceRootDir(health.kernelConfig?.workspaceRootDir || "");
   }, [open, health]);
 
-  const activeProviderPresetModels =
-    mode === "gemini-cli"
-      ? health?.llm.geminiCliModels || [
-          "gemini-4-hydrogen-high",
-          "gemini-4-hydrogen-medium",
-          "gemini-4-hydrogen-low",
-          "gemini-4-neon-high",
-          "gemini-4-carbon-high",
-        ]
-      : health?.providers?.find((p) => p.id === mode)?.presetModels || [];
-  const isExternalCli =
-    mode === "gemini-cli" ||
-    mode === "claude-cli" ||
-    mode === "codex-cli" ||
-    mode === "opencode-cli";
+  const enabledCount = useMemo(
+    () => (health?.modules || []).filter((m) => m.enabled).length,
+    [health?.modules],
+  );
 
-  const activeProviderMeta = health?.providers?.find((p) => p.id === mode);
+  const handleToggleModule = async (id: LlmProviderMode, nextEnabled: boolean) => {
+    setModuleNotice(null);
+    if (nextEnabled && id === "openai-compatible") {
+      const mod = modulesById.get(id);
+      if (!mod?.available && !customBaseUrl.trim()) {
+        setExpandedModuleId(id);
+        setModuleNotice({
+          id,
+          kind: "warn",
+          text: isZh
+            ? "请先填写 Base URL 与 API Key（本机 Ollama 可免密钥），再点击下方「保存并开启」。"
+            : "Enter Base URL and API Key (optional for localhost Ollama), then click Save & Enable.",
+        });
+        return;
+      }
+    }
+    setBusyModuleId(id);
+    try {
+      const res = await api.updateProviderModule(id, { enabled: nextEnabled });
+      await onRefreshHealth?.();
+      if (!res.applied && res.warning) {
+        const latestMod = res.modules?.find((m) => m.id === id) || modulesById.get(id);
+        if (!latestMod?.available || id === "openai-compatible") {
+          setExpandedModuleId(id);
+        }
+        setModuleNotice({ id, kind: "warn", text: res.warning });
+      } else {
+        setModuleNotice({
+          id,
+          kind: "ok",
+          text:
+            res.notice ||
+            (nextEnabled
+              ? isZh
+                ? "模块已开启，可在聊天窗口底部随时切换"
+                : "Module enabled and ready in chat picker"
+              : isZh
+                ? "模块已关闭"
+                : "Module disabled"),
+        });
+      }
+    } catch (err) {
+      setModuleNotice({ id, kind: "warn", text: (err as Error).message });
+    } finally {
+      setBusyModuleId(null);
+    }
+  };
 
-  const handleSubmit = async (e: React.FormEvent) => {
+  const handleChangeModuleDefaultModel = async (id: LlmProviderMode, nextModel: string) => {
+    const trimmed = nextModel.trim();
+    if (!trimmed) return;
+    setBusyModuleId(id);
+    setModuleNotice(null);
+    try {
+      await api.updateProviderModule(id, { defaultModel: trimmed });
+      await onRefreshHealth?.();
+    } catch (err) {
+      setModuleNotice({ id, kind: "warn", text: (err as Error).message });
+    } finally {
+      setBusyModuleId(null);
+    }
+  };
+
+  const handleSetAsDefaultModule = async (id: LlmProviderMode, defaultModel?: string) => {
+    setBusyModuleId(id);
+    setModuleNotice(null);
+    try {
+      const res = await api.updateLlmConfig({
+        mode: id,
+        model: defaultModel,
+      });
+      await onRefreshHealth?.();
+      if (res.warning) {
+        setModuleNotice({ id, kind: "warn", text: res.warning });
+      } else {
+        setModuleNotice({
+          id,
+          kind: "ok",
+          text: isZh ? "已设为新建对话默认通道" : "Set as default for new chats",
+        });
+      }
+    } catch (err) {
+      setModuleNotice({ id, kind: "warn", text: (err as Error).message });
+    } finally {
+      setBusyModuleId(null);
+    }
+  };
+
+  const handleSetFallbackModule = async (id: LlmProviderMode | null) => {
+    const busyTarget = id || (health?.llm.fallback?.configuredModuleId as LlmProviderMode) || "ninerouter";
+    setBusyModuleId(busyTarget);
+    setModuleNotice(null);
+    try {
+      const res = await api.setFallbackModule(id);
+      await onRefreshHealth?.();
+      if (!res.applied && res.warning) {
+        if (id) setExpandedModuleId(id);
+        setModuleNotice({ id: busyTarget, kind: "warn", text: res.warning });
+      } else if (id) {
+        setModuleNotice({
+          id,
+          kind: "ok",
+          text: isZh
+            ? "已设为全局保底通道（其他通道出错时将自动由此代答）"
+            : "Pinned as global fallback channel",
+        });
+      }
+    } catch (err) {
+      setModuleNotice({ id: busyTarget, kind: "warn", text: (err as Error).message });
+    } finally {
+      setBusyModuleId(null);
+    }
+  };
+
+  const handleCopyCommand = async (key: string, cmd: string) => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = cmd;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+    }
+    setCopiedCmdKey(key);
+    setTimeout(() => setCopiedCmdKey((prev) => (prev === key ? null : prev)), 2000);
+  };
+
+  const handleRecheckModule = async (id: LlmProviderMode) => {
+    setRecheckingId(id);
+    setModuleNotice(null);
+    try {
+      await onRefreshHealth?.();
+    } finally {
+      setRecheckingId(null);
+    }
+  };
+
+  const handleStartOllamaPull = async (rawName: string) => {
+    const modelName = rawName.trim();
+    if (!modelName) return;
+    ollamaPullAbortRef.current?.abort();
+    const controller = new AbortController();
+    ollamaPullAbortRef.current = controller;
+    setModuleNotice(null);
+    setOllamaPullState({
+      model: modelName,
+      status: isZh ? "正在连接 Ollama 仓库…" : "Connecting to Ollama registry…",
+      percent: 1,
+    });
+    let completedModel: string | null = null;
+    try {
+      await api.pullOllamaModelStream(
+        { model: modelName, autoSelect: true },
+        {
+          onProgress: (ev) => {
+            setOllamaPullState({
+              model: ev.model,
+              status: ev.status,
+              percent: ev.percent,
+              completedBytes: ev.completedBytes,
+              totalBytes: ev.totalBytes,
+            });
+          },
+          onDone: (ev) => {
+            completedModel = ev.model;
+          },
+          onError: (msg) => {
+            setOllamaPullState((prev) => ({
+              model: prev?.model || modelName,
+              status: isZh ? "下载失败" : "Download failed",
+              percent: prev?.percent || 0,
+              error: msg,
+            }));
+          },
+        },
+        controller.signal,
+      );
+      if (!controller.signal.aborted && completedModel) {
+        setOllamaPullState(null);
+        setOllamaCustomModel("");
+        await onRefreshHealth?.();
+        setModuleNotice({
+          id: "ollama",
+          kind: "ok",
+          text: isZh
+            ? `本地模型 ${completedModel} 下载完成，已加入可用列表并设为 Ollama 默认模型。`
+            : `Local model ${completedModel} downloaded and set as Ollama default.`,
+        });
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setOllamaPullState({
+          model: modelName,
+          status: isZh ? "下载中断" : "Download interrupted",
+          percent: 0,
+          error: (err as Error)?.message || (isZh ? "下载失败" : "Download failed"),
+        });
+      }
+    }
+  };
+
+  const handleCancelOllamaPull = () => {
+    ollamaPullAbortRef.current?.abort();
+    ollamaPullAbortRef.current = null;
+    setOllamaPullState(null);
+  };
+
+  const handleSaveCustomApiModule = async (enableAfterSave: boolean) => {
+    const parsedModels = Array.from(
+      new Set(
+        customModelsText
+          .split(/[,\n]+/)
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
+    const defaultModel = parsedModels[0] || "gpt-4.1";
+    setBusyModuleId("openai-compatible");
+    setModuleNotice(null);
+    try {
+      const res = await api.updateProviderModule("openai-compatible", {
+        enabled: enableAfterSave,
+        baseUrl: customBaseUrl.trim(),
+        ...(customApiKey.trim() ? { apiKey: customApiKey.trim() } : {}),
+        defaultModel,
+        models: parsedModels.length > 0 ? parsedModels : [defaultModel],
+      });
+      await onRefreshHealth?.();
+      if (!res.applied && res.warning) {
+        setModuleNotice({ id: "openai-compatible", kind: "warn", text: res.warning });
+      } else {
+        setCustomApiKey("");
+        setModuleNotice({
+          id: "openai-compatible",
+          kind: "ok",
+          text: isZh
+            ? `独立 API 已保存（${parsedModels.length || 1} 个模型）`
+            : `Custom API saved (${parsedModels.length || 1} models)`,
+        });
+      }
+    } catch (err) {
+      setModuleNotice({ id: "openai-compatible", kind: "warn", text: (err as Error).message });
+    } finally {
+      setBusyModuleId(null);
+    }
+  };
+
+  const handleSaveContext = async (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
+    if (!health) return;
+    setSavingContext(true);
     try {
       await onSave({
-        mode,
-        baseUrl,
-        apiKey: apiKey || undefined,
-        model,
+        mode: health.llm.mode,
+        model: health.llm.model,
         context: {
           rolloverSoftTokenLimit: softTokenLimit,
           autoRolloverBaton,
@@ -99,416 +534,949 @@ export function LlmSettingsDialog({
           workspaceRootDir: workspaceRootDir.trim() || null,
         },
       });
+      setContextSavedFlash(true);
+      setTimeout(() => setContextSavedFlash(false), 1800);
       if (!embedded) {
         onOpenChange(false);
       }
     } finally {
-      setSaving(false);
+      setSavingContext(false);
     }
   };
 
-  const formContent = (
-    <div className="space-y-4">
-      {/* Mode Switch: Zero-Friction AI Prompt Pairing vs Manual Config */}
-      <div className="inline-flex rounded-xl border border-slate-200 bg-slate-100/80 p-0.5 text-xs">
-        <button
-          type="button"
-          onClick={() => setViewMode("ai_setup")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-            viewMode === "ai_setup"
-              ? "bg-white text-slate-900 shadow-xs"
-              : "text-slate-500 hover:text-slate-800"
-          }`}
-        >
-          <Sparkles className="h-3.5 w-3.5" />
-          <span>{isZh ? "AI 一键配对与运维" : "AI Setup & Maintenance"}</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setViewMode("manual")}
-          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
-            viewMode === "manual"
-              ? "bg-white text-slate-900 shadow-xs"
-              : "text-slate-500 hover:text-slate-800"
-          }`}
-        >
-          <SlidersHorizontal className="h-3.5 w-3.5" />
-          <span>{isZh ? "手动参数与上下文" : "Manual & Context"}</span>
-        </button>
-      </div>
+  const renderModuleCard = (id: LlmProviderMode) => {
+    const mod = modulesById.get(id);
+    const meta = providersById.get(id);
+    if (!mod && !meta) return null;
 
-      {viewMode === "ai_setup" ? (
-        <AiSetupGuidePanel health={health} onRefreshHealth={onRefreshHealth} />
-      ) : (
-        <form onSubmit={handleSubmit} className="space-y-4 text-xs">
-          <div>
-            <label className="mb-1 block font-medium text-slate-600">
-              {isZh ? "模型通道（Layer 3）" : "Provider Plugin (Layer 3)"}
-            </label>
-            <select
-              value={mode}
-              onChange={(e) => {
-                const next = e.target.value as typeof mode;
-                setMode(next);
-                const matched = health?.providers?.find((p) => p.id === next);
-                if (matched?.defaultModel) setModel(matched.defaultModel);
-                else if (next === "gemini-cli") setModel("gemini-4-hydrogen-high");
-                else if (next === "zengate") setModel("mimo-v2.6-flash-free");
-              }}
-              className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500"
-            >
-              {health?.providers && health.providers.length > 0 ? (
-                health.providers.map((p) => {
-                  const displayName = isZh ? p.nameZh || p.name : p.name;
-                  const kindLabel =
-                    p.kind === "external-agent"
-                      ? isZh
-                        ? "外接运行器"
-                        : "External CLI"
-                      : isZh
-                        ? "纯模型 API"
-                        : "Model API";
-                  return (
-                    <option key={p.id} value={p.id}>
-                      {displayName} · {kindLabel}
-                    </option>
-                  );
-                })
-              ) : (
-                <>
-                  <option value="gemini-cli">
-                    {isZh
-                      ? "外接 CLI 运行器 (Antigravity / agy)"
-                      : "External CLI Runner (Antigravity / agy)"}
-                  </option>
-                  <option value="claude-cli">
-                    {isZh
-                      ? "外接 CLI 运行器 (Claude Code / claude)"
-                      : "External CLI Runner (Claude Code / claude)"}
-                  </option>
-                  <option value="codex-cli">
-                    {isZh
-                      ? "外接 CLI 运行器 (Codex / codex)"
-                      : "External CLI Runner (Codex / codex)"}
-                  </option>
-                  <option value="opencode-cli">
-                    {isZh
-                      ? "外接 CLI 运行器 (OpenCode / opencode)"
-                      : "External CLI Runner (OpenCode / opencode)"}
-                  </option>
-                  <option value="openai-compatible">
-                    {isZh
-                      ? "独立模型 API (OpenAI 兼容)"
-                      : "Custom Model API (OpenAI-Compatible)"}
-                  </option>
-                  <option value="zengate">
-                    {isZh
-                      ? "本地免费路由保底 (ZenGate)"
-                      : "Local Free Router Fallback (ZenGate)"}
-                  </option>
-                  <option value="demo">{isZh ? "离线演示模式" : "Offline Demo Mode"}</option>
-                </>
-              )}
-            </select>
-            {activeProviderMeta && (
-              <p className="mt-1.5 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] leading-relaxed text-slate-500">
-                {isZh
-                  ? activeProviderMeta.descriptionZh || activeProviderMeta.description
-                  : activeProviderMeta.description}
-              </p>
+    const enabled = Boolean(mod?.enabled);
+    const available = Boolean(mod?.available);
+    const lockedAsLastActive = Boolean(mod?.lockedAsLastActive);
+    const lifecycle =
+      mod?.lifecycle ||
+      (id === "ninerouter" || id === "zengate" || id === "ollama"
+        ? "resident-service"
+        : id === "openai-compatible"
+          ? "remote-api"
+          : "on-demand-cli");
+    const isDefault = health?.llm.mode === id;
+    const isFallback = Boolean(mod?.isFallback || health?.llm.fallback?.configuredModuleId === id);
+    const isExpanded = expandedModuleId === id;
+    const isBusy = busyModuleId === id;
+    const isRechecking = recheckingId === id;
+    const title = isZh
+      ? meta?.nameZh || meta?.shortNameZh || id
+      : meta?.name || meta?.shortName || id;
+    const hint = isZh ? mod?.statusHintZh || mod?.statusHint : mod?.statusHint;
+    const setupHint = isZh
+      ? mod?.setupHintZh || meta?.setupHintZh || mod?.setupHint || meta?.setupHint
+      : mod?.setupHint || meta?.setupHint;
+    const installCommand = mod?.installCommand || meta?.installCommand;
+    const loginCommand = mod?.loginCommand || meta?.loginCommand;
+    const models =
+      id === "ollama"
+        ? mod?.models || []
+        : mod?.models?.length
+          ? mod.models
+          : meta?.presetModels || [];
+    const noticeForThis = moduleNotice?.id === id ? moduleNotice : null;
+    const canShowSwitch = available || enabled;
+    const setupButtonLabel =
+      lifecycle === "resident-service"
+        ? isZh
+          ? "安装 / 启动"
+          : "Install / Start"
+        : lifecycle === "remote-api"
+          ? isZh
+            ? "去配置"
+            : "Configure"
+          : isZh
+            ? "未安装 · 去配置"
+            : "Not installed · Setup";
+
+    return (
+      <div
+        key={id}
+        className={`rounded-xl border transition ${
+          enabled
+            ? "border-slate-300/90 bg-white shadow-2xs"
+            : "border-slate-200/80 bg-slate-50/60"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2.5 px-3 py-2.5">
+          <button
+            type="button"
+            onClick={() => setExpandedModuleId(isExpanded ? null : id)}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            {isExpanded ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
             )}
-          </div>
-
-          {isExternalCli && (
-            <>
-              {activeProviderPresetModels.length > 0 && (
-                <div>
-                  <label className="mb-1 block font-medium text-slate-600">
-                    {isZh ? "预设模型" : "Preset Model"}
-                  </label>
-                  <select
-                    value={activeProviderPresetModels.includes(model) ? model : "__custom__"}
-                    onChange={(e) => {
-                      if (e.target.value !== "__custom__") setModel(e.target.value);
-                    }}
-                    className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500"
-                  >
-                    {activeProviderPresetModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                    <option value="__custom__">
-                      {isZh ? "自定义模型 ID…" : "Custom model ID…"}
-                    </option>
-                  </select>
-                </div>
-              )}
-              <div>
-                <label className="mb-1 block font-medium text-slate-600">
-                  {isZh ? "模型 ID" : "Model ID"}
-                </label>
-                <input
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  required
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500"
-                />
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                enabled && available
+                  ? "bg-emerald-500"
+                  : available
+                    ? "bg-slate-300"
+                    : "bg-slate-200"
+              }`}
+            />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate font-medium text-slate-800">{title}</span>
+                {isDefault && (
+                  <span className="rounded-md bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-white">
+                    {isZh ? "默认" : "Default"}
+                  </span>
+                )}
+                {isFallback && (
+                  <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                    {isZh ? "保底" : "Fallback"}
+                  </span>
+                )}
+                {lockedAsLastActive && enabled && (
+                  <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200/70">
+                    <Lock className="h-2.5 w-2.5" />
+                    <span>{isZh ? "最后保底" : "Last Guard"}</span>
+                  </span>
+                )}
+                {id === "ninerouter" && (
+                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                    {isZh ? "免费首选" : "Free #1"}
+                  </span>
+                )}
+                {id === "ollama" && (
+                  <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                    {isZh ? "离线最保底" : "Offline Net"}
+                  </span>
+                )}
               </div>
-            </>
-          )}
-
-          {mode === "zengate" && (
-            <div>
-              <label className="mb-1 block font-medium text-slate-600">
-                {isZh ? "ZenGate 模型" : "ZenGate Model"}
-              </label>
-              {health?.llm.availableModels && health.llm.availableModels.length > 0 ? (
-                <select
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500"
-                >
-                  {!health.llm.availableModels.some((m) => m.id === model) && (
-                    <option value={model}>{model}</option>
-                  )}
-                  {health.llm.availableModels.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.id}
-                    </option>
-                  ))}
-                </select>
-              ) : (
-                <input
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
-                />
-              )}
+              {hint && <div className="mt-0.5 truncate text-[10.5px] text-slate-500">{hint}</div>}
             </div>
-          )}
+          </button>
 
-          {mode === "openai-compatible" && (
-            <>
-              <div>
-                <label className="mb-1 block font-medium text-slate-600">Base URL</label>
-                <input
-                  value={baseUrl}
-                  onChange={(e) => setBaseUrl(e.target.value)}
-                  placeholder="https://api.openai.com/v1"
-                  required
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-600">API Key</label>
-                <input
-                  type="password"
-                  value={apiKey}
-                  onChange={(e) => setApiKey(e.target.value)}
-                  required={!health?.llm.hasApiKey}
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block font-medium text-slate-600">Model ID</label>
-                <input
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  required
-                  className="w-full rounded-xl border border-slate-200 px-3 py-2 text-xs outline-none focus:border-blue-500"
-                />
-              </div>
-            </>
-          )}
-
-          <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-            <div className="flex items-center justify-between">
-              <span className="font-medium text-slate-700">
-                {isZh ? "上下文分段与防失忆" : "Segmented Context & Memory"}
-              </span>
-              <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                {isZh ? "段内只追加 · 保缓存" : "Append-only · Cache-safe"}
-              </span>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-[11px] text-slate-500">
-                {isZh
-                  ? "单段上限（达到后再自动切段）"
-                  : "Soft segment token limit (auto-rollover threshold)"}
-              </label>
-              <div className="grid grid-cols-5 gap-1">
-                {[
-                  { value: 8000, label: "8K" },
-                  { value: 12000, label: isZh ? "12K 推荐" : "12K Rec" },
-                  { value: 16000, label: "16K" },
-                  { value: 24000, label: "24K" },
-                  { value: 32000, label: "32K" },
-                ].map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    onClick={() => setSoftTokenLimit(opt.value)}
-                    className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-medium transition ${
-                      softTokenLimit === opt.value
-                        ? "border-slate-900 bg-slate-900 text-white"
-                        : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-2 pt-0.5">
-              <div>
-                <div className="font-medium text-slate-700">
-                  {isZh
-                    ? "切段自动生成接力摘要 (Baton)"
-                    : "Auto-generate Rollover Baton Summary"}
-                </div>
-                <div className="text-[10px] text-slate-500">
-                  {isZh
-                    ? "仅在切段瞬间压缩关键细节，平时零压缩不破缓存"
-                    : "Compresses key context only at rollover boundaries to keep KV cache intact"}
-                </div>
-              </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {isBusy && <Loader2 className="h-3.5 w-3.5 animate-spin text-slate-400" />}
+            {canShowSwitch ? (
               <button
                 type="button"
                 role="switch"
-                aria-checked={autoRolloverBaton}
-                onClick={() => setAutoRolloverBaton((v) => !v)}
-                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition ${
-                  autoRolloverBaton ? "bg-emerald-600" : "bg-slate-300"
+                aria-checked={enabled}
+                disabled={isBusy}
+                onClick={() => void handleToggleModule(id, !enabled)}
+                title={
+                  lockedAsLastActive && enabled
+                    ? isZh
+                      ? "全局至少保留 1 个可用 AI 模块；先开启其他通道后即可关闭"
+                      : "At least 1 active AI module is required; enable another module first"
+                    : enabled
+                      ? lifecycle === "resident-service"
+                        ? isZh
+                          ? "点击关闭此模块并自动停止托管后台进程"
+                          : "Disable module and stop managed daemon"
+                        : isZh
+                          ? "点击关闭此模块"
+                          : "Disable this module"
+                      : lifecycle === "resident-service"
+                        ? isZh
+                          ? "点击开启并自动拉起本地服务"
+                          : "Enable and start local service"
+                        : isZh
+                          ? "点击开启此模块"
+                          : "Enable this module"
+                }
+                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition disabled:opacity-50 ${
+                  enabled
+                    ? lockedAsLastActive
+                      ? "bg-emerald-600/80 ring-2 ring-emerald-200"
+                      : "bg-emerald-600"
+                    : "bg-slate-300"
                 }`}
               >
                 <span
                   className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
-                    autoRolloverBaton ? "translate-x-4.5" : "translate-x-1"
+                    enabled ? "translate-x-4.5" : "translate-x-1"
                   }`}
                 />
               </button>
-            </div>
-
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-slate-500">
-                {isZh
-                  ? "切段顺带衔接原话（固定前缀）"
-                  : "Verbatim carryover turns on rollover"}
-              </span>
-              <select
-                value={carryoverTurns}
-                onChange={(e) => setCarryoverTurns(Number(e.target.value))}
-                className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] outline-none focus:border-blue-500"
+            ) : (
+              <button
+                type="button"
+                onClick={() => setExpandedModuleId(isExpanded ? null : id)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2.5 py-1 text-[10.5px] font-medium transition ${
+                  isExpanded
+                    ? "border-slate-900 bg-slate-900 text-white"
+                    : "border-slate-200/90 bg-white text-slate-600 hover:border-slate-300 hover:bg-slate-100 hover:text-slate-900"
+                }`}
               >
-                <option value={0}>
-                  {isZh ? "0 轮（纯摘要接力）" : "0 turns (Baton only)"}
-                </option>
-                <option value={1}>{isZh ? "1 轮原话" : "1 turn"}</option>
-                <option value={2}>{isZh ? "2 轮原话（推荐）" : "2 turns (Recommended)"}</option>
-                <option value={4}>{isZh ? "4 轮原话" : "4 turns"}</option>
-              </select>
+                <Wrench className="h-3 w-3 opacity-80" />
+                <span>{setupButtonLabel}</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {noticeForThis && (
+          <div
+            className={`mx-3 mb-2 rounded-lg px-2.5 py-1.5 text-[11px] ${
+              noticeForThis.kind === "warn"
+                ? "bg-amber-50 text-amber-800"
+                : "bg-emerald-50 text-emerald-800"
+            }`}
+          >
+            {noticeForThis.text}
+          </div>
+        )}
+
+        {isExpanded && (
+          <div className="space-y-2.5 border-t border-slate-100 px-3 py-2.5 text-[11.5px]">
+            {meta && (
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                {isZh ? meta.descriptionZh || meta.description : meta.description}
+              </p>
+            )}
+
+            {id === "openai-compatible" ? (
+              <div className="space-y-2">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    Base URL
+                  </label>
+                  <input
+                    value={customBaseUrl}
+                    onChange={(e) => setCustomBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    API Key{" "}
+                    {mod?.hasApiKey && (
+                      <span className="font-normal text-emerald-600">
+                        {isZh ? "（已保存，留空不修改）" : "(saved, leave blank to keep)"}
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="password"
+                    value={customApiKey}
+                    onChange={(e) => setCustomApiKey(e.target.value)}
+                    placeholder={
+                      isZh
+                        ? "远端端点必填；本机 127.0.0.1 可留空"
+                        : "Required for remote; optional for localhost"
+                    }
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {isZh ? "可用模型 ID（多个用逗号分隔）" : "Model IDs (comma-separated)"}
+                  </label>
+                  <input
+                    value={customModelsText}
+                    onChange={(e) => setCustomModelsText(e.target.value)}
+                    placeholder="gpt-4.1, deepseek-chat, qwen-max"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1">
+                  {available ? (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition disabled:opacity-50 ${
+                        isFallback
+                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      {isFallback
+                        ? isZh
+                          ? "取消保底"
+                          : "Unpin Fallback"
+                        : isZh
+                          ? "设为保底"
+                          : "Pin Fallback"}
+                    </button>
+                  ) : (
+                    <span />
+                  )}
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void handleSaveCustomApiModule(true)}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+                  >
+                    {isZh ? "保存并开启模块" : "Save & Enable"}
+                  </button>
+                </div>
+              </div>
+            ) : !available ? (
+              <div className="space-y-2 rounded-xl border border-amber-200/80 bg-amber-50/60 p-2.5">
+                <div className="text-[11px] leading-relaxed text-amber-900">
+                  {setupHint ||
+                    (isZh
+                      ? "本机暂未检测到该通道运行环境，安装或登录后即可开启。"
+                      : "This provider runtime was not detected locally. Install or sign in first.")}
+                </div>
+                {(installCommand || loginCommand) && (
+                  <div className="space-y-1.5">
+                    {installCommand && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[9.5px] font-medium text-slate-400">
+                            {isZh ? "安装命令" : "Install"}
+                          </div>
+                          <code className="block truncate font-mono text-[11px] text-slate-800">
+                            {installCommand}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCommand(`${id}:install`, installCommand)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          {copiedCmdKey === `${id}:install` ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedCmdKey === `${id}:install`
+                              ? isZh
+                                ? "已复制"
+                                : "Copied"
+                              : isZh
+                                ? "复制"
+                                : "Copy"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                    {loginCommand && (
+                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[9.5px] font-medium text-slate-400">
+                            {isZh ? "登录 / 启动命令" : "Sign in / Start"}
+                          </div>
+                          <code className="block truncate font-mono text-[11px] text-slate-800">
+                            {loginCommand}
+                          </code>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyCommand(`${id}:login`, loginCommand)}
+                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          {copiedCmdKey === `${id}:login` ? (
+                            <Check className="h-3 w-3 text-emerald-600" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
+                          <span>
+                            {copiedCmdKey === `${id}:login`
+                              ? isZh
+                                ? "已复制"
+                                : "Copied"
+                              : isZh
+                                ? "复制"
+                                : "Copy"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyCommand(
+                        `${id}:ai_prompt`,
+                        buildModuleAiSetupPrompt({
+                          id,
+                          title,
+                          installCommand,
+                          loginCommand,
+                          isZh,
+                        }),
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800"
+                  >
+                    {copiedCmdKey === `${id}:ai_prompt` ? (
+                      <>
+                        <Check className="h-3 w-3 text-emerald-400" />
+                        <span>{isZh ? "已复制，粘给外部 AI 即可" : "Copied! Paste to AI"}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="h-3 w-3" />
+                        <span>{isZh ? "复制外部 AI 代配提示词" : "Copy AI Setup Prompt"}</span>
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRechecking}
+                    onClick={() => void handleRecheckModule(id)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${isRechecking ? "animate-spin" : ""}`} />
+                    <span>{isZh ? "重新检测" : "Recheck"}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="shrink-0 text-[11px] text-slate-500">
+                      {isZh ? "默认模型" : "Default model"}
+                    </span>
+                    {models.length > 0 ? (
+                      <select
+                        value={mod?.defaultModel || models[0]}
+                        disabled={isBusy}
+                        onChange={(e) => void handleChangeModuleDefaultModel(id, e.target.value)}
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] outline-none focus:border-blue-500"
+                      >
+                        {mod?.defaultModel && !models.includes(mod.defaultModel) && (
+                          <option value={mod.defaultModel}>{mod.defaultModel}</option>
+                        )}
+                        {models.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="font-mono text-[11px] text-slate-500">
+                        {mod?.defaultModel ||
+                          meta?.defaultModel ||
+                          (isZh ? "暂无已拉取模型" : "No models yet")}
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {enabled && !isDefault && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleSetAsDefaultModule(id, mod?.defaultModel)}
+                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        {isZh ? "设为默认" : "Set Default"}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
+                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                        isFallback
+                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      {isFallback
+                        ? isZh
+                          ? "取消保底"
+                          : "Unpin Fallback"
+                        : isZh
+                          ? "设为保底"
+                          : "Pin Fallback"}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Ollama Thin Bridge: Single-Row Native Pull */}
+                {id === "ollama" && (
+                  <div className="space-y-2 border-t border-slate-100 pt-2">
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        type="text"
+                        value={ollamaCustomModel}
+                        onChange={(e) => setOllamaCustomModel(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void handleStartOllamaPull(ollamaCustomModel);
+                          }
+                        }}
+                        disabled={Boolean(ollamaPullState && !ollamaPullState.error)}
+                        placeholder={
+                          isZh
+                            ? "原生 ollama pull，输入模型名如 qwen3:8b"
+                            : "Native ollama pull, e.g. qwen3:8b"
+                        }
+                        className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-sky-500"
+                      />
+                      <button
+                        type="button"
+                        disabled={
+                          !ollamaCustomModel.trim() ||
+                          Boolean(ollamaPullState && !ollamaPullState.error)
+                        }
+                        onClick={() => void handleStartOllamaPull(ollamaCustomModel)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-40"
+                      >
+                        <Download className="h-3 w-3" />
+                        <span>{isZh ? "拉取" : "Pull"}</span>
+                      </button>
+                    </div>
+
+                    {ollamaPullState && (
+                      <div
+                        className={`rounded-lg border px-2.5 py-2 ${
+                          ollamaPullState.error
+                            ? "border-rose-200 bg-rose-50/90 text-rose-800"
+                            : "border-sky-200 bg-sky-50/90 text-sky-900"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] font-semibold">
+                            {!ollamaPullState.error && (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />
+                            )}
+                            <span className="truncate">{ollamaPullState.model}</span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-2">
+                            {!ollamaPullState.error && (
+                              <span className="font-mono text-[10.5px] font-semibold text-sky-700">
+                                {ollamaPullState.percent}%
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleCancelOllamaPull}
+                              className="rounded border border-slate-200/80 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-50"
+                            >
+                              {ollamaPullState.error
+                                ? isZh
+                                  ? "关闭"
+                                  : "Dismiss"
+                                : isZh
+                                  ? "取消"
+                                  : "Cancel"}
+                            </button>
+                          </div>
+                        </div>
+                        {!ollamaPullState.error ? (
+                          <>
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-sky-100">
+                              <div
+                                className="h-full rounded-full bg-sky-500 transition-all duration-200"
+                                style={{ width: `${Math.max(4, ollamaPullState.percent)}%` }}
+                              />
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-sky-700/90">
+                              <span className="truncate">{ollamaPullState.status}</span>
+                              {ollamaPullState.totalBytes ? (
+                                <span className="shrink-0 font-mono">
+                                  {formatPullBytes(ollamaPullState.completedBytes || 0)} /{" "}
+                                  {formatPullBytes(ollamaPullState.totalBytes)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="mt-1 text-[10.5px]">{ollamaPullState.error}</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const formContent = (
+    <div className="space-y-4 text-xs">
+          {/* Global Safety-Net Fallback Banner */}
+          {(() => {
+            const fb = health?.llm.fallback;
+            const effId = fb?.effectiveModuleId;
+            const effMeta = effId ? providersById.get(effId) : undefined;
+            const effName = effId
+              ? isZh
+                ? effMeta?.shortNameZh || effMeta?.shortName || effId
+                : effMeta?.shortName || effId
+              : null;
+            const isPinned = Boolean(fb?.configuredModuleId);
+            const reasonBadge =
+              fb?.effectiveReason === "configured"
+                ? isZh
+                  ? "手动指定"
+                  : "Pinned"
+                : fb?.effectiveReason === "last_working"
+                  ? isZh
+                    ? "上次可用通道"
+                    : "Last working"
+                  : fb?.effectiveReason === "free_gateway"
+                    ? isZh
+                      ? "免费聚合保底"
+                      : "Free gateway"
+                    : fb?.effectiveReason === "available_module"
+                      ? isZh
+                        ? "自动可用兜底"
+                        : "Auto ready"
+                      : fb?.effectiveReason === "local_ollama"
+                        ? isZh
+                          ? "本地离线兜底"
+                          : "Local offline"
+                        : null;
+            return (
+              <div className="flex items-start justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
+                <div className="flex min-w-0 items-start gap-2">
+                  <ShieldCheck
+                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                      effName ? "text-emerald-600" : "text-amber-500"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-slate-800">
+                      <span>{isZh ? "全局保底防线" : "Global Fallback Safety Net"}</span>
+                      {effName ? (
+                        <>
+                          <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700">
+                            {effName}
+                          </span>
+                          {reasonBadge && (
+                            <span className="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
+                              {reasonBadge}
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                          {isZh ? "暂无可用保底" : "No fallback ready"}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 text-[10.5px] leading-relaxed text-slate-500">
+                      {effName
+                        ? isZh
+                          ? "任意通道报错、掉登录或离线时，自动切换保底通道无缝代答并顶部轻提示；展开下方任一可用模块可指定固定保底。"
+                          : "If any provider fails or goes offline, Tedcub seamlessly answers via the fallback with an inline notice. Expand any ready module below to pin it."
+                        : isZh
+                          ? "点击右侧「一键自动体检」即可自动识别本机 AI 并接通免费保底通道，或在下方开启任一可用模块。"
+                          : "Click “One-Click Auto Setup” on the right to detect local AI tools and activate the free fallback chain, or enable any ready module below."}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowAutoBootstrap((prev) => !prev)}
+                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10.5px] font-medium transition ${
+                      showAutoBootstrap
+                        ? "border-slate-900 bg-slate-900 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                    }`}
+                  >
+                    <Terminal className="h-3 w-3" />
+                    <span>{isZh ? (showAutoBootstrap ? "收起体检" : "一键自动体检") : (showAutoBootstrap ? "Hide Setup" : "One-Click Auto Setup")}</span>
+                  </button>
+                  {isPinned && (
+                    <button
+                      type="button"
+                      disabled={busyModuleId !== null}
+                      onClick={() => void handleSetFallbackModule(null)}
+                      className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                    >
+                      {isZh ? "恢复自动" : "Use Auto"}
+                    </button>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
+          {showAutoBootstrap && (
+            <AutoBootstrapPanel
+              compact
+              preserveActiveMode
+              onRefreshHealth={onRefreshHealth}
+              onComplete={() => {
+                setShowAutoBootstrap(false);
+                void onRefreshHealth?.();
+              }}
+            />
+          )}
+
+          {/* Modular Provider Toggles */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="font-medium text-slate-800">
+                  {isZh ? "可插拔模型接口模块" : "Pluggable Provider Modules"}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-500">
+                  {isZh
+                    ? "可同时开启多个模块，聊天窗口底部按模块随时热切，不同对话独立运行互不串台。"
+                    : "Enable multiple modules together. Switch per chat from the composer bar without interrupting other rooms."}
+                </div>
+              </div>
+              <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600">
+                {isZh ? `已开 ${enabledCount} 个` : `${enabledCount} active`}
+              </span>
             </div>
 
-            <div className="space-y-2 border-t border-slate-200/70 pt-2.5">
-              <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                  {isZh
-                    ? "SOP 个人中枢目录（持久化 · 免改 .env）"
-                    : "SOP Hub Directory (Persisted, optional)"}
-                </label>
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={sopHubDir}
-                    onChange={(e) => setSopHubDir(e.target.value)}
-                    placeholder={
-                      isZh
-                        ? "例如：~/Projects/sop-hub（留空按默认环境变量）"
-                        : "e.g. ~/Projects/sop-hub (leave empty for default)"
-                    }
-                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const picked = await shellBridge.pickDirectory(
-                        isZh ? "选择 SOP 个人中枢目录" : "Select SOP Hub Directory",
-                      );
-                      if (picked) setSopHubDir(picked);
-                    }}
-                    title={isZh ? "选择目录" : "Choose folder"}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                  </button>
+            {MODULE_GROUPS.map((group) => (
+              <div key={group.key} className="space-y-1.5">
+                <div className="px-0.5 text-[10.5px] font-medium text-slate-400">
+                  {isZh ? group.titleZh : group.titleEn}
                 </div>
+                <div className="space-y-1.5">{group.ids.map((id) => renderModuleCard(id))}</div>
               </div>
-              <div>
-                <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                  {isZh
-                    ? "常用工作大本营根目录（默认寻路起点）"
-                    : "Default Workspace Root Directory"}
-                </label>
-                <div className="flex gap-1.5">
-                  <input
-                    type="text"
-                    value={workspaceRootDir}
-                    onChange={(e) => setWorkspaceRootDir(e.target.value)}
-                    placeholder={
-                      isZh
-                        ? "例如：~/Projects（留空自动取默认目录）"
-                        : "e.g. ~/Projects (auto-resolved if empty)"
-                    }
-                    className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      const picked = await shellBridge.pickDirectory(
-                        isZh ? "选择常用工作大本营根目录" : "Select Workspace Root Directory",
-                      );
-                      if (picked) setWorkspaceRootDir(picked);
-                    }}
-                    title={isZh ? "选择目录" : "Choose folder"}
-                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
-                  >
-                    <FolderOpen className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            </div>
+            ))}
           </div>
 
-          <div className="flex justify-end gap-2 pt-2">
-            {!embedded && (
-              <Dialog.Close asChild>
+          {/* Context & Workspace Strategy Form */}
+          <form onSubmit={handleSaveContext} className="space-y-3">
+            <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
+              <div className="flex items-center justify-between">
+                <span className="font-medium text-slate-700">
+                  {isZh ? "上下文分段与防失忆" : "Segmented Context & Memory"}
+                </span>
+                <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
+                  {isZh ? "段内只追加 · 保缓存" : "Append-only · Cache-safe"}
+                </span>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11px] text-slate-500">
+                  {isZh
+                    ? "单段上限（达到后再自动切段）"
+                    : "Soft segment token limit (auto-rollover threshold)"}
+                </label>
+                <div className="grid grid-cols-5 gap-1">
+                  {[
+                    { value: 16000, label: "16K" },
+                    { value: 32000, label: "32K" },
+                    { value: 60000, label: isZh ? "60K 推荐" : "60K Rec" },
+                    { value: 90000, label: "90K" },
+                    { value: 120000, label: "120K" },
+                  ].map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => setSoftTokenLimit(opt.value)}
+                      className={`rounded-lg border px-1.5 py-1.5 text-[11px] font-medium transition ${
+                        softTokenLimit === opt.value
+                          ? "border-slate-900 bg-slate-900 text-white"
+                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <div>
+                  <div className="font-medium text-slate-700">
+                    {isZh
+                      ? "切段自动生成接力摘要 (Baton)"
+                      : "Auto-generate Rollover Baton Summary"}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    {isZh
+                      ? "仅在切段瞬间压缩关键细节，平时零压缩不破缓存"
+                      : "Compresses key context only at rollover boundaries to keep KV cache intact"}
+                  </div>
+                </div>
                 <button
                   type="button"
-                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  role="switch"
+                  aria-checked={autoRolloverBaton}
+                  onClick={() => setAutoRolloverBaton((v) => !v)}
+                  className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition ${
+                    autoRolloverBaton ? "bg-emerald-600" : "bg-slate-300"
+                  }`}
                 >
-                  {isZh ? "取消" : "Cancel"}
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
+                      autoRolloverBaton ? "translate-x-4.5" : "translate-x-1"
+                    }`}
+                  />
                 </button>
-              </Dialog.Close>
-            )}
-            <button
-              type="submit"
-              disabled={saving}
-              className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
-            >
-              {saving
-                ? isZh
-                  ? "保存中…"
-                  : "Saving…"
-                : isZh
-                  ? "保存并应用"
-                  : "Save & Apply"}
-            </button>
+              </div>
+
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-slate-500">
+                  {isZh
+                    ? "切段顺带衔接原话（固定前缀）"
+                    : "Verbatim carryover turns on rollover"}
+                </span>
+                <select
+                  value={carryoverTurns}
+                  onChange={(e) => setCarryoverTurns(Number(e.target.value))}
+                  className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] outline-none focus:border-blue-500"
+                >
+                  <option value={0}>
+                    {isZh ? "0 轮（纯摘要接力）" : "0 turns (Baton only)"}
+                  </option>
+                  <option value={1}>{isZh ? "1 轮原话" : "1 turn"}</option>
+                  <option value={2}>{isZh ? "2 轮原话（推荐）" : "2 turns (Recommended)"}</option>
+                  <option value={4}>{isZh ? "4 轮原话" : "4 turns"}</option>
+                </select>
+              </div>
+
+              <div className="space-y-2 border-t border-slate-200/70 pt-2.5">
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {isZh
+                      ? "SOP 个人中枢目录（持久化 · 免改 .env）"
+                      : "SOP Hub Directory (Persisted, optional)"}
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={sopHubDir}
+                      onChange={(e) => setSopHubDir(e.target.value)}
+                      placeholder={
+                        isZh
+                          ? "例如：~/Projects/sop-hub（留空按默认环境变量）"
+                          : "e.g. ~/Projects/sop-hub (leave empty for default)"
+                      }
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await shellBridge.pickDirectory(
+                          isZh ? "选择 SOP 个人中枢目录" : "Select SOP Hub Directory",
+                        );
+                        if (picked) setSopHubDir(picked);
+                      }}
+                      title={isZh ? "选择目录" : "Choose folder"}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+                <div>
+                  <label className="mb-1 block text-[11px] font-medium text-slate-600">
+                    {isZh
+                      ? "常用工作大本营根目录（默认寻路起点）"
+                      : "Default Workspace Root Directory"}
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={workspaceRootDir}
+                      onChange={(e) => setWorkspaceRootDir(e.target.value)}
+                      placeholder={
+                        isZh
+                          ? "例如：~/Projects（留空自动取默认目录）"
+                          : "e.g. ~/Projects (auto-resolved if empty)"
+                      }
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const picked = await shellBridge.pickDirectory(
+                          isZh ? "选择常用工作大本营根目录" : "Select Workspace Root Directory",
+                        );
+                        if (picked) setWorkspaceRootDir(picked);
+                      }}
+                      title={isZh ? "选择目录" : "Choose folder"}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 hover:bg-slate-100"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              {contextSavedFlash && (
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-600">
+                  <Check className="h-3.5 w-3.5" />
+                  {isZh ? "上下文设置已保存" : "Saved"}
+                </span>
+              )}
+              {!embedded && (
+                <Dialog.Close asChild>
+                  <button
+                    type="button"
+                    className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                  >
+                    {isZh ? "取消" : "Cancel"}
+                  </button>
+                </Dialog.Close>
+              )}
+              <button
+                type="submit"
+                disabled={savingContext}
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                {savingContext
+                  ? isZh
+                    ? "保存中…"
+                    : "Saving…"
+                  : isZh
+                    ? "保存上下文设置"
+                    : "Save Context Settings"}
+              </button>
+            </div>
+          </form>
+
+          {/* Compact External AI Maintenance Shortcuts (Single-Row Footer) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+              <Wrench className="h-3.5 w-3.5 text-slate-400" />
+              <span>{isZh ? "外部 AI 运维快捷提示词" : "External AI Maintenance"}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: "install_mcp" as const, zh: "复制：帮我装 MCP 插件", en: "Copy: Install MCP" },
+                  { id: "upgrade" as const, zh: "复制：帮我检查更新", en: "Copy: Check Updates" },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() =>
+                    void handleCopyCommand(
+                      `maint:${item.id}`,
+                      buildExternalMaintenancePrompt(item.id, isZh),
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[10.5px] font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-100"
+                >
+                  {copiedCmdKey === `maint:${item.id}` ? (
+                    <>
+                      <Check className="h-3 w-3 text-emerald-600" />
+                      <span className="text-emerald-700">{isZh ? "已复制" : "Copied"}</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3 w-3 text-slate-400" />
+                      <span>{isZh ? item.zh : item.en}</span>
+                    </>
+                  )}
+                </button>
+              ))}
+            </div>
           </div>
-        </form>
-      )}
     </div>
   );
 
@@ -520,10 +1488,10 @@ export function LlmSettingsDialog({
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-40 bg-slate-900/28" />
-        <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[92vw] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
+        <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 max-h-[85vh] w-[92vw] max-w-lg -translate-x-1/2 -translate-y-1/2 overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl">
           <div className="mb-4 flex items-center justify-between">
             <Dialog.Title className="text-base font-semibold text-slate-900">
-              {isZh ? "模型与插件设置" : "Models & Provider Settings"}
+              {isZh ? "模型模块与上下文设置" : "Model Modules & Context"}
             </Dialog.Title>
             <Dialog.Close asChild>
               <button

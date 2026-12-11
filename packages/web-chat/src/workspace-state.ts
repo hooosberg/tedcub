@@ -23,7 +23,6 @@ const MAX_PERSISTED_RIGHT_TABS = 20;
 const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "general",
   "model",
-  "auth",
   "plugins",
   "archive",
   "sop",
@@ -86,6 +85,7 @@ export const DEFAULT_SETTINGS_SUB_TABS: SettingsSubTabState = {
 };
 
 function sanitizeSettingsTab(value: unknown): SettingsTabId {
+  if (value === "auth") return "diag";
   if (typeof value === "string" && VALID_SETTINGS_TABS.has(value as SettingsTabId)) {
     return value as SettingsTabId;
   }

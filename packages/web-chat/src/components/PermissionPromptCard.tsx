@@ -8,7 +8,7 @@ const CAPABILITY_LABEL: Record<ToolCapability, string> = {
   bash: "终端命令",
   web: "联网检索",
   mcp: "MCP 工具",
-  external_directory: "工作区外目录",
+  external_directory: "白名单外目录",
 };
 
 const SOURCE_LABEL: Record<PendingApprovalRequest["source"], string> = {
@@ -102,8 +102,22 @@ export function PermissionPromptCard({
           className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
         >
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
-          <span>{submitting === "allow_session" ? "放行中…" : "本会话同类放行"}</span>
+          <span>{submitting === "allow_session" ? "放行中…" : "本聊天同类放行"}</span>
         </button>
+
+        {request.capability === "external_directory" &&
+          request.targetPaths &&
+          request.targetPaths.length > 0 && (
+            <button
+              type="button"
+              disabled={submitting !== null}
+              onClick={() => void handleDecision("allow_always")}
+              className="inline-flex items-center gap-1 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-medium text-emerald-800 transition hover:bg-emerald-100/70 disabled:opacity-50"
+            >
+              <FolderLock className="h-3.5 w-3.5 text-emerald-600" />
+              <span>{submitting === "allow_always" ? "放行中…" : "本聊天允许此目录"}</span>
+            </button>
+          )}
 
         <button
           type="button"

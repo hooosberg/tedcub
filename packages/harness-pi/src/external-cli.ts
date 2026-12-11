@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,10 +14,145 @@ import { killProcessTree, processGuard } from "./process-guard.js";
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
 
 export interface DetectedCliRuntime {
-  id: ExternalCliPluginId | "zengate";
+  id: ExternalCliPluginId | "ninerouter" | "zengate" | "ollama";
   binary: string;
   installed: boolean;
   resolvedPath: string | null;
+}
+
+export interface ExternalCliHealthProbe {
+  provider: ExternalCliPluginId;
+  ok: boolean;
+  installed: boolean;
+  binary: string;
+  resolvedPath: string | null;
+  version?: string;
+  reasonCode?: "not_installed" | "not_executable" | "exec_error";
+  warningZh?: string;
+  warningEn?: string;
+  installCommand?: string;
+  loginCommand?: string;
+}
+
+const CLI_META_MAP: Record<
+  ExternalCliPluginId,
+  { label: string; binary: string; installCommand?: string; loginCommand?: string }
+> = {
+  "gemini-cli": {
+    label: "Antigravity CLI (agy)",
+    binary: "agy",
+    loginCommand: "agy login",
+  },
+  "claude-cli": {
+    label: "Claude Code CLI (claude)",
+    binary: "claude",
+    installCommand: "npm install -g @anthropic-ai/claude-code",
+    loginCommand: "claude login",
+  },
+  "codex-cli": {
+    label: "Codex CLI (codex)",
+    binary: "codex",
+    installCommand: "npm install -g @openai/codex",
+    loginCommand: "codex login",
+  },
+  "opencode-cli": {
+    label: "OpenCode CLI (opencode)",
+    binary: "opencode",
+    installCommand: "npm install -g opencode-ai",
+    loginCommand: "opencode auth login",
+  },
+};
+
+/**
+ * Lightweight, non-blocking health probe for an external CLI runner when a user enables
+ * or selects it. Verifies binary presence and basic executability within 2.5s without
+ * burning model tokens or blocking the server event loop.
+ */
+export async function probeExternalCliHealth(
+  provider: ExternalCliPluginId,
+): Promise<ExternalCliHealthProbe> {
+  const meta = CLI_META_MAP[provider];
+  const resolvedPath = resolveExternalCliBinary(provider);
+  if (!resolvedPath) {
+    const installHintZh = meta.installCommand
+      ? `请先安装（\`${meta.installCommand}\`）${meta.loginCommand ? `并执行 \`${meta.loginCommand}\` 登录` : ""}，或点击下方「用 AI 一键配置」。`
+      : `请先安装 ${meta.label} 并完成登录，或点击下方「用 AI 一键配置」。`;
+    const installHintEn = meta.installCommand
+      ? `Install it (\`${meta.installCommand}\`)${meta.loginCommand ? ` and sign in via \`${meta.loginCommand}\`` : ""}, or use AI Setup below.`
+      : `Install and sign in to ${meta.label}, or use AI Setup below.`;
+    return {
+      provider,
+      ok: false,
+      installed: false,
+      binary: meta.binary,
+      resolvedPath: null,
+      reasonCode: "not_installed",
+      warningZh: `未在本机检测到 ${meta.label}。${installHintZh}`,
+      warningEn: `${meta.label} was not detected on this machine. ${installHintEn}`,
+      installCommand: meta.installCommand,
+      loginCommand: meta.loginCommand,
+    };
+  }
+
+  return await new Promise<ExternalCliHealthProbe>((resolve) => {
+    execFile(
+      resolvedPath,
+      ["--version"],
+      {
+        timeout: 2500,
+        env: { ...process.env, NO_COLOR: "1" },
+      },
+      (err, stdout, stderr) => {
+        const versionLine =
+          String(stdout || stderr || "")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .find(Boolean)
+            ?.slice(0, 80) || undefined;
+        if (!err) {
+          resolve({
+            provider,
+            ok: true,
+            installed: true,
+            binary: meta.binary,
+            resolvedPath,
+            version: versionLine,
+            installCommand: meta.installCommand,
+            loginCommand: meta.loginCommand,
+          });
+          return;
+        }
+        const errCode = (err as NodeJS.ErrnoException).code;
+        if (errCode === "ENOENT" || errCode === "EACCES" || errCode === "EPERM") {
+          resolve({
+            provider,
+            ok: false,
+            installed: false,
+            binary: meta.binary,
+            resolvedPath,
+            reasonCode: "not_executable",
+            warningZh: `找到 ${meta.binary}（${resolvedPath}），但无法执行（${errCode}）。请检查文件权限或重新安装。`,
+            warningEn: `Found ${meta.binary} (${resolvedPath}) but cannot execute it (${errCode}). Check permissions or reinstall.`,
+            installCommand: meta.installCommand,
+            loginCommand: meta.loginCommand,
+          });
+          return;
+        }
+        // Some CLIs print version/help or exit non-zero on `--version` or time out slowly while loading;
+        // if the binary exists and spawned, treat as installed & ready (runtime fallback still guards live turns).
+        resolve({
+          provider,
+          ok: true,
+          installed: true,
+          binary: meta.binary,
+          resolvedPath,
+          version: versionLine,
+          installCommand: meta.installCommand,
+          loginCommand: meta.loginCommand,
+        });
+      },
+    );
+  });
 }
 
 const SESSION_PREFIX_MAP: Record<GenericExternalCliProvider, string> = {
@@ -26,7 +161,7 @@ const SESSION_PREFIX_MAP: Record<GenericExternalCliProvider, string> = {
   "opencode-cli": "opencode:",
 };
 
-function findExecutableInPath(binName: string, extraDirs: string[] = []): string | null {
+export function findExecutableInPath(binName: string, extraDirs: string[] = []): string | null {
   if (!binName) return null;
   if (binName.includes("/") || binName.includes("\\")) {
     try {
@@ -65,7 +200,9 @@ function findExecutableInPath(binName: string, extraDirs: string[] = []): string
   return null;
 }
 
-export function resolveExternalCliBinary(provider: ExternalCliPluginId | "zengate"): string | null {
+export function resolveExternalCliBinary(
+  provider: ExternalCliPluginId | "ninerouter" | "zengate" | "ollama",
+): string | null {
   const envOverride =
     provider === "gemini-cli"
       ? process.env.AGY_CLI_BIN
@@ -75,9 +212,44 @@ export function resolveExternalCliBinary(provider: ExternalCliPluginId | "zengat
           ? process.env.CODEX_CLI_BIN
           : provider === "opencode-cli"
             ? process.env.OPENCODE_CLI_BIN
-            : process.env.ZEN_GATE_BIN || process.env.ZENGATE_BIN;
+            : provider === "ninerouter"
+              ? process.env.NINEROUTER_BIN
+              : provider === "ollama"
+                ? process.env.OLLAMA_BIN
+                : process.env.ZEN_GATE_BIN || process.env.ZENGATE_BIN;
   if (envOverride?.trim()) {
-    return findExecutableInPath(envOverride.trim()) || envOverride.trim();
+    return findExecutableInPath(envOverride.trim());
+  }
+  if (provider === "ninerouter") {
+    return findExecutableInPath("9router");
+  }
+  if (provider === "ollama") {
+    for (const cliPath of [
+      "/opt/homebrew/bin/ollama",
+      "/opt/homebrew/opt/ollama/bin/ollama",
+      path.join(os.homedir(), ".local", "bin", "ollama"),
+    ]) {
+      try {
+        if (fs.existsSync(cliPath)) {
+          fs.accessSync(cliPath, fs.constants.X_OK);
+          return cliPath;
+        }
+      } catch {
+        // continue
+      }
+    }
+    const found = findExecutableInPath("ollama");
+    if (found) return found;
+    const appBin = "/Applications/Ollama.app/Contents/Resources/ollama";
+    try {
+      if (fs.existsSync(appBin)) {
+        fs.accessSync(appBin, fs.constants.X_OK);
+        return appBin;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
   }
   if (provider === "zengate") {
     const found = findExecutableInPath("zen-gate") || findExecutableInPath("zengate");
@@ -105,12 +277,14 @@ export function resolveExternalCliBinary(provider: ExternalCliPluginId | "zengat
 }
 
 export function detectInstalledExternalClis(): DetectedCliRuntime[] {
-  const targets: Array<{ id: ExternalCliPluginId | "zengate"; binary: string }> = [
+  const targets: Array<{ id: ExternalCliPluginId | "ninerouter" | "zengate" | "ollama"; binary: string }> = [
     { id: "gemini-cli", binary: "agy" },
     { id: "claude-cli", binary: "claude" },
     { id: "codex-cli", binary: "codex" },
     { id: "opencode-cli", binary: "opencode" },
+    { id: "ninerouter", binary: "9router" },
     { id: "zengate", binary: "zengate" },
+    { id: "ollama", binary: "ollama" },
   ];
   return targets.map((t) => {
     const resolvedPath = resolveExternalCliBinary(t.id);

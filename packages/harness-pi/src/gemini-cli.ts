@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -181,6 +181,73 @@ export function findAgyCliBinary(): string {
     if (fs.existsSync(c)) return c;
   }
   return "agy";
+}
+
+const AGY_MODELS_CACHE_TTL_MS = 15 * 60_000;
+let cachedDiscoveredAgyModels: string[] = [];
+let agyModelsLastRefreshedAt = 0;
+let agyModelsRefreshInFlight: Promise<void> | null = null;
+
+/**
+ * Parses model IDs from `agy models` stdout while stripping spinner / ANSI lines.
+ */
+export function parseAgyModelsOutput(stdout: string): string[] {
+  if (!stdout) return [];
+  const cleaned = stdout.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/\r/g, "\n");
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of cleaned.split("\n")) {
+    const line = rawLine.trim();
+    if (!line || /fetching available models/i.test(line)) continue;
+    const token = line.split(/\s+/)[0] || "";
+    if (/^(?:gemini|claude|gpt|o\d)[a-z0-9._-]*$/i.test(token) && !seen.has(token)) {
+      seen.add(token);
+      ids.push(token);
+    }
+  }
+  return ids;
+}
+
+function triggerBackgroundAgyModelsRefresh(): void {
+  if (agyModelsRefreshInFlight) return;
+  const now = Date.now();
+  if (now - agyModelsLastRefreshedAt < AGY_MODELS_CACHE_TTL_MS) return;
+  const bin = findAgyCliBinary();
+  if (!path.isAbsolute(bin) || !fs.existsSync(bin)) return;
+
+  agyModelsLastRefreshedAt = now;
+  agyModelsRefreshInFlight = new Promise<void>((resolve) => {
+    execFile(
+      bin,
+      ["models"],
+      {
+        timeout: 12_000,
+        env: { ...process.env, NO_COLOR: "1" },
+      },
+      (err, stdout) => {
+        if (!err && stdout) {
+          const parsed = parseAgyModelsOutput(stdout);
+          if (parsed.length > 0) {
+            cachedDiscoveredAgyModels = parsed;
+          }
+        }
+        agyModelsRefreshInFlight = null;
+        resolve();
+      },
+    );
+  });
+}
+
+/**
+ * Non-blocking model list for Antigravity CLI (`agy`): immediately returns full preset list
+ * merged with any live models discovered asynchronously via `agy models`.
+ */
+export function getAgyCliModels(): string[] {
+  triggerBackgroundAgyModelsRefresh();
+  if (cachedDiscoveredAgyModels.length === 0) {
+    return AGY_CLI_PRESET_MODELS;
+  }
+  return Array.from(new Set([...AGY_CLI_PRESET_MODELS, ...cachedDiscoveredAgyModels]));
 }
 
 function formatToolTitle(toolName: string): string {

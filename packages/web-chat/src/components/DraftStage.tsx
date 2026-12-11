@@ -1,9 +1,16 @@
 import React, { useState } from "react";
 import { Menu, PanelLeft, PanelRight } from "lucide-react";
-import type { ChatAttachment, HealthInfo, SopHubSnapshot, VirtualRoom } from "../api";
+import type {
+  ChatAttachment,
+  HealthInfo,
+  LlmProviderMode,
+  PermissionProfilePreset,
+  SopHubSnapshot,
+  VirtualRoom,
+} from "../api";
 import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
-import { AiSetupGuidePanel } from "./AiSetupGuidePanel";
+import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
 import { ChatComposer } from "./ChatComposer";
 import { TedcubLogo } from "./TedcubLogo";
 
@@ -22,6 +29,9 @@ export function DraftStage({
   onStop,
   onSelectModel,
   onOpenModelSettings,
+  draftAuthPreset = null,
+  onSelectAuthPreset,
+  onOpenAuthSettings,
   onToggleMobileSidebar,
   leftSidebarCollapsed = false,
   onExpandLeftSidebar,
@@ -47,8 +57,11 @@ export function DraftStage({
   ) => void;
   onSend: (overrideText?: string) => void;
   onStop?: () => void;
-  onSelectModel?: (modelId: string) => Promise<void> | void;
+  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
   onOpenModelSettings?: () => void;
+  draftAuthPreset?: PermissionProfilePreset | null;
+  onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
+  onOpenAuthSettings?: () => void;
   onToggleMobileSidebar: () => void;
   leftSidebarCollapsed?: boolean;
   onExpandLeftSidebar?: () => void;
@@ -61,8 +74,11 @@ export function DraftStage({
 }) {
   const { t, language, setLanguage } = useAppPreferences();
   const [skipOnboarding, setSkipOnboarding] = useState(false);
+  const [onboardingActive, setOnboardingActive] = useState(false);
   const quickStarters = [t("draft.starter1"), t("draft.starter2"), t("draft.starter3")];
-  const needsAiSetup = Boolean(health && health.llm.mode === "demo" && !skipOnboarding);
+  const needsAiSetup = Boolean(
+    health && (health.llm.mode === "demo" || onboardingActive) && !skipOnboarding,
+  );
 
   return (
     <div className="flex h-full w-full min-w-0 flex-col overflow-hidden bg-white">
@@ -123,8 +139,8 @@ export function DraftStage({
                   </h1>
                   <p className="text-[11.5px] text-slate-500">
                     {language === "en"
-                      ? "Connect your existing AI tool in 10 seconds to get started."
-                      : "用你电脑上已有的 AI 工具粘贴下方提示词，10 秒自动配通。"}
+                      ? "One click to auto-detect local AI tools and activate the 3-tier free fallback chain."
+                      : "点一次按钮，自动识别本机 AI 并打通三层免费保底通道，装完即用。"}
                   </p>
                 </div>
               </div>
@@ -157,18 +173,29 @@ export function DraftStage({
                 </button>
               </div>
             </div>
-            <AiSetupGuidePanel health={health} onRefreshHealth={onRefreshHealth} compact />
-            <div className="mt-3 text-center">
-              <button
-                type="button"
-                onClick={() => setSkipOnboarding(true)}
-                className="text-[11.5px] text-slate-400 underline-offset-4 transition hover:text-slate-600 hover:underline"
-              >
-                {language === "en"
-                  ? "Skip for now and try offline demo mode"
-                  : "暂时跳过，先用离线演示体验"}
-              </button>
-            </div>
+            <AutoBootstrapPanel
+              compact
+              autoEnterOnDone
+              onStart={() => setOnboardingActive(true)}
+              onRefreshHealth={onRefreshHealth}
+              onComplete={() => {
+                setOnboardingActive(false);
+                setSkipOnboarding(true);
+                void onRefreshHealth?.();
+              }}
+              onOpenManualGuide={
+                onOpenModelSettings
+                  ? () => {
+                      setOnboardingActive(false);
+                      onOpenModelSettings();
+                    }
+                  : undefined
+              }
+              onSkip={() => {
+                setOnboardingActive(false);
+                setSkipOnboarding(true);
+              }}
+            />
           </div>
         ) : (
         <div className="my-auto w-full max-w-3xl min-w-0">
@@ -215,6 +242,9 @@ export function DraftStage({
             onStop={onStop}
             onSelectModel={onSelectModel}
             onOpenModelSettings={onOpenModelSettings}
+            draftAuthPreset={draftAuthPreset}
+            onSelectAuthPreset={onSelectAuthPreset}
+            onOpenAuthSettings={onOpenAuthSettings}
             onOpenArtifact={onOpenArtifact}
             onNotice={onNotice}
           />

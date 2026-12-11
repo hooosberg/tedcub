@@ -286,6 +286,8 @@ export interface SegmentMeta {
   previewText?: string;
   /** Optional external CLI session UUID bound 1:1 to this segment (reset on rollover). */
   cliSessionId?: string;
+  /** External CLI provider mode that owns cliSessionId (prevents cross-CLI session mismatch). */
+  cliSessionProvider?: string;
   /** Timestamp of the persona version last synced into this segment's CLI session. */
   cliPersonaSyncedAt?: string;
   /** Immutable concise Baton summarizing the previous segment (generated once on rollover). */
@@ -350,6 +352,26 @@ export interface RoomSquadState {
   updatedAt: string;
 }
 
+export type RoomAuthPreset = "readonly" | "workspace" | "full-auto";
+export type RoomAuthAction = "allow" | "ask" | "deny";
+export type RoomAuthCapability =
+  | "read"
+  | "edit"
+  | "bash"
+  | "web"
+  | "mcp"
+  | "external_directory";
+
+export interface RoomAuthState {
+  preset: RoomAuthPreset;
+  capabilities?: Partial<Record<RoomAuthCapability, RoomAuthAction>>;
+  allowedDirectories?: string[];
+  sessionGrants?: string[];
+  /** When true (default), dynamically bind this chat's currently focused project directory into allowedDirectories. */
+  autoBindFocusDir?: boolean;
+  updatedAt: string;
+}
+
 export interface VirtualRoom {
   id: string;
   kind?: ChatRoomKind;
@@ -362,6 +384,8 @@ export interface VirtualRoom {
   pinnedAt?: string;
   archived?: boolean;
   archivedAt?: string;
+  /** Per-room opt-in: keep Mac awake (`caffeinate -i`) while this room's chat/squad process is running. Default false. */
+  preventSleep?: boolean;
   /** Timestamp when user deleted/cleared visible chat history while keeping the persona in Contacts. */
   clearedAt?: string;
   clearedTs?: number;
@@ -374,6 +398,13 @@ export interface VirtualRoom {
   sharedBrief?: string;
   /** Persisted lightweight task-graph checkpoint for squad-orchestrated groups (survives reloads & feeds Lead replanning). */
   squadState?: RoomSquadState;
+  /** Optional per-room provider module + model override so rooms can independently run different interfaces concurrently. */
+  preferredLlm?: {
+    mode: string;
+    model: string;
+  };
+  /** Per-room persisted authorization policy & state-linked grants (overrides global new-chat default). */
+  authState?: RoomAuthState;
   name: string;
   description: string;
   icon: string;

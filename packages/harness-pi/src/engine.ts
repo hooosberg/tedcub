@@ -30,10 +30,20 @@ import {
   HarnessAuthManager,
   type AuthorizationResult,
   type PendingApprovalRequest,
+  type PermissionProfilePreset,
   type ToolCapability,
 } from "@chat-sop/harness-auth";
 import {
+  persistRoomAuthGrant,
+  resolveEffectiveRoomAuth,
+  updateRoomAuthState,
+  type EffectiveRoomAuthSnapshot,
+  type RoomAuthPatchInput,
+} from "./room-auth.js";
+import {
   createDefaultProviderRegistry,
+  type ProviderModuleConfig,
+  type ProviderModulePublicState,
   type ProviderPluginDescriptor,
   type ProviderPluginRegistry,
 } from "@chat-sop/provider-plugins";
@@ -42,12 +52,13 @@ import {
   createDefaultTurnContextRegistry,
   type TurnContextPluginRegistry,
 } from "./context-plugins/index.js";
+import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
 import { resolveBuiltinSkillsDir } from "./capabilities.js";
 import { createDemoStreamFn } from "./demo-stream.js";
 import {
-  AGY_CLI_PRESET_MODELS,
   disposeAgyAcpDaemonForRoom,
   disposeAgyAcpDaemons,
+  getAgyCliModels,
   resolveTurnTimeouts,
   runAgyCliTurn,
   type AcpMcpServerConfig,
@@ -56,6 +67,8 @@ import {
 } from "./gemini-cli.js";
 import {
   detectInstalledExternalClis,
+  probeExternalCliHealth,
+  resolveExternalCliBinary,
   runExternalCliTurn,
   type GenericExternalCliProvider,
 } from "./external-cli.js";
@@ -84,10 +97,42 @@ import {
   type GenerateSummaryOptions,
 } from "./summary.js";
 import { createNativeSopTools, resolveToolProfile } from "./tools.js";
-import { ensureZenGateRunning, type ZenGateModelInfo } from "./zengate.js";
+import { ensureNineRouterRunning, stopNineRouterService } from "./ninerouter.js";
+import { ensureZenGateRunning, stopZenGateService, type ZenGateModelInfo } from "./zengate.js";
+import {
+  deleteOllamaModel,
+  ensureOllamaRunning,
+  findOllamaBinary,
+  isOllamaModelRetiredError,
+  markOllamaModelRetired,
+  pullOllamaModelStream,
+  stopOllamaService,
+  type OllamaPullProgressEvent,
+} from "./ollama.js";
+import { isManagedServiceRunning, type ManagedServiceStopResult } from "./service-lifecycle.js";
+import {
+  executeAutoBootstrapProbe,
+  type AutoBootstrapEvent,
+  type AutoBootstrapOptions,
+  type AutoBootstrapSummary,
+} from "./auto-bootstrap.js";
 
 export type EngineMode = ProviderPluginId;
 export type ApiProtocol = "anthropic-messages" | "openai-completions";
+
+export interface FallbackPolicyStatus {
+  configuredModuleId: ProviderPluginId | null;
+  effectiveModuleId: ProviderPluginId | null;
+  effectiveModel: string | null;
+  effectiveReason:
+    | "configured"
+    | "last_working"
+    | "free_gateway"
+    | "available_module"
+    | "local_ollama"
+    | "none";
+  lastWorking: { mode: EngineMode; model: string; updatedAt: string } | null;
+}
 
 export interface LlmRuntimeConfig {
   mode: EngineMode;
@@ -95,14 +140,39 @@ export interface LlmRuntimeConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  nineRouterRunning?: boolean;
   zenGateRunning?: boolean;
+  ollamaRunning?: boolean;
   availableModels?: ZenGateModelInfo[];
+}
+
+function isLiveModelApiConfig(config: LlmRuntimeConfig): boolean {
+  return (
+    (config.mode === "ninerouter" ||
+      config.mode === "zengate" ||
+      config.mode === "ollama" ||
+      config.mode === "openai-compatible") &&
+    Boolean(config.baseUrl) &&
+    Boolean(config.apiKey)
+  );
 }
 
 export type StreamTurnEvent =
   | { type: "room_created"; room: VirtualRoom }
   | { type: "speaker_resolved"; persona: Persona; room: VirtualRoom }
   | { type: "persona_initialized"; persona: Persona; room: VirtualRoom }
+  | {
+      type: "llm_switched";
+      roomId: string;
+      mode: EngineMode;
+      model: string;
+      previousMode: EngineMode;
+      previousModel: string;
+      reason: "fallback";
+      room?: VirtualRoom;
+      llm?: ReturnType<ChatSopEngine["getLlmPublicConfig"]>;
+      modules?: ProviderModulePublicState[];
+    }
   | { type: "status"; text: string }
   | { type: "step_upsert"; step: ExecutionStep }
   | { type: "plan_update"; steps: TaskPlanStep[] }
@@ -327,11 +397,49 @@ function resolvePiToolCapabilityAndPaths(
 
 export class ChatSopEngine {
   private llmConfig: LlmRuntimeConfig;
+  private moduleConfigs: Partial<Record<ProviderPluginId, ProviderModuleConfig>> = {};
+  private fallbackModuleId: ProviderPluginId | null = null;
+  private lastWorkingRoute: { mode: EngineMode; model: string; updatedAt: string } | null = null;
+  private onLastWorkingChanged?: (route: { mode: EngineMode; model: string; updatedAt: string }) => void;
+  private onActiveLlmChanged?: () => void;
+  private nineRouterState: {
+    running: boolean;
+    managedByTedcub: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+  } = { running: false, managedByTedcub: false, baseUrl: "", apiKey: "", models: [] };
+  private zenGateState: {
+    running: boolean;
+    managedByTedcub: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+  } = { running: false, managedByTedcub: false, baseUrl: "", apiKey: "", models: [] };
+  private ollamaState: {
+    running: boolean;
+    managedByTedcub: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+    localModelCount: number;
+    cloudModelCount: number;
+  } = {
+    running: false,
+    managedByTedcub: false,
+    baseUrl: "http://127.0.0.1:11434/v1",
+    apiKey: "ollama-local",
+    models: [],
+    localModelCount: 0,
+    cloudModelCount: 0,
+  };
+  private lastOllamaTagsSyncAt = 0;
   private activeControllers = new Map<string, AbortController>();
   private abortOptionsByRoom = new Map<string, { reason?: string; keepUserMessage?: boolean }>();
   private steerCheckpointsByRoom = new Map<string, { timestamp: number; summary: string }>();
   private summaryService = new ConversationSummaryService();
   private localMcpEndpoint: { url: string; authToken?: string } | null = null;
+  private iosSimulatorPlugin: IosSimulatorPluginManager | null = null;
   public readonly authManager: HarnessAuthManager;
   public readonly providerRegistry: ProviderPluginRegistry;
   public readonly contextPlugins: TurnContextPluginRegistry;
@@ -360,7 +468,8 @@ export class ChatSopEngine {
         (resolvedMode === "openai-compatible" ? "openai-completions" : "anthropic-messages"),
       baseUrl: normalizedBaseUrl,
       apiKey: resolvedApiKey,
-      model: initialLlmConfig.model || "scaledown/toolcall:free",
+      model: initialLlmConfig.model || "oc/muse-ember-1.1-free",
+      nineRouterRunning: false,
       zenGateRunning: false,
       availableModels: [],
     };
@@ -372,9 +481,1768 @@ export class ChatSopEngine {
         dataDir: kernel.getConfig().dataDir,
         defaultAllowedDirectories: sopHubDir ? [sopHubDir] : [],
         readOnlyAllowedDirectories: builtinSkillsDir ? [builtinSkillsDir] : [],
+        resolveRoomAuth: (roomId) => {
+          const resolved = resolveEffectiveRoomAuth(
+            this.kernel,
+            this.authManager.getPolicy(),
+            roomId,
+          );
+          if (!resolved) return null;
+          return {
+            policy: resolved.effectivePolicy,
+            sessionGrants: resolved.sessionGrants,
+          };
+        },
+        onRoomAuthGrant: (params) => {
+          persistRoomAuthGrant(
+            this.kernel,
+            this.authManager.getPolicy().preset,
+            params,
+          );
+        },
       });
     this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     this.contextPlugins = deps?.contextPlugins || createDefaultTurnContextRegistry();
+    this.seedInitialModuleFromLlmConfig();
+  }
+
+  private seedInitialModuleFromLlmConfig(): void {
+    const mode = this.llmConfig.mode;
+    if (mode === "demo") return;
+    const prev = this.moduleConfigs[mode];
+    this.moduleConfigs[mode] = {
+      ...prev,
+      enabled: true,
+      defaultModel: this.llmConfig.model || prev?.defaultModel || this.getDefaultModelForMode(mode),
+      ...(mode === "openai-compatible"
+        ? {
+            baseUrl: this.llmConfig.baseUrl || prev?.baseUrl || "",
+            apiKey: this.llmConfig.apiKey || prev?.apiKey || "",
+            models: Array.from(
+              new Set(
+                [...(prev?.models || []), this.llmConfig.model]
+                  .map((m) => m?.trim())
+                  .filter((m): m is string => Boolean(m)),
+              ),
+            ),
+          }
+        : {}),
+    };
+  }
+
+  private getDefaultModelForMode(mode: EngineMode): string {
+    const plugin = this.providerRegistry.get(mode);
+    if (plugin?.defaultModel) return plugin.defaultModel;
+    switch (mode) {
+      case "gemini-cli":
+        return "gemini-4-hydrogen-high";
+      case "claude-cli":
+        return "claude-sonnet-4-5";
+      case "codex-cli":
+        return "gpt-5.3-codex";
+      case "opencode-cli":
+        return "default";
+      case "ninerouter":
+        return "oc/muse-ember-1.1-free";
+      case "zengate":
+        return "nvidia/nemotron-3-ultra-550b-a55b:free";
+      case "ollama":
+        return this.ollamaState.models[0]?.id || "qwen3:8b";
+      case "openai-compatible":
+        return "gpt-4.1";
+      default:
+        return "demo-local";
+    }
+  }
+
+  private isLoopbackUrl(url?: string): boolean {
+    return Boolean(
+      url && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(url.trim()),
+    );
+  }
+
+  private syncModuleStateFromNineRouter(info: {
+    running: boolean;
+    managedByTedcub?: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+    defaultModel?: string;
+  }): void {
+    this.nineRouterState = {
+      running: info.running,
+      managedByTedcub: Boolean(info.running && (info.managedByTedcub ?? isManagedServiceRunning("ninerouter"))),
+      baseUrl: info.baseUrl || "",
+      apiKey: info.apiKey || "",
+      models: info.models || [],
+    };
+    this.llmConfig.nineRouterRunning = info.running;
+    if (this.llmConfig.mode === "ninerouter") {
+      this.llmConfig.availableModels = info.models || [];
+    }
+  }
+
+  private syncModuleStateFromZenGate(info: {
+    running: boolean;
+    managedByTedcub?: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+    defaultModel?: string;
+  }): void {
+    this.zenGateState = {
+      running: info.running,
+      managedByTedcub: Boolean(info.running && (info.managedByTedcub ?? isManagedServiceRunning("zengate"))),
+      baseUrl: info.baseUrl || "",
+      apiKey: info.apiKey || "",
+      models: info.models || [],
+    };
+    this.llmConfig.zenGateRunning = info.running;
+    if (this.llmConfig.mode === "zengate") {
+      this.llmConfig.availableModels = info.models || [];
+    }
+  }
+
+  private syncModuleStateFromOllama(info: {
+    running: boolean;
+    managedByTedcub?: boolean;
+    baseUrl: string;
+    apiKey: string;
+    models: ZenGateModelInfo[];
+    localModelCount?: number;
+    cloudModelCount?: number;
+    defaultModel?: string;
+  }): void {
+    const models = info.models || [];
+    const inferredCloud = models.filter((m) => m.id.toLowerCase().endsWith(":cloud")).length;
+    const localCount = info.localModelCount ?? Math.max(0, models.length - inferredCloud);
+    const cloudCount = info.cloudModelCount ?? inferredCloud;
+    this.ollamaState = {
+      running: info.running,
+      managedByTedcub: Boolean(info.running && (info.managedByTedcub ?? isManagedServiceRunning("ollama"))),
+      baseUrl: info.baseUrl || "http://127.0.0.1:11434/v1",
+      apiKey: info.apiKey || "ollama-local",
+      models,
+      localModelCount: localCount,
+      cloudModelCount: cloudCount,
+    };
+    this.llmConfig.ollamaRunning = info.running;
+    this.lastOllamaTagsSyncAt = Date.now();
+    if (this.llmConfig.mode === "ollama") {
+      this.llmConfig.availableModels = models;
+    }
+  }
+
+  getRoomAuthSnapshot(roomId: string): EffectiveRoomAuthSnapshot | null {
+    return resolveEffectiveRoomAuth(this.kernel, this.authManager.getPolicy(), roomId);
+  }
+
+  updateRoomAuth(
+    roomId: string,
+    patch: RoomAuthPatchInput,
+  ): { room: VirtualRoom; snapshot: EffectiveRoomAuthSnapshot } {
+    return updateRoomAuthState(this.kernel, this.authManager, roomId, patch);
+  }
+
+  /**
+   * Lightly refreshes Ollama's live `/api/tags` list at most once per `maxAgeMs`
+   * so external `ollama pull` / `ollama rm` changes appear immediately without restarting Tedcub.
+   */
+  async refreshOllamaStateIfStale(maxAgeMs = 10_000): Promise<void> {
+    if (!this.moduleConfigs.ollama?.enabled && !this.ollamaState.running) return;
+    if (Date.now() - this.lastOllamaTagsSyncAt < maxAgeMs) return;
+    this.lastOllamaTagsSyncAt = Date.now();
+    try {
+      const info = await ensureOllamaRunning({ autoStart: false });
+      this.syncModuleStateFromOllama(info);
+      const slot = this.moduleConfigs.ollama;
+      if (
+        slot?.defaultModel &&
+        info.models.length > 0 &&
+        !info.models.some((m) => m.id === slot.defaultModel)
+      ) {
+        slot.defaultModel = info.models[0].id;
+        if (this.llmConfig.mode === "ollama") {
+          this.llmConfig.model = slot.defaultModel;
+        }
+        this.notifyActiveLlmChanged();
+      }
+    } catch {
+      // ignore transient probe errors
+    }
+  }
+
+  private async ensureGatewayModuleReady(
+    mode: "ninerouter" | "zengate" | "ollama",
+    options?: { autoStart?: boolean },
+  ): Promise<boolean> {
+    if (mode === "ninerouter") {
+      const info = await ensureNineRouterRunning({ autoStart: options?.autoStart });
+      this.syncModuleStateFromNineRouter(info);
+      return Boolean(info.running && info.apiKey);
+    }
+    if (mode === "ollama") {
+      const info = await ensureOllamaRunning({ autoStart: options?.autoStart });
+      this.syncModuleStateFromOllama(info);
+      return Boolean(info.running && info.models.length > 0);
+    }
+    const info = await ensureZenGateRunning({ autoStart: options?.autoStart });
+    this.syncModuleStateFromZenGate(info);
+    return Boolean(info.running && info.apiKey);
+  }
+
+  private async stopResidentServiceModule(
+    mode: "ninerouter" | "zengate" | "ollama",
+  ): Promise<ManagedServiceStopResult> {
+    if (mode === "ninerouter") {
+      const res = await stopNineRouterService();
+      if (res.stopped) {
+        this.nineRouterState.running = false;
+        this.nineRouterState.managedByTedcub = false;
+        this.llmConfig.nineRouterRunning = false;
+      }
+      return res;
+    }
+    if (mode === "zengate") {
+      const res = await stopZenGateService();
+      if (res.stopped) {
+        this.zenGateState.running = false;
+        this.zenGateState.managedByTedcub = false;
+        this.llmConfig.zenGateRunning = false;
+      }
+      return res;
+    }
+    const res = await stopOllamaService();
+    if (res.stopped) {
+      this.ollamaState.running = false;
+      this.ollamaState.managedByTedcub = false;
+      this.llmConfig.ollamaRunning = false;
+    }
+    return res;
+  }
+
+  /**
+   * Stops a Tedcub-managed `ollama serve` daemon when Ollama is neither the global
+   * primary route nor pinned to any room and no active turns are in flight.
+   */
+  async maybeStopIdleManagedOllama(): Promise<void> {
+    if (this.llmConfig.mode === "ollama") return;
+    if (!isManagedServiceRunning("ollama")) return;
+    if (this.activeControllers.size > 0) return;
+    const anyRoomPrefersOllama = this.kernel
+      .listRooms()
+      .some((r) => r.preferredLlm?.mode === "ollama");
+    if (anyRoomPrefersOllama) return;
+    await this.stopResidentServiceModule("ollama").catch(() => {});
+  }
+
+  setOnLastWorkingChanged(
+    cb?: (route: { mode: EngineMode; model: string; updatedAt: string }) => void,
+  ): void {
+    this.onLastWorkingChanged = cb;
+  }
+
+  setOnActiveLlmChanged(cb?: () => void): void {
+    this.onActiveLlmChanged = cb;
+  }
+
+  private notifyActiveLlmChanged(): void {
+    try {
+      this.onActiveLlmChanged?.();
+    } catch {
+      // ignore persistence callback errors
+    }
+  }
+
+  /**
+   * Prunes a runtime-confirmed retired Ollama model (e.g. HTTP 410 `:cloud` stub)
+   * from the live Ollama model list and heals Ollama's default model so it never stays poisoned.
+   */
+  private handleRetiredOllamaModel(modelId: string): boolean {
+    const clean = (modelId || "").trim();
+    if (!clean) return false;
+    markOllamaModelRetired(clean);
+    const norm = clean.toLowerCase();
+    const prevLen = this.ollamaState.models.length;
+    const filtered = this.ollamaState.models.filter((m) => m.id.trim().toLowerCase() !== norm);
+    const changed = filtered.length !== prevLen;
+    if (changed) {
+      const cloudCount = filtered.filter((m) => m.id.toLowerCase().endsWith(":cloud")).length;
+      this.ollamaState = {
+        ...this.ollamaState,
+        models: filtered,
+        localModelCount: Math.max(0, filtered.length - cloudCount),
+        cloudModelCount: cloudCount,
+      };
+      if (this.llmConfig.mode === "ollama") {
+        this.llmConfig.availableModels = filtered;
+      }
+    }
+    const slot = this.moduleConfigs.ollama;
+    let healedDefault = false;
+    if (slot?.defaultModel && slot.defaultModel.trim().toLowerCase() === norm) {
+      slot.defaultModel = this.ollamaState.models[0]?.id || "";
+      healedDefault = true;
+    }
+    if (norm.endsWith(":cloud")) {
+      void deleteOllamaModel(clean, this.ollamaState.baseUrl);
+    }
+    return changed || healedDefault;
+  }
+
+  /**
+   * Persists an automatic fallback switch onto the room's preferred LLM (and global default
+   * when global active route was the failing channel) so the UI model selector follows
+   * seamlessly and subsequent turns don't repeatedly hit the unavailable channel.
+   */
+  private commitAutoFallbackRoute(
+    roomId: string,
+    info: {
+      fromMode: EngineMode;
+      fromModel: string;
+      toMode: EngineMode;
+      toModel: string;
+    },
+    options?: { forcePersist?: boolean },
+  ): {
+    room: VirtualRoom | null;
+    llm: ReturnType<ChatSopEngine["getLlmPublicConfig"]>;
+    modules: ProviderModulePublicState[];
+  } {
+    const nextModel = (info.toModel || "").trim() || this.getDefaultModelForMode(info.toMode);
+    let configChanged = Boolean(options?.forcePersist);
+    if (info.toMode !== "demo") {
+      const existingSlot = this.moduleConfigs[info.toMode];
+      if (!existingSlot?.enabled) {
+        this.moduleConfigs[info.toMode] = {
+          ...existingSlot,
+          enabled: true,
+          defaultModel: existingSlot?.defaultModel || nextModel,
+        };
+        configChanged = true;
+      }
+    }
+    let updatedRoom: VirtualRoom | null = null;
+    if (this.kernel.getRoom(roomId)) {
+      updatedRoom = this.kernel.updateRoom(roomId, {
+        preferredLlm: { mode: info.toMode, model: nextModel },
+      });
+    }
+    const globalMatchedFailed =
+      this.llmConfig.mode === info.fromMode &&
+      (!info.fromModel ||
+        this.llmConfig.model === info.fromModel ||
+        info.fromMode !== "ollama");
+    if (globalMatchedFailed) {
+      this.activateModuleAsDefault(info.toMode, nextModel);
+      configChanged = true;
+    }
+    if (configChanged) {
+      this.notifyActiveLlmChanged();
+    }
+    return {
+      room: updatedRoom,
+      llm: this.getLlmPublicConfig(),
+      modules: this.getModulesPublicState(),
+    };
+  }
+
+  private recordLastWorkingRoute(mode: EngineMode, model: string): void {
+    if (!mode || mode === "demo") return;
+    const cleanModel = (model || "").trim() || this.getDefaultModelForMode(mode);
+    const prev = this.lastWorkingRoute;
+    const changed = !prev || prev.mode !== mode || prev.model !== cleanModel;
+    this.lastWorkingRoute = {
+      mode,
+      model: cleanModel,
+      updatedAt: new Date().toISOString(),
+    };
+    if (changed) {
+      try {
+        this.onLastWorkingChanged?.(this.lastWorkingRoute);
+      } catch {
+        // ignore persistence callback errors
+      }
+    }
+  }
+
+  getPersistedFallbackConfig(): {
+    fallbackModule: ProviderPluginId | null;
+    lastWorking: { mode: EngineMode; model: string; updatedAt: string } | null;
+  } {
+    return {
+      fallbackModule: this.fallbackModuleId,
+      lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+    };
+  }
+
+  private getProviderDisplayLabel(mode: EngineMode, isZh: boolean): string {
+    const desc = this.providerRegistry.get(mode);
+    if (desc) return isZh ? desc.shortNameZh || desc.shortName : desc.shortName;
+    return mode;
+  }
+
+  /**
+   * Bootstraps toggleable provider modules cleanly on startup:
+   * - If `persistedModules` exists, respects the user's explicit on/off toggles and lazily warms enabled gateways.
+   * - Cleans up stale external CLI toggles whose binaries are missing on this machine so users never hit broken modules.
+   * - Restores optional `fallbackModule` and `lastWorking` route for automatic turn failover.
+   */
+  async bootstrapEnabledModules(
+    persistedModules?: Partial<Record<ProviderPluginId, ProviderModuleConfig>> | null,
+    persistedFallback?: {
+      fallbackModule?: ProviderPluginId | null;
+      lastWorking?: { mode?: EngineMode; model?: string; updatedAt?: string } | null;
+    } | null,
+  ): Promise<{ changed: boolean; modules: ProviderModulePublicState[] }> {
+    const hasPersisted = Boolean(
+      persistedModules && typeof persistedModules === "object" && Object.keys(persistedModules).length > 0,
+    );
+    let changed = false;
+
+    if (
+      persistedFallback?.fallbackModule &&
+      persistedFallback.fallbackModule !== "demo" &&
+      this.providerRegistry.get(persistedFallback.fallbackModule)
+    ) {
+      this.fallbackModuleId = persistedFallback.fallbackModule;
+    }
+    if (
+      persistedFallback?.lastWorking?.mode &&
+      persistedFallback.lastWorking.mode !== "demo" &&
+      this.providerRegistry.get(persistedFallback.lastWorking.mode)
+    ) {
+      this.lastWorkingRoute = {
+        mode: persistedFallback.lastWorking.mode,
+        model:
+          persistedFallback.lastWorking.model?.trim() ||
+          this.getDefaultModelForMode(persistedFallback.lastWorking.mode),
+        updatedAt: persistedFallback.lastWorking.updatedAt || new Date().toISOString(),
+      };
+    }
+
+    if (hasPersisted && persistedModules) {
+      for (const [rawId, rawCfg] of Object.entries(persistedModules)) {
+        if (!rawCfg || typeof rawCfg !== "object") continue;
+        const id = rawId as ProviderPluginId;
+        if (!this.providerRegistry.get(id)) continue;
+        let enabled = Boolean(rawCfg.enabled);
+        // Self-heal stale enabled external CLI modules that are no longer installed on this machine
+        if (enabled && isExternalCliMode(id) && !resolveExternalCliBinary(id)) {
+          enabled = false;
+          changed = true;
+          if (this.fallbackModuleId === id) {
+            this.fallbackModuleId = null;
+          }
+        }
+        this.moduleConfigs[id] = {
+          enabled,
+          defaultModel: rawCfg.defaultModel?.trim() || undefined,
+          baseUrl: rawCfg.baseUrl?.trim() || undefined,
+          apiKey: rawCfg.apiKey?.trim() || undefined,
+          models: Array.isArray(rawCfg.models)
+            ? Array.from(new Set(rawCfg.models.map((m) => String(m).trim()).filter(Boolean)))
+            : undefined,
+        };
+      }
+      // Guarantee current active non-demo mode is actually installed/enabled, else promote a healthy module
+      if (this.llmConfig.mode !== "demo") {
+        if (isExternalCliMode(this.llmConfig.mode) && !resolveExternalCliBinary(this.llmConfig.mode)) {
+          changed = true;
+          this.activateModuleAsDefault("demo");
+        } else if (!this.moduleConfigs[this.llmConfig.mode]?.enabled) {
+          this.seedInitialModuleFromLlmConfig();
+          changed = true;
+        }
+      }
+      // Warm enabled gateway modules (and fallback gateway if configured) in parallel
+      const warms: Promise<void>[] = [];
+      if (this.moduleConfigs.ninerouter?.enabled || this.fallbackModuleId === "ninerouter") {
+        warms.push(
+          this.ensureGatewayModuleReady("ninerouter")
+            .then((ok) => {
+              if (ok && this.llmConfig.mode === "ninerouter") {
+                this.llmConfig.apiProtocol = "openai-completions";
+                this.llmConfig.baseUrl = this.nineRouterState.baseUrl;
+                this.llmConfig.apiKey = this.nineRouterState.apiKey;
+                this.llmConfig.availableModels = this.nineRouterState.models;
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      if (this.moduleConfigs.zengate?.enabled || this.fallbackModuleId === "zengate") {
+        warms.push(
+          this.ensureGatewayModuleReady("zengate")
+            .then((ok) => {
+              if (ok && this.llmConfig.mode === "zengate") {
+                this.llmConfig.apiProtocol = "anthropic-messages";
+                this.llmConfig.baseUrl = this.zenGateState.baseUrl;
+                this.llmConfig.apiKey = this.zenGateState.apiKey;
+                this.llmConfig.availableModels = this.zenGateState.models;
+              }
+            })
+            .catch(() => {}),
+        );
+      }
+      // Always probe local Ollama zero-power (only auto-start daemon when Ollama is the active primary mode)
+      const ollamaShouldAutoStart = this.llmConfig.mode === "ollama";
+      warms.push(
+        this.ensureGatewayModuleReady("ollama", { autoStart: ollamaShouldAutoStart })
+          .then((ok) => {
+            const hasDiscoveredModels = this.ollamaState.models.length > 0;
+            if (ok || hasDiscoveredModels) {
+              // Auto-enable local Ollama module on first detection as zero-power standby fallback
+              if (!this.moduleConfigs.ollama) {
+                this.moduleConfigs.ollama = {
+                  enabled: true,
+                  defaultModel: this.ollamaState.models[0]?.id || "qwen3:8b",
+                };
+                changed = true;
+              }
+              if (this.llmConfig.mode === "ollama") {
+                this.llmConfig.apiProtocol = "openai-completions";
+                this.llmConfig.baseUrl = this.ollamaState.baseUrl;
+                this.llmConfig.apiKey = this.ollamaState.apiKey;
+                this.llmConfig.availableModels = this.ollamaState.models;
+              }
+            }
+          })
+          .catch(() => {}),
+      );
+      await Promise.all(warms);
+      // If active mode was demoted to demo (e.g. missing CLI), promote best available module automatically
+      if (this.llmConfig.mode === "demo") {
+        const healthy = this.getModulesPublicState().find((m) => m.enabled && m.available);
+        if (healthy) {
+          if (healthy.id === "ollama" && !this.ollamaState.running) {
+            await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+          }
+          this.activateModuleAsDefault(healthy.id, healthy.defaultModel);
+          changed = true;
+        }
+      }
+    } else {
+      // Zero-config upgrade/first-launch auto-discovery: enable detected local CLIs + available free pool
+      changed = true;
+      this.seedInitialModuleFromLlmConfig();
+      const detected = detectInstalledExternalClis();
+      for (const item of detected) {
+        if (!item.installed) continue;
+        if (isExternalCliMode(item.id)) {
+          if (!this.moduleConfigs[item.id]) {
+            this.moduleConfigs[item.id] = {
+              enabled: true,
+              defaultModel: this.getDefaultModelForMode(item.id),
+            };
+          } else {
+            this.moduleConfigs[item.id]!.enabled = true;
+          }
+        }
+      }
+
+      const nrDetected = detected.find((d) => d.id === "ninerouter")?.installed;
+      const zgDetected = detected.find((d) => d.id === "zengate")?.installed;
+      const ollamaDetected = detected.find((d) => d.id === "ollama")?.installed;
+      let nrReady = false;
+      if (nrDetected || this.llmConfig.mode === "ninerouter" || this.llmConfig.mode === "demo") {
+        nrReady = await this.ensureGatewayModuleReady("ninerouter").catch(() => false);
+        if (nrReady) {
+          this.moduleConfigs.ninerouter = {
+            ...this.moduleConfigs.ninerouter,
+            enabled: true,
+            defaultModel:
+              this.moduleConfigs.ninerouter?.defaultModel ||
+              this.nineRouterState.models[0]?.id ||
+              "oc/muse-ember-1.1-free",
+          };
+        }
+      }
+      if (
+        this.llmConfig.mode === "zengate" ||
+        (!nrReady && (zgDetected || this.llmConfig.mode === "demo"))
+      ) {
+        const zgReady = await this.ensureGatewayModuleReady("zengate").catch(() => false);
+        if (zgReady) {
+          this.moduleConfigs.zengate = {
+            ...this.moduleConfigs.zengate,
+            enabled: true,
+            defaultModel:
+              this.moduleConfigs.zengate?.defaultModel ||
+              this.zenGateState.models[0]?.id ||
+              "nvidia/nemotron-3-ultra-550b-a55b:free",
+          };
+        }
+      }
+      if (ollamaDetected || this.llmConfig.mode === "ollama" || this.llmConfig.mode === "demo") {
+        const ollamaReady = await this.ensureGatewayModuleReady("ollama", {
+          autoStart: this.llmConfig.mode === "ollama",
+        }).catch(() => false);
+        if (ollamaReady || this.ollamaState.models.length > 0) {
+          this.moduleConfigs.ollama = {
+            ...this.moduleConfigs.ollama,
+            enabled: true,
+            defaultModel:
+              this.moduleConfigs.ollama?.defaultModel ||
+              this.ollamaState.models[0]?.id ||
+              "qwen3:8b",
+          };
+        }
+      }
+
+      // If still in demo mode, promote best available enabled module (9Router -> ZenGate -> detected CLI -> local Ollama)
+      if (this.llmConfig.mode === "demo") {
+        if (this.moduleConfigs.ninerouter?.enabled && this.nineRouterState.running && this.nineRouterState.apiKey) {
+          this.activateModuleAsDefault("ninerouter", this.moduleConfigs.ninerouter.defaultModel);
+        } else if (this.moduleConfigs.zengate?.enabled && this.zenGateState.running && this.zenGateState.apiKey) {
+          this.activateModuleAsDefault("zengate", this.moduleConfigs.zengate.defaultModel);
+        } else {
+          const cliFallback = (["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"] as const).find(
+            (id) => this.moduleConfigs[id]?.enabled,
+          );
+          if (cliFallback) {
+            this.activateModuleAsDefault(cliFallback, this.moduleConfigs[cliFallback]?.defaultModel);
+          } else if (
+            this.moduleConfigs.ollama?.enabled &&
+            this.ollamaState.models.length > 0
+          ) {
+            if (!this.ollamaState.running) {
+              await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+            }
+            if (this.ollamaState.running && this.ollamaState.models.length > 0) {
+              this.activateModuleAsDefault("ollama", this.moduleConfigs.ollama.defaultModel);
+            }
+          }
+        }
+      } else if (this.llmConfig.mode === "ninerouter" && this.nineRouterState.running && this.nineRouterState.apiKey) {
+        this.activateModuleAsDefault("ninerouter", this.llmConfig.model);
+      } else if (this.llmConfig.mode === "zengate" && this.zenGateState.running && this.zenGateState.apiKey) {
+        this.activateModuleAsDefault("zengate", this.llmConfig.model);
+      } else if (this.llmConfig.mode === "ollama" && this.ollamaState.running && this.ollamaState.models.length > 0) {
+        this.activateModuleAsDefault("ollama", this.llmConfig.model);
+      }
+    }
+
+    return { changed, modules: this.getModulesPublicState() };
+  }
+
+  private activateModuleAsDefault(mode: EngineMode, preferredModel?: string): void {
+    const cfg = this.buildRuntimeConfigForMode(mode, preferredModel);
+    if (!cfg) {
+      this.llmConfig.mode = "demo";
+      this.llmConfig.model = "demo-local";
+      return;
+    }
+    this.llmConfig = cfg;
+  }
+
+  private buildRuntimeConfigForMode(mode: EngineMode, preferredModel?: string): LlmRuntimeConfig | null {
+    const slot = this.moduleConfigs[mode];
+    const desiredModel = preferredModel?.trim() || slot?.defaultModel || this.getDefaultModelForMode(mode);
+
+    if (mode === "demo") {
+      return {
+        mode: "demo",
+        apiProtocol: "anthropic-messages",
+        baseUrl: "",
+        apiKey: "",
+        model: "demo-local",
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: this.zenGateState.running,
+        availableModels: [],
+      };
+    }
+
+    if (isExternalCliMode(mode)) {
+      return {
+        mode,
+        apiProtocol: "anthropic-messages",
+        baseUrl: "",
+        apiKey: "",
+        model: desiredModel || this.getDefaultModelForMode(mode),
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: this.zenGateState.running,
+        availableModels: [],
+      };
+    }
+
+    if (mode === "ninerouter") {
+      if (!this.nineRouterState.running || !this.nineRouterState.apiKey) return null;
+      const models = this.nineRouterState.models;
+      const resolvedModel =
+        desiredModel && (models.length === 0 || models.some((m) => m.id === desiredModel))
+          ? desiredModel
+          : models[0]?.id || "oc/muse-ember-1.1-free";
+      return {
+        mode: "ninerouter",
+        apiProtocol: "openai-completions",
+        baseUrl: this.nineRouterState.baseUrl,
+        apiKey: this.nineRouterState.apiKey,
+        model: resolvedModel,
+        nineRouterRunning: true,
+        zenGateRunning: this.zenGateState.running,
+        availableModels: models,
+      };
+    }
+
+    if (mode === "zengate") {
+      if (!this.zenGateState.running || !this.zenGateState.apiKey) return null;
+      const models = this.zenGateState.models;
+      const resolvedModel =
+        desiredModel && (models.length === 0 || models.some((m) => m.id === desiredModel))
+          ? desiredModel
+          : models[0]?.id || "nvidia/nemotron-3-ultra-550b-a55b:free";
+      return {
+        mode: "zengate",
+        apiProtocol: "anthropic-messages",
+        baseUrl: this.zenGateState.baseUrl,
+        apiKey: this.zenGateState.apiKey,
+        model: resolvedModel,
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: true,
+        ollamaRunning: this.ollamaState.running,
+        availableModels: models,
+      };
+    }
+
+    if (mode === "ollama") {
+      if (!this.ollamaState.running || this.ollamaState.models.length === 0) return null;
+      const models = this.ollamaState.models;
+      const resolvedModel =
+        desiredModel && models.some((m) => m.id === desiredModel)
+          ? desiredModel
+          : models[0]?.id || "qwen3:8b";
+      return {
+        mode: "ollama",
+        apiProtocol: "openai-completions",
+        baseUrl: this.ollamaState.baseUrl || "http://127.0.0.1:11434/v1",
+        apiKey: this.ollamaState.apiKey || "ollama-local",
+        model: resolvedModel,
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: this.zenGateState.running,
+        ollamaRunning: true,
+        availableModels: models,
+      };
+    }
+
+    if (mode === "openai-compatible") {
+      const baseUrl = (slot?.baseUrl ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.baseUrl : "")).trim();
+      let apiKey = (slot?.apiKey ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.apiKey : "")).trim();
+      if (!apiKey && this.isLoopbackUrl(baseUrl)) {
+        apiKey = "local-no-key";
+      }
+      if (!baseUrl || !apiKey) return null;
+      const models = slot?.models?.length
+        ? slot.models
+        : desiredModel
+          ? [desiredModel]
+          : ["gpt-4.1"];
+      return {
+        mode: "openai-compatible",
+        apiProtocol: "openai-completions",
+        baseUrl,
+        apiKey,
+        model: desiredModel || models[0] || "gpt-4.1",
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: this.zenGateState.running,
+        availableModels: models.map((id) => ({ id, contextWindow: 128000, state: "ready" })),
+      };
+    }
+
+    return null;
+  }
+
+  getPersistedModulesSnapshot(): Partial<Record<ProviderPluginId, ProviderModuleConfig>> {
+    const out: Partial<Record<ProviderPluginId, ProviderModuleConfig>> = {};
+    for (const [id, cfg] of Object.entries(this.moduleConfigs)) {
+      if (!cfg) continue;
+      out[id as ProviderPluginId] = {
+        enabled: Boolean(cfg.enabled),
+        ...(cfg.defaultModel ? { defaultModel: cfg.defaultModel } : {}),
+        ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
+        ...(cfg.apiKey ? { apiKey: cfg.apiKey } : {}),
+        ...(cfg.models && cfg.models.length > 0 ? { models: [...cfg.models] } : {}),
+      };
+    }
+    return out;
+  }
+
+  getModulesPublicState(): ProviderModulePublicState[] {
+    const detected = detectInstalledExternalClis();
+    const detectedById = new Map(detected.map((d) => [d.id, d]));
+    const orderedIds: ProviderPluginId[] = [
+      "ninerouter",
+      "zengate",
+      "ollama",
+      "gemini-cli",
+      "claude-cli",
+      "codex-cli",
+      "opencode-cli",
+      "openai-compatible",
+    ];
+    const results: ProviderModulePublicState[] = [];
+
+    for (const id of orderedIds) {
+      const descriptor = this.providerRegistry.get(id);
+      if (!descriptor) continue;
+      const slot = this.moduleConfigs[id];
+      const enabled = Boolean(slot?.enabled);
+
+      if (id === "ninerouter") {
+        const running = this.nineRouterState.running && Boolean(this.nineRouterState.apiKey);
+        const managed = running && (this.nineRouterState.managedByTedcub || isManagedServiceRunning("ninerouter"));
+        const liveIds = this.nineRouterState.models.map((m) => m.id);
+        const models = liveIds.length > 0 ? liveIds : descriptor.presetModels || [];
+        const installed = Boolean(detectedById.get("ninerouter")?.installed || running);
+        results.push({
+          id,
+          enabled,
+          available: running || installed,
+          running,
+          lifecycle: "resident-service",
+          managedByTedcub: managed,
+          isFallback: this.fallbackModuleId === id,
+          defaultModel: slot?.defaultModel || models[0] || descriptor.defaultModel,
+          baseUrl: this.nineRouterState.baseUrl || "http://127.0.0.1:20128/v1",
+          hasApiKey: Boolean(this.nineRouterState.apiKey),
+          models,
+          statusHint: running
+            ? managed
+              ? `Running · ${models.length} free models · Stops daemon when off`
+              : `Connected (external) · ${models.length} free models`
+            : installed
+              ? "Installed · Starts on enable, stops on disable"
+              : "Not installed (`npm i -g 9router`)",
+          statusHintZh: running
+            ? managed
+              ? `运行中 · ${models.length} 个免费模型 · 关开关自动停服`
+              : `已连接（外部进程）· ${models.length} 个免费模型`
+            : installed
+              ? "已安装 · 开启自动拉起，关闭自动停服"
+              : "未安装（npm i -g 9router）",
+          installCommand: descriptor.installCommand,
+          loginCommand: descriptor.loginCommand,
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+        continue;
+      }
+
+      if (id === "zengate") {
+        const running = this.zenGateState.running && Boolean(this.zenGateState.apiKey);
+        const managed = running && (this.zenGateState.managedByTedcub || isManagedServiceRunning("zengate"));
+        const liveIds = this.zenGateState.models.map((m) => m.id);
+        const models = liveIds.length > 0 ? liveIds : descriptor.presetModels || [];
+        const installed = Boolean(detectedById.get("zengate")?.installed || running);
+        results.push({
+          id,
+          enabled,
+          available: running || installed,
+          running,
+          lifecycle: "resident-service",
+          managedByTedcub: managed,
+          isFallback: this.fallbackModuleId === id,
+          defaultModel: slot?.defaultModel || models[0] || descriptor.defaultModel,
+          baseUrl: this.zenGateState.baseUrl || "http://127.0.0.1:8787",
+          hasApiKey: Boolean(this.zenGateState.apiKey),
+          models,
+          statusHint: running
+            ? managed
+              ? `Running · ${models.length} fallback models · Stops daemon when off`
+              : `Connected (external) · ${models.length} fallback models`
+            : installed
+              ? "Installed · Starts on enable, stops on disable"
+              : "Not installed",
+          statusHintZh: running
+            ? managed
+              ? `运行中 · ${models.length} 个兜底模型 · 关开关自动停服`
+              : `已连接（外部进程）· ${models.length} 个兜底模型`
+            : installed
+              ? "已安装 · 开启自动拉起，关闭自动停服"
+              : "未安装",
+          installCommand: descriptor.installCommand,
+          loginCommand: descriptor.loginCommand,
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+        continue;
+      }
+
+      if (id === "ollama") {
+        const running = this.ollamaState.running;
+        const managed = running && (this.ollamaState.managedByTedcub || isManagedServiceRunning("ollama"));
+        const liveIds = this.ollamaState.models.map((m) => m.id);
+        const hasModels = liveIds.length > 0;
+        const models = liveIds;
+        const installed = Boolean(detectedById.get("ollama")?.installed || running);
+        const ready = running && hasModels;
+        const standbyReady = !running && installed && hasModels;
+        const localCount = this.ollamaState.localModelCount;
+        const cloudCount = this.ollamaState.cloudModelCount;
+        const modelSummaryZh =
+          localCount > 0 && cloudCount > 0
+            ? `${localCount} 本地 + ${cloudCount} 免费云端`
+            : localCount > 0
+              ? `${localCount} 个本地离线模型`
+              : `${cloudCount || liveIds.length} 个免费云端模型`;
+        const modelSummaryEn =
+          localCount > 0 && cloudCount > 0
+            ? `${localCount} local + ${cloudCount} free cloud`
+            : localCount > 0
+              ? `${localCount} local offline models`
+              : `${cloudCount || liveIds.length} free cloud models`;
+        results.push({
+          id,
+          enabled,
+          available: ready || installed,
+          running: ready,
+          lifecycle: "resident-service",
+          managedByTedcub: managed,
+          isFallback: this.fallbackModuleId === id,
+          defaultModel:
+            (slot?.defaultModel && (!hasModels || liveIds.includes(slot.defaultModel))
+              ? slot.defaultModel
+              : models[0]) || descriptor.defaultModel,
+          baseUrl: this.ollamaState.baseUrl || "http://127.0.0.1:11434/v1",
+          hasApiKey: true,
+          models,
+          statusHint: ready
+            ? managed
+              ? `Running · ${modelSummaryEn} · Auto-stops when idle`
+              : `Connected (external) · ${modelSummaryEn}`
+            : standbyReady
+              ? `Standby (0W) · ${modelSummaryEn} · Lazy on-demand start/stop`
+              : running
+                ? "Running · No models yet (use `ollama pull <model>`)"
+                : installed
+                  ? "CLI installed · No models yet (pull below)"
+                  : "CLI not installed (`brew install ollama`)",
+          statusHintZh: ready
+            ? managed
+              ? `运行中 · ${modelSummaryZh} · 切走/关闭自动停服`
+              : `已连接（外部进程）· ${modelSummaryZh}`
+            : standbyReady
+              ? `休眠待命 · ${modelSummaryZh} · 按需自动启停（零功耗）`
+              : running
+                ? "服务已启动 · 暂无已拉取模型（可直接在下方拉取）"
+                : installed
+                  ? "CLI 已安装 · 暂无模型（展开拉取或执行 ollama pull）"
+                  : "未安装 CLI（brew install ollama）",
+          installCommand: descriptor.installCommand,
+          loginCommand: descriptor.loginCommand,
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+        continue;
+      }
+
+      if (isExternalCliMode(id)) {
+        const cliInfo = detectedById.get(id);
+        const installed = Boolean(cliInfo?.installed);
+        const baseModels =
+          id === "gemini-cli"
+            ? getAgyCliModels()
+            : descriptor.presetModels || [descriptor.defaultModel];
+        const models = Array.from(
+          new Set([...baseModels, ...(slot?.defaultModel ? [slot.defaultModel] : [])].filter(Boolean)),
+        );
+        results.push({
+          id,
+          enabled,
+          available: installed,
+          running: installed,
+          lifecycle: "on-demand-cli",
+          isFallback: this.fallbackModuleId === id,
+          defaultModel: slot?.defaultModel || descriptor.defaultModel,
+          models,
+          statusHint: installed
+            ? "Local CLI ready · On-demand, zero background daemon"
+            : `CLI \`${descriptor.requiresBinary}\` not found`,
+          statusHintZh: installed
+            ? "已就绪 · 按需拉起，零后台常驻"
+            : `未检测到 ${descriptor.requiresBinary} 命令`,
+          installCommand: descriptor.installCommand,
+          loginCommand: descriptor.loginCommand,
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+        continue;
+      }
+
+      if (id === "openai-compatible") {
+        const baseUrl = (slot?.baseUrl || "").trim();
+        const hasKey = Boolean(slot?.apiKey?.trim() || this.isLoopbackUrl(baseUrl));
+        const configured = Boolean(baseUrl && hasKey);
+        const customModels = Array.from(
+          new Set(
+            [...(slot?.models || []), slot?.defaultModel]
+              .map((m) => m?.trim())
+              .filter((m): m is string => Boolean(m)),
+          ),
+        );
+        const models = customModels.length > 0 ? customModels : [descriptor.defaultModel];
+        results.push({
+          id,
+          enabled,
+          available: configured,
+          running: configured,
+          lifecycle: "remote-api",
+          isFallback: this.fallbackModuleId === id,
+          defaultModel: slot?.defaultModel || models[0] || descriptor.defaultModel,
+          baseUrl,
+          hasApiKey: Boolean(slot?.apiKey?.trim()),
+          models,
+          statusHint: configured
+            ? `${models.length} model${models.length > 1 ? "s" : ""} configured · Stateless API`
+            : "Configure Base URL & API Key",
+          statusHintZh: configured
+            ? `已配置 ${models.length} 个模型 · 无后台常驻`
+            : "待填写 Base URL 与密钥",
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+      }
+    }
+
+    // Compute global minimum-1-active-AI rigid guard projection
+    const activeReady = results.filter((m) => m.enabled && m.available);
+    if (activeReady.length === 1) {
+      const sole = activeReady[0];
+      const isFallbackSvc =
+        sole.id === "ninerouter" || sole.id === "zengate" || sole.id === "ollama";
+      const hasAnyAvailableFallback = results.some(
+        (m) =>
+          (m.id === "ninerouter" || m.id === "zengate" || m.id === "ollama") && m.available,
+      );
+      if (isFallbackSvc || !hasAnyAvailableFallback) {
+        sole.lockedAsLastActive = true;
+      }
+    }
+
+    return results;
+  }
+
+  /**
+   * Toggles or configures a single provider module without clobbering other enabled modules.
+   * Enforces:
+   * 1) Pre-enable health/runtime check (CLI presence / resident daemon startup / API key)
+   * 2) Global minimum-1-active-AI optimization guard:
+   *    - If >=1 other AI module is active, any resident fallback service can be turned off
+   *      (automatically stopping its Tedcub-managed background process).
+   *    - If turning off the last external CLI/API leaves 0 active modules, automatically spins up
+   *      the highest-priority available fallback service (9Router -> ZenGate -> Ollama) to take over.
+   *    - If turning off the sole remaining fallback service (or sole module when no fallback exists),
+   *      rigidly blocks disabling so Tedcub can never end up with zero usable AI channels.
+   */
+  async updateProviderModule(
+    id: ProviderPluginId,
+    patch: Partial<ProviderModuleConfig>,
+  ): Promise<{
+    applied: boolean;
+    warning?: string;
+    notice?: string;
+    serviceAction?: "started" | "stopped_managed" | "already_stopped" | "external_kept";
+    autoActivatedFallback?: ProviderPluginId;
+    module?: ProviderModulePublicState;
+  }> {
+    if (id === "demo" || !this.providerRegistry.get(id)) {
+      return { applied: false, warning: `Unknown provider module: ${id}` };
+    }
+    const prev = this.moduleConfigs[id] || { enabled: false };
+    const nextEnabled = patch.enabled !== undefined ? Boolean(patch.enabled) : prev.enabled;
+    const nextBaseUrl = patch.baseUrl !== undefined ? patch.baseUrl.trim() : prev.baseUrl;
+    let nextApiKey =
+      patch.apiKey !== undefined && patch.apiKey.trim() !== ""
+        ? patch.apiKey.trim()
+        : prev.apiKey;
+    if (id === "openai-compatible" && !nextApiKey && this.isLoopbackUrl(nextBaseUrl)) {
+      nextApiKey = "local-no-key";
+    }
+    const nextModels =
+      patch.models !== undefined
+        ? Array.from(new Set(patch.models.map((m) => m.trim()).filter(Boolean)))
+        : prev.models;
+    const nextDefaultModel =
+      patch.defaultModel !== undefined
+        ? patch.defaultModel.trim() || this.getDefaultModelForMode(id)
+        : prev.defaultModel || nextModels?.[0] || this.getDefaultModelForMode(id);
+
+    const isResidentService = id === "ninerouter" || id === "zengate" || id === "ollama";
+    let notice: string | undefined;
+    let serviceAction: "started" | "stopped_managed" | "already_stopped" | "external_kept" | undefined;
+    let autoActivatedFallback: ProviderPluginId | undefined;
+
+    // Disabling flow: enforce global >= 1 active AI optimization guard + resident daemon shutdown
+    if (prev.enabled && !nextEnabled) {
+      const currentModules = this.getModulesPublicState();
+      const otherActive = currentModules.filter((m) => m.id !== id && m.enabled && m.available);
+
+      if (otherActive.length === 0) {
+        if (isResidentService) {
+          const label = this.getProviderDisplayLabel(id, true);
+          return {
+            applied: false,
+            warning: `已刚性保留「${label}」作为全局最后保底通道：当前未开启其他外接 CLI 或独立 API，无法关闭全部 AI 模块。请先开启任意其他通道后再关闭。`,
+            module: currentModules.find((m) => m.id === id),
+          };
+        }
+
+        // Turning off the last external CLI / Custom API -> try to auto-activate highest-priority free fallback
+        for (const fbId of ["ninerouter", "zengate", "ollama"] as const) {
+          const fbMod = currentModules.find((m) => m.id === fbId);
+          if (!fbMod?.available) continue;
+          const ok = await this.ensureGatewayModuleReady(fbId, { autoStart: true });
+          if (ok) {
+            const fbDefault =
+              this.moduleConfigs[fbId]?.defaultModel || this.getDefaultModelForMode(fbId);
+            this.moduleConfigs[fbId] = {
+              ...this.moduleConfigs[fbId],
+              enabled: true,
+              defaultModel: fbDefault,
+            };
+            autoActivatedFallback = fbId;
+            break;
+          }
+        }
+
+        if (!autoActivatedFallback) {
+          const label = this.getProviderDisplayLabel(id, true);
+          return {
+            applied: false,
+            warning: `无法关闭「${label}」：本机暂无可用的免费保底服务（9Router / ZenGate / Ollama），至少需保留 1 个可用 AI 模块。`,
+            module: currentModules.find((m) => m.id === id),
+          };
+        }
+
+        const label = this.getProviderDisplayLabel(id, true);
+        const fbLabel = this.getProviderDisplayLabel(autoActivatedFallback, true);
+        notice = `已关闭 ${label}；因当前无其他外部 AI，系统已自动拉起保底通道「${fbLabel}」接管，确保软件随时可用。`;
+      } else if (isResidentService) {
+        const stopRes = await this.stopResidentServiceModule(id);
+        serviceAction = stopRes.action;
+        const label = this.getProviderDisplayLabel(id, true);
+        if (stopRes.action === "stopped_managed") {
+          notice = `已关闭 ${label} 并自动停止后台进程，释放内存与端口。`;
+        } else if (stopRes.action === "external_kept") {
+          notice = `已断开 ${label} 接入（检测到由外部手动启动，未强行结束外部进程）。`;
+        } else {
+          notice = `已关闭 ${label}。`;
+        }
+      }
+    }
+
+    if (nextEnabled && isExternalCliMode(id)) {
+      const probe = await probeExternalCliHealth(id);
+      if (!probe.ok) {
+        this.moduleConfigs[id] = { ...prev, enabled: false, defaultModel: nextDefaultModel };
+        return {
+          applied: false,
+          warning:
+            probe.warningZh ||
+            probe.warningEn ||
+            `未在本机检测到 ${id} CLI，请先安装登录后再开启。`,
+          module: this.getModulesPublicState().find((m) => m.id === id),
+        };
+      }
+    }
+
+    if (nextEnabled && id === "ninerouter") {
+      const ok = await this.ensureGatewayModuleReady("ninerouter", { autoStart: true });
+      if (!ok) {
+        this.moduleConfigs[id] = { ...prev, enabled: false, defaultModel: nextDefaultModel };
+        return {
+          applied: false,
+          warning:
+            "9Router 本地网关未运行。请先安装并启动 9Router（npm i -g 9router），或改开 ZenGate / 本机 CLI 模块。",
+          module: this.getModulesPublicState().find((m) => m.id === id),
+        };
+      }
+      if (!prev.enabled) {
+        serviceAction = "started";
+        notice = "已开启 9Router 并连接本地网关服务。";
+      }
+    }
+
+    if (nextEnabled && id === "zengate") {
+      const ok = await this.ensureGatewayModuleReady("zengate", { autoStart: true });
+      if (!ok) {
+        this.moduleConfigs[id] = { ...prev, enabled: false, defaultModel: nextDefaultModel };
+        return {
+          applied: false,
+          warning: "ZenGate 本地网关未运行，请先启动 ZenGate 或改开 9Router / 本机 CLI 模块。",
+          module: this.getModulesPublicState().find((m) => m.id === id),
+        };
+      }
+      if (!prev.enabled) {
+        serviceAction = "started";
+        notice = "已开启 ZenGate 并连接本地网关服务。";
+      }
+    }
+
+    if (nextEnabled && id === "ollama") {
+      // Zero-power standby check first when Ollama is not the active primary mode
+      let readyNow = false;
+      if (this.llmConfig.mode !== "demo" && this.llmConfig.mode !== "ollama") {
+        const passiveOk = await this.ensureGatewayModuleReady("ollama", { autoStart: false });
+        if (passiveOk || (this.ollamaState.models.length > 0 && Boolean(findOllamaBinary()))) {
+          readyNow = true;
+          if (!prev.enabled) {
+            notice = this.ollamaState.running
+              ? "已开启 Ollama 并连接本地服务。"
+              : "已开启 Ollama 纯 CLI 保底（休眠待命，按需自动启停）。";
+          }
+        }
+      }
+      if (!readyNow) {
+        const ok = await this.ensureGatewayModuleReady("ollama", { autoStart: true });
+        if (!ok) {
+          this.moduleConfigs[id] = { ...prev, enabled: false, defaultModel: nextDefaultModel };
+          const warning = this.ollamaState.running
+            ? "本机 Ollama 服务已启动，但尚未检测到可用对话模型。请先拉取本地模型（如 `ollama pull qwen3:8b`）或开启 Ollama 云端模型后再试。"
+            : "未检测到运行中的本机 Ollama（127.0.0.1:11434）。请先安装纯净 CLI 版 Ollama（`brew install ollama`）。";
+          return {
+            applied: false,
+            warning,
+            module: this.getModulesPublicState().find((m) => m.id === id),
+          };
+        }
+        if (!prev.enabled) {
+          serviceAction = "started";
+          notice = "已开启 Ollama 并连接本地服务。";
+        }
+      }
+    }
+
+    if (nextEnabled && id === "openai-compatible" && (!nextBaseUrl || !nextApiKey)) {
+      // Save partial draft fields but keep module disabled until required fields are filled
+      this.moduleConfigs[id] = {
+        enabled: false,
+        defaultModel: nextDefaultModel,
+        baseUrl: nextBaseUrl,
+        apiKey: nextApiKey,
+        models: nextModels,
+      };
+      return {
+        applied: false,
+        warning:
+          "启用独立模型 API 需要填写 Base URL 和 API Key（本机 Ollama 等 127.0.0.1/localhost 端点可免填 API Key）。",
+        module: this.getModulesPublicState().find((m) => m.id === id),
+      };
+    }
+
+    this.moduleConfigs[id] = {
+      enabled: nextEnabled,
+      defaultModel: nextDefaultModel,
+      ...(nextBaseUrl !== undefined ? { baseUrl: nextBaseUrl } : {}),
+      ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
+      ...(nextModels !== undefined
+        ? {
+            models: Array.from(new Set([...nextModels, nextDefaultModel].filter(Boolean))),
+          }
+        : {}),
+    };
+
+    if (!nextEnabled && this.fallbackModuleId === id) {
+      this.fallbackModuleId = null;
+    }
+
+    // Keep global default aligned smoothly
+    if (nextEnabled && (this.llmConfig.mode === "demo" || this.llmConfig.mode === id)) {
+      this.activateModuleAsDefault(id, nextDefaultModel);
+    } else if (!nextEnabled && this.llmConfig.mode === id) {
+      if (autoActivatedFallback) {
+        this.activateModuleAsDefault(
+          autoActivatedFallback,
+          this.moduleConfigs[autoActivatedFallback]?.defaultModel,
+        );
+      } else {
+        const remaining = this.getModulesPublicState().filter(
+          (m) => m.id !== id && m.enabled && m.available,
+        );
+        // Prefer external CLI/API or highest-priority fallback
+        const nextPrimary =
+          remaining.find((m) => m.lifecycle === "on-demand-cli" || m.lifecycle === "remote-api") ||
+          remaining[0];
+        if (nextPrimary) {
+          this.activateModuleAsDefault(nextPrimary.id, nextPrimary.defaultModel);
+        } else {
+          this.activateModuleAsDefault("demo");
+        }
+      }
+    }
+
+    return {
+      applied: true,
+      ...(notice ? { notice } : {}),
+      ...(serviceAction ? { serviceAction } : {}),
+      ...(autoActivatedFallback ? { autoActivatedFallback } : {}),
+      module: this.getModulesPublicState().find((m) => m.id === id),
+    };
+  }
+
+  /**
+   * Pulls a local Ollama model with live streaming progress, refreshes Ollama runtime state,
+   * ensures the Ollama module is enabled, and optionally selects the newly pulled model.
+   */
+  async pullOllamaModel(
+    modelName: string,
+    options?: { autoSelect?: boolean; activateAsDefault?: boolean },
+    onProgress?: (ev: OllamaPullProgressEvent) => void,
+    signal?: AbortSignal,
+  ): Promise<{
+    model: string;
+    modules: ProviderModulePublicState[];
+    llm: ReturnType<ChatSopEngine["getLlmPublicConfig"]>;
+  }> {
+    const { model, runtime } = await pullOllamaModelStream(modelName, onProgress, signal);
+    this.syncModuleStateFromOllama(runtime);
+
+    const prevSlot = this.moduleConfigs.ollama;
+    const nextDefault =
+      options?.autoSelect !== false ? model : prevSlot?.defaultModel || model;
+    this.moduleConfigs.ollama = {
+      ...prevSlot,
+      enabled: true,
+      defaultModel: nextDefault,
+    };
+
+    if (
+      options?.activateAsDefault ||
+      this.llmConfig.mode === "demo" ||
+      (this.llmConfig.mode === "ollama" && options?.autoSelect !== false)
+    ) {
+      this.activateModuleAsDefault("ollama", model);
+    }
+
+    return {
+      model,
+      modules: this.getModulesPublicState(),
+      llm: this.getLlmPublicConfig(),
+    };
+  }
+
+  /**
+   * Computes the current effective fallback channel synchronously from known module states.
+   * Priority:
+   * 1) Explicit user-pinned `fallbackModuleId` (if available)
+   * 2) Last successfully verified working route (`lastWorkingRoute`)
+   * 3) Free local gateway (`ninerouter` -> `zengate`)
+   * 4) Any other enabled & available module
+   */
+  getFallbackStatus(): FallbackPolicyStatus {
+    const modules = this.getModulesPublicState();
+    const byId = new Map(modules.map((m) => [m.id, m]));
+
+    if (this.fallbackModuleId) {
+      const pinned = byId.get(this.fallbackModuleId);
+      if (pinned?.available) {
+        return {
+          configuredModuleId: this.fallbackModuleId,
+          effectiveModuleId: pinned.id,
+          effectiveModel: pinned.defaultModel,
+          effectiveReason: "configured",
+          lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+        };
+      }
+    }
+
+    if (this.lastWorkingRoute) {
+      const lwMod = byId.get(this.lastWorkingRoute.mode);
+      if (lwMod?.available) {
+        return {
+          configuredModuleId: this.fallbackModuleId,
+          effectiveModuleId: this.lastWorkingRoute.mode,
+          effectiveModel: this.lastWorkingRoute.model || lwMod.defaultModel,
+          effectiveReason: "last_working",
+          lastWorking: { ...this.lastWorkingRoute },
+        };
+      }
+    }
+
+    for (const gwId of ["ninerouter", "zengate"] as const) {
+      const gw = byId.get(gwId);
+      if (gw?.available) {
+        return {
+          configuredModuleId: this.fallbackModuleId,
+          effectiveModuleId: gw.id,
+          effectiveModel: gw.defaultModel,
+          effectiveReason: "free_gateway",
+          lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+        };
+      }
+    }
+
+    const anyReady =
+      modules.find((m) => m.id !== "ollama" && m.enabled && m.available) ||
+      modules.find((m) => m.id !== "ollama" && m.available);
+    if (anyReady) {
+      return {
+        configuredModuleId: this.fallbackModuleId,
+        effectiveModuleId: anyReady.id,
+        effectiveModel: anyReady.defaultModel,
+        effectiveReason: "available_module",
+        lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+      };
+    }
+
+    const ollamaMod = byId.get("ollama");
+    if (ollamaMod && (ollamaMod.running || (ollamaMod.enabled && ollamaMod.models.length > 0))) {
+      return {
+        configuredModuleId: this.fallbackModuleId,
+        effectiveModuleId: "ollama",
+        effectiveModel: ollamaMod.defaultModel,
+        effectiveReason: "local_ollama",
+        lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+      };
+    }
+
+    return {
+      configuredModuleId: this.fallbackModuleId,
+      effectiveModuleId: null,
+      effectiveModel: null,
+      effectiveReason: "none",
+      lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
+    };
+  }
+
+  /**
+   * Pins or clears the user's explicit fallback module. Validates availability before pinning
+   * so a broken module can never be saved as the safety net.
+   */
+  async setFallbackModule(
+    id: ProviderPluginId | null,
+  ): Promise<{ applied: boolean; warning?: string; fallback: FallbackPolicyStatus }> {
+    if (!id) {
+      this.fallbackModuleId = null;
+      return { applied: true, fallback: this.getFallbackStatus() };
+    }
+    if (id === "demo" || !this.providerRegistry.get(id)) {
+      return {
+        applied: false,
+        warning: "不能将离线演示或未知模块设为保底通道。",
+        fallback: this.getFallbackStatus(),
+      };
+    }
+    // Validate & ensure module is enabled and ready
+    const ensured = await this.updateProviderModule(id, { enabled: true });
+    if (!ensured.applied) {
+      return {
+        applied: false,
+        warning:
+          ensured.warning ||
+          `该模块当前不可用，无法设为保底通道。请先完成安装或配置。`,
+        fallback: this.getFallbackStatus(),
+      };
+    }
+    this.fallbackModuleId = id;
+    return { applied: true, fallback: this.getFallbackStatus() };
+  }
+
+  /**
+   * Self-driving zero-friction environment bootstrap:
+   * - Scans & enables installed local AI CLIs (Antigravity / Claude / Codex / OpenCode)
+   * - Bootstraps & chains the 3 free fallback tiers (#1 9Router -> #2 ZenGate -> #3 Ollama)
+   * - Selects the best active default route while keeping multi-hop failover active
+   */
+  async runAutoBootstrap(
+    options: AutoBootstrapOptions = {},
+    emit?: (event: AutoBootstrapEvent) => void,
+  ): Promise<AutoBootstrapSummary> {
+    const isZh = options.lang !== "en";
+    const raw = await executeAutoBootstrapProbe(options, emit);
+
+    // 1. Sync live gateway states into engine memory
+    if (raw.nineRouter) {
+      this.syncModuleStateFromNineRouter(raw.nineRouter);
+      if (raw.nineRouter.running && raw.nineRouter.apiKey) {
+        this.moduleConfigs.ninerouter = {
+          ...this.moduleConfigs.ninerouter,
+          enabled: true,
+          defaultModel:
+            this.moduleConfigs.ninerouter?.defaultModel ||
+            raw.nineRouter.defaultModel ||
+            this.getDefaultModelForMode("ninerouter"),
+        };
+      }
+    }
+
+    if (raw.zenGate) {
+      this.syncModuleStateFromZenGate(raw.zenGate);
+      if (raw.zenGate.running && raw.zenGate.apiKey) {
+        this.moduleConfigs.zengate = {
+          ...this.moduleConfigs.zengate,
+          enabled: true,
+          defaultModel:
+            this.moduleConfigs.zengate?.defaultModel ||
+            raw.zenGate.defaultModel ||
+            this.getDefaultModelForMode("zengate"),
+        };
+      }
+    }
+
+    if (raw.ollama) {
+      this.syncModuleStateFromOllama(raw.ollama);
+      if (raw.ollama.detected && raw.ollama.models.length > 0) {
+        this.moduleConfigs.ollama = {
+          ...this.moduleConfigs.ollama,
+          enabled: true,
+          defaultModel:
+            this.moduleConfigs.ollama?.defaultModel ||
+            raw.ollama.defaultModel ||
+            raw.ollama.models[0]?.id ||
+            "qwen3:8b",
+        };
+      }
+    }
+
+    // 2. Auto-enable all healthy detected external CLIs
+    for (const cli of raw.detectedClis) {
+      this.moduleConfigs[cli.id] = {
+        ...this.moduleConfigs[cli.id],
+        enabled: true,
+        defaultModel:
+          this.moduleConfigs[cli.id]?.defaultModel || this.getDefaultModelForMode(cli.id),
+      };
+    }
+
+    // 3. Pick active primary channel:
+    // - If preserveActiveMode and current mode is already healthy & non-demo, keep it
+    // - Otherwise: prefer installed host CLI if present (with #1 free gateway as automatic safety net),
+    //   or #1 9Router -> #2 ZenGate -> #3 Ollama free chain out of the box!
+    const currentReady =
+      this.llmConfig.mode !== "demo" &&
+      Boolean(this.buildRuntimeConfigForMode(this.llmConfig.mode, this.llmConfig.model));
+
+    if (!(options.preserveActiveMode && currentReady)) {
+      if (raw.detectedClis.length > 0) {
+        const primaryCli = raw.detectedClis[0].id;
+        this.activateModuleAsDefault(primaryCli, this.moduleConfigs[primaryCli]?.defaultModel);
+      } else if (raw.freeFallbackChain.length > 0) {
+        const primaryFree = raw.freeFallbackChain[0];
+        if (primaryFree === "ollama" && !this.ollamaState.running) {
+          await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+        }
+        this.activateModuleAsDefault(primaryFree, this.moduleConfigs[primaryFree]?.defaultModel);
+      }
+    } else if (
+      this.llmConfig.mode === "ninerouter" ||
+      this.llmConfig.mode === "zengate" ||
+      this.llmConfig.mode === "ollama"
+    ) {
+      if (this.llmConfig.mode === "ollama" && !this.ollamaState.running) {
+        await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+      }
+      // Refresh runtime config snapshot for the preserved gateway
+      this.activateModuleAsDefault(this.llmConfig.mode, this.llmConfig.model);
+    }
+
+    // Keep idle power at zero if Ollama was not selected as the active primary route
+    await this.maybeStopIdleManagedOllama();
+
+    // 4. Ensure a sensible fallback pin when primary is an external CLI and a free gateway is ready
+    if (
+      !this.fallbackModuleId &&
+      isExternalCliMode(this.llmConfig.mode) &&
+      raw.freeFallbackChain.length > 0
+    ) {
+      this.fallbackModuleId = raw.freeFallbackChain[0];
+    }
+
+    const enabledModules = (Object.entries(this.moduleConfigs) as Array<[ProviderPluginId, ProviderModuleConfig | undefined]>)
+      .filter(([id, cfg]) => id !== "demo" && Boolean(cfg?.enabled))
+      .map(([id]) => id);
+
+    const ready = this.llmConfig.mode !== "demo" && enabledModules.length > 0;
+    const chainNames = raw.freeFallbackChain.map((id) =>
+      this.getProviderDisplayLabel(id, isZh),
+    );
+    const activeLabel = this.getProviderDisplayLabel(this.llmConfig.mode, isZh);
+
+    if (ready) {
+      emit?.({
+        type: "log",
+        level: "ok",
+        tag: "ROUTE",
+        text: isZh
+          ? `多跳循环保底路由已激活 · 主力：${activeLabel} (${this.llmConfig.model})${chainNames.length > 0 ? ` · 免费保底链：${chainNames.join(" → ")}` : ""}`
+          : `Multi-hop fallback routing active · Primary: ${activeLabel} (${this.llmConfig.model})${chainNames.length > 0 ? ` · Free chain: ${chainNames.join(" → ")}` : ""}`,
+        ts: Date.now(),
+      });
+      emit?.({
+        type: "progress",
+        percent: 100,
+        stage: "done",
+        message: isZh ? "自动配置完成，正在进入 Tedcub…" : "Setup complete, launching Tedcub…",
+      });
+    } else {
+      emit?.({
+        type: "log",
+        level: "warn",
+        tag: "ROUTE",
+        text: isZh
+          ? "暂未检测到可用模型通道（可能处于离线或无 npm 环境），可查看下方手动引导或稍后重试。"
+          : "No ready model channel detected (offline or npm unavailable). See manual setup guide below.",
+        ts: Date.now(),
+      });
+      emit?.({
+        type: "progress",
+        percent: 100,
+        stage: "done_empty",
+        message: isZh ? "环境扫描完成，需要手动完成一项安装" : "Scan finished · one manual step needed",
+      });
+    }
+
+    const summary: AutoBootstrapSummary = {
+      ready,
+      activeMode: this.llmConfig.mode,
+      activeModel: this.llmConfig.model,
+      enabledModules,
+      detectedClis: raw.detectedClis,
+      freeFallbackChain: raw.freeFallbackChain,
+      fallbackModule: this.fallbackModuleId,
+      nineRouter: raw.nineRouter,
+      zenGate: raw.zenGate,
+      ollama: raw.ollama,
+      installedNineRouterNow: raw.installedNineRouterNow,
+      durationMs: raw.durationMs,
+    };
+
+    emit?.({ type: "done", summary });
+    return summary;
+  }
+
+  /**
+   * Resolves a live, runnable fallback LlmRuntimeConfig when the primary turn provider fails
+   * cleanly before emitting output. Never selects a mode already in `excludeModes` or `demo`.
+   */
+  private async resolveFallbackCandidate(
+    excludeModes: Set<EngineMode>,
+  ): Promise<{ config: LlmRuntimeConfig; reason: FallbackPolicyStatus["effectiveReason"] } | null> {
+    const candidates: Array<{
+      mode: EngineMode;
+      model?: string;
+      reason: FallbackPolicyStatus["effectiveReason"];
+    }> = [];
+    const queued = new Set<EngineMode>();
+    const enqueue = (
+      mode: EngineMode | null | undefined,
+      reason: FallbackPolicyStatus["effectiveReason"],
+      model?: string,
+    ) => {
+      if (!mode || mode === "demo" || excludeModes.has(mode) || queued.has(mode)) return;
+      queued.add(mode);
+      candidates.push({ mode, model, reason });
+    };
+
+    // 1) Explicit user-pinned fallback module
+    enqueue(this.fallbackModuleId, "configured");
+    // 2) Last verified working route (preserving its verified model)
+    if (this.lastWorkingRoute) {
+      enqueue(this.lastWorkingRoute.mode, "last_working", this.lastWorkingRoute.model);
+    }
+    // 3) Zero-cost local gateways (#1 9Router -> #2 ZenGate)
+    enqueue("ninerouter", "free_gateway");
+    enqueue("zengate", "free_gateway");
+    // 4) Other configured/available modules (custom API -> installed external CLIs)
+    if (this.moduleConfigs["openai-compatible"]?.enabled) {
+      enqueue("openai-compatible", "available_module");
+    }
+    for (const cliId of ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"] as const) {
+      if (this.moduleConfigs[cliId]?.enabled) {
+        enqueue(cliId, "available_module");
+      }
+    }
+    for (const cliId of ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"] as const) {
+      enqueue(cliId, "available_module");
+    }
+    // 5) Ultimate offline local fallback (Ollama on 127.0.0.1:11434)
+    enqueue("ollama", "local_ollama");
+
+    for (const cand of candidates) {
+      if (isExternalCliMode(cand.mode)) {
+        if (!resolveExternalCliBinary(cand.mode)) continue;
+        const cfg = this.buildRuntimeConfigForMode(cand.mode, cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+        continue;
+      }
+      if (cand.mode === "ninerouter") {
+        if (!this.nineRouterState.running || !this.nineRouterState.apiKey) {
+          const ok = await this.ensureGatewayModuleReady("ninerouter").catch(() => false);
+          if (!ok) continue;
+        }
+        const cfg = this.buildRuntimeConfigForMode("ninerouter", cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+        continue;
+      }
+      if (cand.mode === "zengate") {
+        if (!this.zenGateState.running || !this.zenGateState.apiKey) {
+          const ok = await this.ensureGatewayModuleReady("zengate").catch(() => false);
+          if (!ok) continue;
+        }
+        const cfg = this.buildRuntimeConfigForMode("zengate", cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+        continue;
+      }
+      if (cand.mode === "ollama") {
+        if (!this.ollamaState.running || this.ollamaState.models.length === 0) {
+          const ok = await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+          if (!ok) continue;
+        }
+        const cfg = this.buildRuntimeConfigForMode("ollama", cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+        continue;
+      }
+      if (cand.mode === "openai-compatible") {
+        const cfg = this.buildRuntimeConfigForMode("openai-compatible", cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Resolves an immutable per-turn LlmRuntimeConfig snapshot for a room so multiple rooms
+   * can concurrently run on different provider modules without cross-talk.
+   */
+  async resolveTurnLlmConfig(
+    roomId?: string,
+    override?: { mode?: EngineMode; model?: string },
+  ): Promise<LlmRuntimeConfig> {
+    const room = roomId ? this.kernel.getRoom(roomId) : null;
+    const roomPref = room?.preferredLlm;
+    let targetMode: EngineMode = this.llmConfig.mode;
+    let targetModel: string = this.llmConfig.model;
+
+    if (override?.mode) {
+      targetMode = override.mode;
+      targetModel = override.model?.trim() || this.moduleConfigs[override.mode]?.defaultModel || this.getDefaultModelForMode(override.mode);
+    } else if (roomPref?.mode) {
+      const prefMode = roomPref.mode as EngineMode;
+      const slot = this.moduleConfigs[prefMode];
+      // Honor room preference when that module is enabled (or matches active global mode)
+      if (slot?.enabled || prefMode === this.llmConfig.mode) {
+        targetMode = prefMode;
+        targetModel = roomPref.model || slot?.defaultModel || this.getDefaultModelForMode(prefMode);
+      }
+    } else if (override?.model) {
+      targetModel = override.model.trim();
+    }
+
+    if (targetMode === "ninerouter" && (!this.nineRouterState.running || !this.nineRouterState.apiKey)) {
+      await this.ensureGatewayModuleReady("ninerouter").catch(() => false);
+    } else if (targetMode === "zengate" && (!this.zenGateState.running || !this.zenGateState.apiKey)) {
+      await this.ensureGatewayModuleReady("zengate").catch(() => false);
+    } else if (targetMode === "ollama" && (!this.ollamaState.running || this.ollamaState.models.length === 0)) {
+      await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
+    }
+
+    const built = this.buildRuntimeConfigForMode(targetMode, targetModel);
+    if (built) return built;
+
+    // Graceful fallback to global default if the room's preferred gateway went offline
+    const globalBuilt = this.buildRuntimeConfigForMode(this.llmConfig.mode, this.llmConfig.model);
+    if (globalBuilt) return globalBuilt;
+    return { ...this.llmConfig };
   }
 
   setLocalMcpEndpoint(endpoint: { url: string; authToken?: string } | null): void {
@@ -383,6 +2251,10 @@ export class ChatSopEngine {
 
   getLocalMcpEndpoint(): { url: string; authToken?: string } | null {
     return this.localMcpEndpoint;
+  }
+
+  setIosSimulatorPlugin(plugin: IosSimulatorPluginManager | null): void {
+    this.iosSimulatorPlugin = plugin;
   }
 
   private buildAcpMcpServers(roomId: string, personaId?: string): AcpMcpServerConfig[] {
@@ -416,27 +2288,94 @@ export class ChatSopEngine {
     }));
   }
 
-  async connectZenGate(preferredModel?: string): Promise<boolean> {
-    const info = await ensureZenGateRunning();
-    this.llmConfig.zenGateRunning = info.running;
-    this.llmConfig.availableModels = info.models;
+  async connectNineRouter(preferredModel?: string): Promise<boolean> {
+    const info = await ensureNineRouterRunning();
+    this.syncModuleStateFromNineRouter(info);
 
     if (info.running && info.apiKey) {
+      const resolvedModel =
+        preferredModel &&
+        (info.models.length === 0 || info.models.some((m) => m.id === preferredModel))
+          ? preferredModel
+          : info.defaultModel || "oc/muse-ember-1.1-free";
+      this.moduleConfigs.ninerouter = {
+        ...this.moduleConfigs.ninerouter,
+        enabled: true,
+        defaultModel: resolvedModel,
+      };
+      this.llmConfig.mode = "ninerouter";
+      this.llmConfig.apiProtocol = "openai-completions";
+      this.llmConfig.baseUrl = info.baseUrl;
+      this.llmConfig.apiKey = info.apiKey;
+      this.llmConfig.availableModels = info.models;
+      this.llmConfig.model = resolvedModel;
+      return true;
+    }
+    return false;
+  }
+
+  async connectZenGate(preferredModel?: string): Promise<boolean> {
+    const info = await ensureZenGateRunning();
+    this.syncModuleStateFromZenGate(info);
+
+    if (info.running && info.apiKey) {
+      const resolvedModel =
+        preferredModel &&
+        (info.models.length === 0 || info.models.some((m) => m.id === preferredModel))
+          ? preferredModel
+          : info.defaultModel || "nvidia/nemotron-3-ultra-550b-a55b:free";
+      this.moduleConfigs.zengate = {
+        ...this.moduleConfigs.zengate,
+        enabled: true,
+        defaultModel: resolvedModel,
+      };
       this.llmConfig.mode = "zengate";
       this.llmConfig.apiProtocol = "anthropic-messages";
       this.llmConfig.baseUrl = info.baseUrl;
       this.llmConfig.apiKey = info.apiKey;
-      if (
-        preferredModel &&
-        (info.models.length === 0 || info.models.some((m) => m.id === preferredModel))
-      ) {
-        this.llmConfig.model = preferredModel;
-      } else {
-        this.llmConfig.model = info.defaultModel || "scaledown/toolcall:free";
-      }
+      this.llmConfig.availableModels = info.models;
+      this.llmConfig.model = resolvedModel;
       return true;
     }
     return false;
+  }
+
+  async connectOllama(preferredModel?: string): Promise<boolean> {
+    const info = await ensureOllamaRunning({ autoStart: true });
+    this.syncModuleStateFromOllama(info);
+
+    if (info.running && info.models.length > 0) {
+      const resolvedModel =
+        preferredModel && info.models.some((m) => m.id === preferredModel)
+          ? preferredModel
+          : info.defaultModel || info.models[0]?.id || "qwen3:8b";
+      this.moduleConfigs.ollama = {
+        ...this.moduleConfigs.ollama,
+        enabled: true,
+        defaultModel: resolvedModel,
+      };
+      this.llmConfig.mode = "ollama";
+      this.llmConfig.apiProtocol = "openai-completions";
+      this.llmConfig.baseUrl = info.baseUrl;
+      this.llmConfig.apiKey = info.apiKey;
+      this.llmConfig.availableModels = info.models;
+      this.llmConfig.model = resolvedModel;
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Free-gateway auto-connect chain: tries 9Router first (#1), ZenGate (#2), then local offline Ollama (#3).
+   */
+  async connectFreeFallback(preferredModel?: string): Promise<boolean> {
+    if (await this.connectNineRouter(preferredModel)) {
+      return true;
+    }
+    if (await this.connectZenGate(preferredModel)) {
+      return true;
+    }
+    return await this.connectOllama(preferredModel);
   }
 
   getLlmPublicConfig() {
@@ -446,32 +2385,81 @@ export class ChatSopEngine {
       baseUrl: this.llmConfig.baseUrl,
       model: this.llmConfig.model,
       hasApiKey: Boolean(this.llmConfig.apiKey),
-      zenGateRunning: Boolean(this.llmConfig.zenGateRunning),
+      nineRouterRunning: Boolean(this.nineRouterState.running || this.llmConfig.nineRouterRunning),
+      zenGateRunning: Boolean(this.zenGateState.running || this.llmConfig.zenGateRunning),
+      ollamaRunning: Boolean(this.ollamaState.running || this.llmConfig.ollamaRunning),
       availableModels: this.llmConfig.availableModels || [],
-      geminiCliModels: AGY_CLI_PRESET_MODELS,
+      geminiCliModels: getAgyCliModels(),
+      fallback: this.getFallbackStatus(),
     };
   }
 
   async updateLlmConfig(
     patch: Partial<LlmRuntimeConfig>,
   ): Promise<{ applied: boolean; warning?: string }> {
-    const isLoopbackUrl = (url?: string) =>
-      Boolean(url && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(url.trim()));
+    const isLoopbackUrl = (url?: string) => this.isLoopbackUrl(url);
 
-    if (patch.mode === "zengate") {
-      const ok = await this.connectZenGate(patch.model || this.llmConfig.model);
-      if (ok) return { applied: true };
-      this.llmConfig.mode = "demo";
+    if (patch.mode === "ninerouter") {
+      const ok = await this.connectNineRouter(
+        patch.model || this.moduleConfigs.ninerouter?.defaultModel || this.llmConfig.model,
+      );
+      if (ok) {
+        await this.maybeStopIdleManagedOllama();
+        return { applied: true };
+      }
       return {
         applied: false,
         warning:
-          "ZenGate local gateway is not running. Start ZenGate first, or configure local Ollama (http://127.0.0.1:11434/v1) / an OpenAI-compatible API.",
+          "9Router local gateway is not running. Install (`npm i -g 9router`) and start 9Router, or switch to ZenGate fallback / Ollama.",
+      };
+    }
+
+    if (patch.mode === "zengate") {
+      const ok = await this.connectZenGate(
+        patch.model || this.moduleConfigs.zengate?.defaultModel || this.llmConfig.model,
+      );
+      if (ok) {
+        await this.maybeStopIdleManagedOllama();
+        return { applied: true };
+      }
+      return {
+        applied: false,
+        warning:
+          "ZenGate local gateway is not running. Start ZenGate first, or switch to local Ollama / an OpenAI-compatible API.",
+      };
+    }
+
+    if (patch.mode === "ollama") {
+      const ok = await this.connectOllama(
+        patch.model || this.moduleConfigs.ollama?.defaultModel || this.llmConfig.model,
+      );
+      if (ok) return { applied: true };
+      return {
+        applied: false,
+        warning: this.ollamaState.running
+          ? "Local Ollama is running but has no chat models pulled yet. Run `ollama pull qwen3:8b` first."
+          : "Local Ollama (127.0.0.1:11434) is not running. Install CLI (`brew install ollama`) and pull a model (`ollama pull qwen3:8b`).",
       };
     }
 
     if (patch.mode === "gemini-cli") {
+      const probe = await probeExternalCliHealth("gemini-cli");
+      if (!probe.ok) {
+        return {
+          applied: false,
+          warning: probe.warningZh || probe.warningEn || "Antigravity CLI (agy) is not installed.",
+        };
+      }
+      const nextModel =
+        patch.model?.trim() || this.moduleConfigs["gemini-cli"]?.defaultModel || "gemini-4-hydrogen-high";
       this.llmConfig.mode = "gemini-cli";
-      this.llmConfig.model = patch.model?.trim() || "gemini-4-hydrogen-high";
+      this.llmConfig.model = nextModel;
+      this.moduleConfigs["gemini-cli"] = {
+        ...this.moduleConfigs["gemini-cli"],
+        enabled: true,
+        defaultModel: nextModel,
+      };
+      await this.maybeStopIdleManagedOllama();
       return { applied: true };
     }
 
@@ -480,43 +2468,97 @@ export class ChatSopEngine {
       patch.mode === "codex-cli" ||
       patch.mode === "opencode-cli"
     ) {
+      const probe = await probeExternalCliHealth(patch.mode);
+      if (!probe.ok) {
+        return {
+          applied: false,
+          warning: probe.warningZh || probe.warningEn || `${patch.mode} is not installed.`,
+        };
+      }
       const defaults: Record<GenericExternalCliProvider, string> = {
         "claude-cli": "claude-sonnet-4-5",
         "codex-cli": "gpt-5.3-codex",
         "opencode-cli": "default",
       };
+      const nextModel =
+        patch.model?.trim() || this.moduleConfigs[patch.mode]?.defaultModel || defaults[patch.mode];
       this.llmConfig.mode = patch.mode;
-      this.llmConfig.model = patch.model?.trim() || defaults[patch.mode];
+      this.llmConfig.model = nextModel;
+      this.moduleConfigs[patch.mode] = {
+        ...this.moduleConfigs[patch.mode],
+        enabled: true,
+        defaultModel: nextModel,
+      };
+      await this.maybeStopIdleManagedOllama();
       return { applied: true };
     }
 
+    const customSlot = this.moduleConfigs["openai-compatible"];
     const nextBaseUrl =
-      patch.baseUrl !== undefined ? patch.baseUrl.trim() : this.llmConfig.baseUrl;
+      patch.baseUrl !== undefined
+        ? patch.baseUrl.trim()
+        : patch.mode === "openai-compatible"
+          ? customSlot?.baseUrl || this.llmConfig.baseUrl
+          : this.llmConfig.baseUrl;
     let nextApiKey =
-      patch.apiKey !== undefined ? patch.apiKey.trim() : this.llmConfig.apiKey;
+      patch.apiKey !== undefined && patch.apiKey.trim() !== ""
+        ? patch.apiKey.trim()
+        : patch.mode === "openai-compatible"
+          ? customSlot?.apiKey || this.llmConfig.apiKey
+          : this.llmConfig.apiKey;
     if (patch.mode === "openai-compatible" && !nextApiKey && isLoopbackUrl(nextBaseUrl)) {
       nextApiKey = "local-no-key";
     }
 
-    this.llmConfig = {
-      ...this.llmConfig,
-      ...patch,
-      baseUrl: nextBaseUrl,
-      apiKey: nextApiKey,
-    };
-    if (patch.mode === "openai-compatible") {
-      this.llmConfig.apiProtocol = "openai-completions";
-    }
+    const nextMode = patch.mode ?? this.llmConfig.mode;
+    const nextModel =
+      patch.model?.trim() ||
+      (nextMode === "openai-compatible" ? customSlot?.defaultModel : undefined) ||
+      this.llmConfig.model;
+
     if (
-      (this.llmConfig.mode === "openai-compatible" || this.llmConfig.mode === "zengate") &&
-      (!this.llmConfig.baseUrl || !this.llmConfig.apiKey)
+      (nextMode === "openai-compatible" ||
+        nextMode === "zengate" ||
+        nextMode === "ninerouter" ||
+        nextMode === "ollama") &&
+      (!nextBaseUrl || !nextApiKey)
     ) {
-      this.llmConfig.mode = "demo";
       return {
         applied: false,
         warning:
           "Both baseUrl and apiKey are required for remote OpenAI-compatible endpoints (local loopback endpoints such as Ollama on 127.0.0.1/localhost do not require an apiKey).",
       };
+    }
+
+    this.llmConfig = {
+      ...this.llmConfig,
+      ...patch,
+      mode: nextMode,
+      model: nextModel,
+      baseUrl: nextBaseUrl,
+      apiKey: nextApiKey,
+    };
+    if (nextMode === "openai-compatible") {
+      this.llmConfig.apiProtocol = "openai-completions";
+      const mergedModels = Array.from(
+        new Set([...(customSlot?.models || []), nextModel].filter(Boolean)),
+      );
+      this.moduleConfigs["openai-compatible"] = {
+        ...customSlot,
+        enabled: true,
+        baseUrl: nextBaseUrl,
+        apiKey: nextApiKey,
+        defaultModel: nextModel,
+        models: mergedModels,
+      };
+      this.llmConfig.availableModels = mergedModels.map((id) => ({
+        id,
+        contextWindow: 128000,
+        state: "ready",
+      }));
+    }
+    if (nextMode !== "ollama") {
+      await this.maybeStopIdleManagedOllama();
     }
     return { applied: true };
   }
@@ -529,7 +2571,8 @@ export class ChatSopEngine {
     roomId: string,
     options?: GenerateSummaryOptions,
   ): Promise<EnhancedSummaryBaton> {
-    return await this.summaryService.generate(this.kernel, roomId, this.llmConfig, options);
+    const turnLlmConfig = await this.resolveTurnLlmConfig(roomId);
+    return await this.summaryService.generate(this.kernel, roomId, turnLlmConfig, options);
   }
 
   /**
@@ -568,8 +2611,8 @@ export class ChatSopEngine {
     }
 
     // 2. Optional async LLM polish (detached by default so postTurnMs stays < 20ms)
-    if (this.llmConfig.mode !== "demo" && !signal?.aborted) {
-      const llmConfigSnapshot = { ...this.llmConfig };
+    const llmConfigSnapshot = await this.resolveTurnLlmConfig(roomId);
+    if (llmConfigSnapshot.mode !== "demo" && !signal?.aborted) {
       const refineTask = this.summaryService
         .generateRolloverBaton(this.kernel, roomId, fromSegId, llmConfigSnapshot, { signal })
         .then((res) => {
@@ -610,24 +2653,20 @@ export class ChatSopEngine {
   }
 
   getActiveModelInfo(): { model: string; provider: EngineMode } {
-    return this.resolveActiveModelInfo();
+    return this.resolveModelInfoFromConfig(this.llmConfig);
   }
 
-  private resolveActiveModelInfo(): { model: string; provider: EngineMode } {
-    if (isExternalCliMode(this.llmConfig.mode)) {
+  private resolveModelInfoFromConfig(cfg: LlmRuntimeConfig): { model: string; provider: EngineMode } {
+    if (isExternalCliMode(cfg.mode)) {
       return {
-        model: this.llmConfig.model || this.llmConfig.mode,
-        provider: this.llmConfig.mode,
+        model: cfg.model || cfg.mode,
+        provider: cfg.mode,
       };
     }
-    if (
-      (this.llmConfig.mode === "zengate" || this.llmConfig.mode === "openai-compatible") &&
-      Boolean(this.llmConfig.baseUrl) &&
-      Boolean(this.llmConfig.apiKey)
-    ) {
+    if (isLiveModelApiConfig(cfg)) {
       return {
-        model: this.llmConfig.model || this.llmConfig.mode,
-        provider: this.llmConfig.mode,
+        model: cfg.model || cfg.mode,
+        provider: cfg.mode,
       };
     }
     return {
@@ -873,6 +2912,8 @@ export class ChatSopEngine {
       disabledContextPlugins?: string[];
       skipPersistUserMessage?: boolean;
       steerContinuation?: boolean;
+      llmOverride?: { mode?: EngineMode; model?: string };
+      initialAuthPreset?: PermissionProfilePreset;
     },
   ): Promise<SendMessageResult> {
     const uiLocale = options?.locale ?? resolveTurnLocale(userText);
@@ -888,7 +2929,7 @@ export class ChatSopEngine {
           : "New chat");
     if (options?.signal?.aborted) {
       const nowIso = new Date().toISOString();
-      const activeInfo = this.resolveActiveModelInfo();
+      const activeInfo = this.getActiveModelInfo();
       const emptyUser: ChatMessage = {
         id: `aborted_draft_user_${Date.now()}`,
         segmentId: "seg_001",
@@ -970,7 +3011,25 @@ export class ChatSopEngine {
         },
       };
     }
-    const { room } = this.kernel.createDirectRoomFromPrompt(effectiveSeed, options?.locale);
+    const initialPreset = options?.initialAuthPreset || this.authManager.getPolicy().preset;
+    const { room: createdRoom } = this.kernel.createDirectRoomFromPrompt(
+      effectiveSeed,
+      options?.locale,
+      {
+        authState: {
+          preset: initialPreset,
+          autoBindFocusDir: true,
+          updatedAt: new Date().toISOString(),
+        },
+      },
+    );
+    const activeInfo = this.getActiveModelInfo();
+    const room =
+      activeInfo.provider !== "demo"
+        ? this.kernel.updateRoom(createdRoom.id, {
+            preferredLlm: { mode: activeInfo.provider, model: activeInfo.model },
+          })
+        : createdRoom;
     onEvent?.({ type: "room_created", room });
     return await this.sendMessage(room.id, effectiveSeed, onEvent, {
       attachments: options?.attachments,
@@ -994,6 +3053,8 @@ export class ChatSopEngine {
       disabledContextPlugins?: string[];
       skipPersistUserMessage?: boolean;
       steerContinuation?: boolean;
+      llmOverride?: { mode?: EngineMode; model?: string };
+      initialAuthPreset?: PermissionProfilePreset;
     },
   ): Promise<SendMessageResult> {
     const t0 = Date.now();
@@ -1048,7 +3109,8 @@ export class ChatSopEngine {
           hasAttachments: Boolean(options?.attachments && options.attachments.length > 0),
           groupContextId: options?.groupContextId,
         });
-    const turnModelInfo = this.resolveActiveModelInfo();
+    let turnLlmConfig = await this.resolveTurnLlmConfig(roomId, options?.llmOverride);
+    let turnModelInfo = this.resolveModelInfoFromConfig(turnLlmConfig);
 
     let sopActivation: SopActivationSummary;
     let sopPromptBlock: string | undefined;
@@ -1329,8 +3391,22 @@ export class ChatSopEngine {
 
     // Real-time stream stripper for hidden `<persona_init>...</persona_init>` tag
     const personaFilter = context.personaNeedsInit ? new PersonaInitStreamFilter() : null;
+    let fallbackBannerMarkdown = "";
+    let pendingFallbackBanner = "";
+    let fallbackBannerEmitted = false;
     const emitCleanDelta = (rawDelta: string) => {
       if (!rawDelta) return;
+      if (pendingFallbackBanner && !fallbackBannerEmitted) {
+        fallbackBannerEmitted = true;
+        const banner = pendingFallbackBanner;
+        pendingFallbackBanner = "";
+        if (personaFilter) {
+          const cleanBanner = personaFilter.push(banner);
+          if (cleanBanner) onEvent?.({ type: "delta", text: cleanBanner });
+        } else {
+          onEvent?.({ type: "delta", text: banner });
+        }
+      }
       if (personaFilter) {
         const clean = personaFilter.push(rawDelta);
         if (clean) onEvent?.({ type: "delta", text: clean });
@@ -1359,13 +3435,39 @@ export class ChatSopEngine {
     let assistantText = "";
     let streamedRawText = "";
     let wasAborted = false;
+    const triedFallbackModes = new Set<EngineMode>();
+    const failedRouteLabels: string[] = [];
+    const MAX_FALLBACK_ATTEMPTS = 4;
+    const initialRequestedMode = turnLlmConfig.mode;
+    const initialRequestedModel = turnLlmConfig.model;
+    let autoFallbackSwitch: {
+      fromMode: EngineMode;
+      fromModel: string;
+      toMode: EngineMode;
+      toModel: string;
+    } | null = null;
+    let ollamaModelPruned = false;
 
-    if (isExternalCliMode(this.llmConfig.mode)) {
+    for (let turnAttempt = 0; turnAttempt < MAX_FALLBACK_ATTEMPTS; turnAttempt += 1) {
+      triedFallbackModes.add(turnLlmConfig.mode);
+      if (turnAttempt > 0) {
+        runError = undefined;
+        turnTimedOut = false;
+        turnTimeoutReason = undefined;
+        assistantText = "";
+        streamedRawText = "";
+      }
+
+      if (isExternalCliMode(turnLlmConfig.mode)) {
       // Branch A: External CLI Engine (Antigravity `agy`, Claude Code `claude`, Codex `codex`, OpenCode `opencode`)
-      // with 1:1 Segment <-> CLI Session rollover sync
-      const cliProviderMode = this.llmConfig.mode;
+      // with 1:1 Segment <-> CLI Session rollover sync & cross-module amnesia guard
+      const cliProviderMode = turnLlmConfig.mode;
       const activeSeg = this.kernel.getActiveSegmentMeta(roomId);
-      const existingCliSessionId = activeSeg.cliSessionId;
+      const sessionMatchesProvider = Boolean(
+        activeSeg.cliSessionId &&
+          (!activeSeg.cliSessionProvider || activeSeg.cliSessionProvider === cliProviderMode),
+      );
+      const existingCliSessionId = sessionMatchesProvider ? activeSeg.cliSessionId : undefined;
       const personaVersion = context.persona.updatedAt || context.persona.createdAt || "";
       const personaEditedSinceSync = Boolean(
         personaVersion && (!activeSeg.cliPersonaSyncedAt || personaVersion > activeSeg.cliPersonaSyncedAt),
@@ -1462,6 +3564,36 @@ export class ChatSopEngine {
         }
         if (extraContextPromptBlock) {
           dynamicPrefix.push(extraContextPromptBlock);
+        }
+        // Cross-module bridge: if the user switched to another provider module (e.g. 9Router free model)
+        // for one or more turns since this external CLI last replied, inject those bridging turns cleanly
+        // so the resumed CLI session never suffers amnesia.
+        const priorWindow = context.windowMessages.filter((m) => m.id !== userMessage.id);
+        let lastSameCliIdx = -1;
+        for (let i = priorWindow.length - 1; i >= 0; i -= 1) {
+          const m = priorWindow[i];
+          if (m.role === "assistant" && m.meta?.provider === cliProviderMode) {
+            lastSameCliIdx = i;
+            break;
+          }
+        }
+        const bridgingTurns =
+          lastSameCliIdx >= 0 ? priorWindow.slice(lastSameCliIdx + 1) : [];
+        const hasCrossModuleAssistant = bridgingTurns.some(
+          (m) => m.role === "assistant" && m.meta?.provider && m.meta.provider !== cliProviderMode,
+        );
+        if (hasCrossModuleAssistant && bridgingTurns.length > 0) {
+          dynamicPrefix.push(
+            [
+              isZhTurn
+                ? "=== 跨模型模块切换期间的对话补充（无损接力） ==="
+                : "=== Recent Turns Handled by Another Model Module ===",
+              ...bridgingTurns.map(
+                (m) =>
+                  `[${m.role === "user" ? (isZhTurn ? "用户" : "User") : m.personaName || (isZhTurn ? "助手" : "Assistant")}${m.meta?.model ? ` · ${m.meta.model}` : ""}] ${m.content}`,
+              ),
+            ].join("\n"),
+          );
         }
         if (context.personaNeedsInit) {
           const existingNames = this.kernel
@@ -1601,7 +3733,7 @@ export class ChatSopEngine {
       const runSelectedCli = (promptStr: string, sessionIdOverride?: string) =>
         cliProviderMode === "gemini-cli"
           ? runAgyCliTurn({
-              model: this.llmConfig.model || "gemini-4-hydrogen-high",
+              model: turnLlmConfig.model || "gemini-4-hydrogen-high",
               prompt: promptStr,
               roomId,
               existingSessionId: sessionIdOverride,
@@ -1612,7 +3744,7 @@ export class ChatSopEngine {
               ...cliCallbacks,
             })
           : runExternalCliTurn(cliProviderMode, {
-              model: this.llmConfig.model || "",
+              model: turnLlmConfig.model || "",
               prompt: promptStr,
               roomId,
               existingSessionId: sessionIdOverride,
@@ -1683,6 +3815,7 @@ export class ChatSopEngine {
             context.segmentId,
             cliRes.sessionId,
             personaVersion || new Date().toISOString(),
+            cliProviderMode,
           );
         }
         assistantText = cliRes.text;
@@ -1710,12 +3843,9 @@ export class ChatSopEngine {
           : `⚠️ ${runError}`;
       }
     } else {
-      // Branch B: pi-agent-core in-process runtime (ZenGate / OpenAI-compatible / Demo)
-      const model = buildPiModel(this.llmConfig);
-      const useLive =
-        (this.llmConfig.mode === "zengate" || this.llmConfig.mode === "openai-compatible") &&
-        Boolean(this.llmConfig.baseUrl) &&
-        Boolean(this.llmConfig.apiKey);
+      // Branch B: pi-agent-core in-process runtime (9Router / ZenGate / OpenAI-compatible / Demo)
+      const model = buildPiModel(turnLlmConfig);
+      const useLive = isLiveModelApiConfig(turnLlmConfig);
 
       const schedulerEnabled = !options?.disabledContextPlugins?.includes("scheduler");
       const piInteractiveHint = isZhTurn
@@ -1804,15 +3934,16 @@ export class ChatSopEngine {
             personaId: context.persona.id,
             profile: resolvedToolProfile,
             enableScheduler: schedulerEnabled,
+            iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
           }),
           messages: toPiHistory(
             context.windowMessages,
             userMessage.id,
-            this.llmConfig.apiProtocol,
+            turnLlmConfig.apiProtocol,
             resolveUpload,
           ),
         },
-        getApiKey: useLive ? () => this.llmConfig.apiKey : undefined,
+        getApiKey: useLive ? () => turnLlmConfig.apiKey : undefined,
         streamFn: useLive ? undefined : createDemoStreamFn(context),
         beforeToolCall: async ({ toolCall, args }) => {
           // Pure UI/plan-progress & interactive question tools: zero side effects, always auto-allowed without audit spam.
@@ -2288,6 +4419,85 @@ export class ChatSopEngine {
       }
     }
 
+      if (turnLlmConfig.mode === "ollama" && runError && isOllamaModelRetiredError(runError)) {
+        if (this.handleRetiredOllamaModel(turnLlmConfig.model)) {
+          ollamaModelPruned = true;
+        }
+      }
+
+      // Automatic seamless multi-hop safety-net failover:
+      // If a provider fails cleanly before streaming any answer (and user did not abort),
+      // cascade through: configured fallback -> last working -> #1 9Router -> #2 ZenGate -> available modules -> #3 Ollama.
+      const canAutoFallback =
+        turnAttempt < MAX_FALLBACK_ATTEMPTS - 1 &&
+        Boolean(runError) &&
+        !wasAborted &&
+        !turnSignal.aborted &&
+        !streamedRawText.trim() &&
+        turnLlmConfig.mode !== "demo";
+      if (canAutoFallback) {
+        const fallbackPick = await this.resolveFallbackCandidate(triedFallbackModes);
+        if (fallbackPick) {
+          const failedMode = turnLlmConfig.mode;
+          const failedModel = turnLlmConfig.model;
+          const failedLabel = this.getProviderDisplayLabel(failedMode, isZhTurn);
+          if (!failedRouteLabels.includes(failedLabel)) {
+            failedRouteLabels.push(failedLabel);
+          }
+          const failedChainLabel = failedRouteLabels.join(" → ");
+          const nextLabel = this.getProviderDisplayLabel(fallbackPick.config.mode, isZhTurn);
+          const nextModel = fallbackPick.config.model || this.getDefaultModelForMode(fallbackPick.config.mode);
+          const compactErr = String(runError || "")
+            .replace(/\s+/g, " ")
+            .trim()
+            .slice(0, 120);
+          fallbackBannerMarkdown = isZhTurn
+            ? `> 💡 当前通道 **${failedChainLabel}** 暂不可用${compactErr ? `（${compactErr}）` : ""}，已自动切换至保底通道 **${nextLabel} · ${nextModel}** 为你回复。\n\n`
+            : `> 💡 **${failedChainLabel}** is currently unavailable${compactErr ? ` (${compactErr})` : ""}. Automatically switched to fallback **${nextLabel} · ${nextModel}**.\n\n`;
+          // Defer emitting banner until the chosen fallback candidate actually streams its first token
+          pendingFallbackBanner = fallbackBannerMarkdown;
+          fallbackBannerEmitted = false;
+          emitStep({
+            id: `fallback_auto_route_${turnAttempt + 1}`,
+            kind: "thinking",
+            title: isZhUi
+              ? `自动切换保底通道 · ${nextLabel}`
+              : `Auto-switched to fallback · ${nextLabel}`,
+            detail: isZhUi
+              ? `${failedChainLabel} 不可用，已由 ${nextLabel} (${nextModel}) 接力作答`
+              : `${failedChainLabel} unavailable; continuing with ${nextLabel} (${nextModel})`,
+            state: "done",
+          });
+          onEvent?.({
+            type: "status",
+            text: isZhUi
+              ? `${failedLabel} 暂不可用，已自动切换保底通道 ${nextLabel} (${nextModel})…`
+              : `${failedLabel} unavailable, switching to fallback ${nextLabel} (${nextModel})…`,
+          });
+          turnLlmConfig = fallbackPick.config;
+          turnModelInfo = this.resolveModelInfoFromConfig(turnLlmConfig);
+          autoFallbackSwitch = {
+            fromMode: initialRequestedMode,
+            fromModel: initialRequestedModel,
+            toMode: turnModelInfo.provider,
+            toModel: turnModelInfo.model,
+          };
+          onEvent?.({
+            type: "llm_switched",
+            roomId,
+            mode: turnModelInfo.provider,
+            model: turnModelInfo.model,
+            previousMode: failedMode,
+            previousModel: failedModel,
+            reason: "fallback",
+            ...(ollamaModelPruned ? { modules: this.getModulesPublicState() } : {}),
+          });
+          continue;
+        }
+      }
+      break;
+    }
+
     const tLlmEnd = Date.now();
     const llmTotalMs = tLlmEnd - tLlmStart;
 
@@ -2305,6 +4515,12 @@ export class ChatSopEngine {
     assistantText = stripped.cleanText.trim();
     if (!extractedInitRaw && stripped.extractedRaw) {
       extractedInitRaw = stripped.extractedRaw;
+    }
+    if (fallbackBannerMarkdown && assistantText && !assistantText.startsWith(fallbackBannerMarkdown.trim())) {
+      assistantText = `${fallbackBannerMarkdown}${assistantText}`;
+    }
+    if (!runError && !wasAborted && assistantText.length > 0 && turnModelInfo.provider !== "demo") {
+      this.recordLastWorkingRoute(turnModelInfo.provider, turnModelInfo.model);
     }
 
     // Ghost-Message Firewall: if the room was deleted, cleared, or hidden mid-turn,
@@ -2359,6 +4575,40 @@ export class ChatSopEngine {
           bottleneckHint: "聊天已删除/清空/隐藏，后台任务已中止并丢弃残留输出",
         },
       };
+    }
+
+    // Commit automatic fallback route onto the room & global config (when applicable)
+    // once the fallback channel has proven working, so the UI model pill follows seamlessly
+    // and future turns don't repeatedly hit the unavailable channel.
+    if (
+      autoFallbackSwitch &&
+      !runError &&
+      assistantText.length > 0 &&
+      turnModelInfo.provider !== "demo"
+    ) {
+      const committed = this.commitAutoFallbackRoute(
+        roomId,
+        {
+          ...autoFallbackSwitch,
+          toMode: turnModelInfo.provider,
+          toModel: turnModelInfo.model,
+        },
+        { forcePersist: ollamaModelPruned },
+      );
+      onEvent?.({
+        type: "llm_switched",
+        roomId,
+        mode: turnModelInfo.provider,
+        model: turnModelInfo.model,
+        previousMode: autoFallbackSwitch.fromMode,
+        previousModel: autoFallbackSwitch.fromModel,
+        reason: "fallback",
+        room: committed.room || undefined,
+        llm: committed.llm,
+        modules: committed.modules,
+      });
+    } else if (ollamaModelPruned) {
+      this.notifyActiveLlmChanged();
     }
 
     // Handle user-triggered Stop / Abort cleanly before normal postTurn persistence
@@ -2801,7 +5051,8 @@ export class ChatSopEngine {
 
     try {
       const reviewId = `rev_${crypto.randomBytes(4).toString("hex")}`;
-      const reviewModelInfo = this.resolveActiveModelInfo();
+      const reviewLlmConfig = await this.resolveTurnLlmConfig(groupId);
+      const reviewModelInfo = this.resolveModelInfoFromConfig(reviewLlmConfig);
       const { summary: sopActivation, promptBlock: sopPromptBlock } =
         await this.kernel.activateSopForQuery(topic, options?.locale);
 
@@ -2878,8 +5129,8 @@ export class ChatSopEngine {
         let memberAborted = false;
 
         try {
-          if (isExternalCliMode(this.llmConfig.mode)) {
-            const reviewCliMode = this.llmConfig.mode;
+          if (isExternalCliMode(reviewLlmConfig.mode)) {
+            const reviewCliMode = reviewLlmConfig.mode;
             const cliPrompt = [
               ctx.systemPrompt,
               "",
@@ -2903,7 +5154,7 @@ export class ChatSopEngine {
 
             const reviewOpts: AgyCliRunOptions = {
               model:
-                this.llmConfig.model ||
+                reviewLlmConfig.model ||
                 (reviewCliMode === "gemini-cli" ? "gemini-4-hydrogen-high" : ""),
               prompt: cliPrompt,
               roomId: groupId,
@@ -2966,11 +5217,8 @@ export class ChatSopEngine {
               text = `⚠️ 评审生成失败：${errMsg}`;
             }
           } else {
-            const model = buildPiModel(this.llmConfig);
-            const useLive =
-              (this.llmConfig.mode === "zengate" || this.llmConfig.mode === "openai-compatible") &&
-              Boolean(this.llmConfig.baseUrl) &&
-              Boolean(this.llmConfig.apiKey);
+            const model = buildPiModel(reviewLlmConfig);
+            const useLive = isLiveModelApiConfig(reviewLlmConfig);
 
             const agent = new Agent({
               sessionId: `review:${reviewId}:${persona.id}`,
@@ -2979,9 +5227,9 @@ export class ChatSopEngine {
                 model,
                 thinkingLevel: "off",
                 tools: createNativeSopTools(this.kernel, ctx.room.id),
-                messages: toPiHistory(ctx.windowMessages.slice(-4), "", this.llmConfig.apiProtocol),
+                messages: toPiHistory(ctx.windowMessages.slice(-4), "", reviewLlmConfig.apiProtocol),
               },
-              getApiKey: useLive ? () => this.llmConfig.apiKey : undefined,
+              getApiKey: useLive ? () => reviewLlmConfig.apiKey : undefined,
               streamFn: useLive ? undefined : createDemoStreamFn(ctx),
               beforeToolCall: async ({ toolCall, args }) => {
                 const safeArgs = (args ?? {}) as Record<string, unknown>;
@@ -3109,7 +5357,7 @@ export class ChatSopEngine {
       };
 
       // Cap parallel external CLI child processes to avoid local CPU/rate-limit spikes while preserving true parallelism
-      const maxConcurrency = isExternalCliMode(this.llmConfig.mode) ? 3 : selectedMembers.length;
+      const maxConcurrency = isExternalCliMode(reviewLlmConfig.mode) ? 3 : selectedMembers.length;
       const rawOpinions: Array<ChatMessage | null> = new Array(selectedMembers.length).fill(null);
       let nextIdx = 0;
       const workers = Array.from(

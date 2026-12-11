@@ -252,6 +252,11 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         repositionTrafficLights()
     }
 
+    func windowDidDeminiaturize(_ notification: Notification) {
+        repositionTrafficLights()
+        pushSystemAppearanceToWeb(force: false)
+    }
+
     private func repositionTrafficLights() {
         guard let window = self.window else { return }
         // In full-screen macOS hides/manages traffic lights automatically

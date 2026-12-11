@@ -1,12 +1,65 @@
-import React from "react";
-import { CalendarDays, Check, Globe, Monitor, Moon, Sun } from "lucide-react";
+import React, { useState } from "react";
+import { CalendarDays, Check, Globe, Monitor, Moon, Shield, ShieldAlert, ShieldCheck, Sun } from "lucide-react";
+import type { PermissionProfilePreset } from "@chat-sop/harness-auth";
+import { api, type HealthInfo } from "../api";
 import type { AppLanguage } from "../i18n";
 import { useAppPreferences, type AppThemeMode } from "../preferences";
 import { formatBubbleTimestamp, formatDayDividerLabel } from "../utils/chat-time";
 import { SoundSettingsSection } from "./SoundSettingsSection";
 
-export function GeneralSettingsPanel() {
+const DEFAULT_AUTH_OPTIONS: Array<{
+  id: PermissionProfilePreset;
+  titleZh: string;
+  titleEn: string;
+  descZh: string;
+  descEn: string;
+}> = [
+  {
+    id: "readonly",
+    titleZh: "只读观察",
+    titleEn: "Read-Only",
+    descZh: "默认允许读取分析，禁止修改文件，命令需确认",
+    descEn: "Read & analyze only; blocks edits, asks for commands",
+  },
+  {
+    id: "workspace",
+    titleZh: "审批执行",
+    titleEn: "Ask to Act",
+    descZh: "平衡模式：安全查询放行，改文件/命令先询问",
+    descEn: "Balanced: safe reads auto-allow, edits & bash ask",
+  },
+  {
+    id: "full-auto",
+    titleZh: "全自动",
+    titleEn: "Full Auto",
+    descZh: "免弹窗执行非高危操作，保留敏感路径硬拦截",
+    descEn: "Auto-runs non-destructive tools; keeps safety guards",
+  },
+];
+
+export function GeneralSettingsPanel({
+  health = null,
+  onDefaultAuthUpdated,
+}: {
+  health?: HealthInfo | null;
+  onDefaultAuthUpdated?: () => void;
+}) {
   const { theme, resolvedTheme, language, setTheme, setLanguage, t } = useAppPreferences();
+  const isZh = language === "zh-CN";
+  const [savingDefaultAuth, setSavingDefaultAuth] = useState(false);
+  const currentDefaultPreset: PermissionProfilePreset =
+    health?.auth?.defaultPreset || health?.auth?.preset || "readonly";
+
+  const handleSelectDefaultPreset = async (preset: PermissionProfilePreset) => {
+    if (savingDefaultAuth || preset === currentDefaultPreset) return;
+    setSavingDefaultAuth(true);
+    try {
+      await api.updateAuthPolicy({ applyPresetOnly: preset });
+      onDefaultAuthUpdated?.();
+    } finally {
+      setSavingDefaultAuth(false);
+    }
+  };
 
   const themeOptions: {
     id: AppThemeMode;
@@ -252,6 +305,71 @@ export function GeneralSettingsPanel() {
 
       {/* Notification Sounds & Chimes Section */}
       <SoundSettingsSection />
+
+      <div className="border-t border-slate-100" />
+
+      {/* New Chat Default Permission Template */}
+      <section className="space-y-3">
+        <div>
+          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+            <Shield className="h-4 w-4 text-slate-500" />
+            {isZh ? "新建对话默认初始权限" : "Default Permission for New Chats"}
+          </h3>
+          <p className="mt-0.5 text-[11.5px] text-slate-500">
+            {isZh
+              ? "仅作为新聊天的初始默认值；修改不影响已有聊天，每个聊天可在输入框旁独立管理与动态切换。"
+              : "Initial preset for newly created chats only. Existing chats manage their own permissions independently."}
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+          {DEFAULT_AUTH_OPTIONS.map((opt) => {
+            const active = currentDefaultPreset === opt.id;
+            const Icon =
+              opt.id === "full-auto"
+                ? ShieldAlert
+                : opt.id === "workspace"
+                  ? ShieldCheck
+                  : Shield;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={savingDefaultAuth}
+                onClick={() => void handleSelectDefaultPreset(opt.id)}
+                className={`flex flex-col rounded-xl border p-3 text-left transition disabled:opacity-50 ${
+                  active
+                    ? "border-slate-900 bg-slate-50/90 ring-1 ring-slate-900/15"
+                    : "border-slate-200/90 bg-white hover:border-slate-300 hover:bg-slate-50/50"
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+                    <Icon
+                      className={`h-3.5 w-3.5 ${
+                        opt.id === "full-auto"
+                          ? "text-amber-600"
+                          : opt.id === "workspace"
+                            ? "text-emerald-600"
+                            : "text-slate-500"
+                      }`}
+                    />
+                    {isZh ? opt.titleZh : opt.titleEn}
+                  </span>
+                  {active && (
+                    <span className="flex h-4 w-4 items-center justify-center rounded-full bg-slate-900 text-white">
+                      <Check className="h-2.5 w-2.5" />
+                    </span>
+                  )}
+                </div>
+                <span className="mt-1 text-[11px] leading-snug text-slate-500">
+                  {isZh ? opt.descZh : opt.descEn}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
 
       <div className="border-t border-slate-100" />
 

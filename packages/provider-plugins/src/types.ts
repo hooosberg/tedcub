@@ -6,7 +6,9 @@ export type ExternalCliPluginId =
 
 export type ProviderPluginId =
   | ExternalCliPluginId
+  | "ninerouter"
   | "zengate"
+  | "ollama"
   | "openai-compatible"
   | "demo";
 
@@ -56,4 +58,50 @@ export interface ProviderPluginDescriptor {
   presetModels?: string[];
   capabilities: ProviderPluginCapabilities;
   requiresBinary?: string;
+  installCommand?: string;
+  loginCommand?: string;
+  setupHint?: string;
+  setupHintZh?: string;
+}
+
+/**
+ * Persisted configuration slot for one independently toggleable provider module.
+ * Kept minimal so Tedcub stays a thin dispatcher without building a heavy multi-account gateway.
+ */
+export interface ProviderModuleConfig {
+  enabled: boolean;
+  defaultModel?: string;
+  baseUrl?: string;
+  apiKey?: string;
+  /** Optional custom model IDs (e.g. for openai-compatible endpoints). */
+  models?: string[];
+}
+
+export type ProviderLifecycleKind = "resident-service" | "on-demand-cli" | "remote-api";
+
+/**
+ * Read-only runtime projection exposed to the UI and API clients for each provider module.
+ */
+export interface ProviderModulePublicState {
+  id: ProviderPluginId;
+  enabled: boolean;
+  available: boolean;
+  running?: boolean;
+  isFallback?: boolean;
+  /** Background process behavior of this module. */
+  lifecycle?: ProviderLifecycleKind;
+  /** True when this resident service process was spawned & managed by Tedcub. */
+  managedByTedcub?: boolean;
+  /** True when disabling this module is rigidly prevented to guarantee >=1 usable AI in Tedcub. */
+  lockedAsLastActive?: boolean;
+  defaultModel: string;
+  baseUrl?: string;
+  hasApiKey?: boolean;
+  models: string[];
+  statusHint?: string;
+  statusHintZh?: string;
+  installCommand?: string;
+  loginCommand?: string;
+  setupHint?: string;
+  setupHintZh?: string;
 }

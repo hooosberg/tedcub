@@ -14,6 +14,7 @@ import {
   SopKernel,
   type ChatAttachment,
   type TrailSign,
+  type VirtualRoom,
 } from "@chat-sop/sop-kernel";
 import type {
   ApprovalDecision,
@@ -24,13 +25,16 @@ import {
   ChatSopEngine,
   detectInstalledExternalClis,
   getPiCapabilitiesSnapshot,
-  handleTedcubMcpRequest,
+  handleTedcubMcpRequestAsync,
+  IosSimulatorPluginManager,
   processGuard,
+  stopAllManagedServicesSync,
   type EngineMode,
 } from "@chat-sop/harness-pi";
-import { isExternalCliMode } from "@chat-sop/provider-plugins";
+import { isExternalCliMode, type ProviderModuleConfig } from "@chat-sop/provider-plugins";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
+import { SleepGuard } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -134,6 +138,9 @@ interface PersistedLlmConfig {
   baseUrl?: string;
   apiKey?: string;
   model?: string;
+  modules?: Partial<Record<EngineMode, ProviderModuleConfig>>;
+  fallbackModule?: EngineMode | null;
+  lastWorking?: { mode: EngineMode; model: string; updatedAt: string } | null;
   updatedAt?: string;
 }
 
@@ -143,7 +150,9 @@ function normalizeEngineMode(raw: unknown): EngineMode {
     raw === "claude-cli" ||
     raw === "codex-cli" ||
     raw === "opencode-cli" ||
+    raw === "ninerouter" ||
     raw === "zengate" ||
+    raw === "ollama" ||
     raw === "openai-compatible" ||
     raw === "demo"
   ) {
@@ -188,7 +197,7 @@ const initialLlmMode =
 const initialLlmBaseUrl = persistedLlm?.baseUrl || process.env.LLM_BASE_URL || "";
 const initialLlmApiKey = persistedLlm?.apiKey || process.env.LLM_API_KEY || "";
 const initialLlmModel =
-  persistedLlm?.model || process.env.LLM_MODEL || "deepseek-v4.1-flash-free";
+  persistedLlm?.model || process.env.LLM_MODEL || "";
 
 const engine = new ChatSopEngine(kernel, {
   mode: initialLlmMode,
@@ -197,36 +206,106 @@ const engine = new ChatSopEngine(kernel, {
   model: initialLlmModel,
 });
 
-// Auto-connect ZenGate local gateway only when explicitly set to zengate or unconfigured on first launch
-const hasExplicitCustomEndpoint =
-  initialLlmMode === "openai-compatible" && Boolean(initialLlmBaseUrl);
-if (
-  initialLlmMode !== "demo" &&
-  !isExternalCliMode(initialLlmMode) &&
-  !hasExplicitCustomEndpoint &&
-  !initialLlmApiKey
-) {
-  engine
-    .connectZenGate(initialLlmModel || undefined)
-    .then((ok) => {
-      if (ok) {
-        const cfg = engine.getLlmPublicConfig();
-        console.log(
-          `ZenGate connected (${cfg.baseUrl}) -> model: ${cfg.model} (${cfg.availableModels.length} models)`,
-        );
-      } else {
-        console.log("ZenGate not detected; running in offline Demo mode");
-      }
-    })
-    .catch((err) => {
-      console.warn("ZenGate connect warning:", err);
-    });
-}
+engine.setOnLastWorkingChanged((route) => {
+  savePersistedLlmConfig({ lastWorking: route });
+});
+
+engine.setOnActiveLlmChanged(() => {
+  const cfg = engine.getLlmPublicConfig();
+  const fbCfg = engine.getPersistedFallbackConfig();
+  savePersistedLlmConfig({
+    mode: cfg.mode,
+    ...(cfg.baseUrl ? { baseUrl: cfg.baseUrl } : {}),
+    model: cfg.model,
+    modules: engine.getPersistedModulesSnapshot(),
+    fallbackModule: fbCfg.fallbackModule,
+    lastWorking: fbCfg.lastWorking,
+  });
+});
+
+// Zero-config modular bootstrap:
+// - Restores saved module toggles & fallback safety net if present, or auto-enables detected local CLIs + available free pool (9Router #1 -> ZenGate #2)
+// - Self-heals stale disabled/missing CLI toggles and warms enabled free gateways in background
+engine
+  .bootstrapEnabledModules(persistedLlm?.modules, {
+    fallbackModule: persistedLlm?.fallbackModule ?? null,
+    lastWorking: persistedLlm?.lastWorking ?? null,
+  })
+  .then(({ changed, modules }) => {
+    const cfg = engine.getLlmPublicConfig();
+    const fbCfg = engine.getPersistedFallbackConfig();
+    const enabledNames = modules
+      .filter((m) => m.enabled && m.available)
+      .map((m) => m.id)
+      .join(", ");
+    if (changed) {
+      savePersistedLlmConfig({
+        mode: cfg.mode,
+        baseUrl: cfg.baseUrl || persistedLlm?.baseUrl,
+        model: cfg.model,
+        modules: engine.getPersistedModulesSnapshot(),
+        fallbackModule: fbCfg.fallbackModule,
+        lastWorking: fbCfg.lastWorking,
+      });
+    }
+    console.log(
+      `[Modules] active=${cfg.mode} (${cfg.model}) | enabled=[${enabledNames || "demo"}] | fallback=${cfg.fallback?.effectiveModuleId || "none"} (${cfg.fallback?.effectiveReason || "none"})`,
+    );
+  })
+  .catch((err) => {
+    console.warn("Provider modules bootstrap warning:", err);
+  });
 
 const app = new Hono();
 const activeTurnHub = new ActiveTurnHub();
 const squadRunner = new SquadPipelineRunner({ kernel, engine, activeTurnHub });
 const schedulerRunner = new SchedulerRunner({ kernel, engine, activeTurnHub });
+const roomUpdateListeners = new Set<(room: VirtualRoom) => void>();
+function emitRoomUpdated(room: VirtualRoom): void {
+  for (const fn of Array.from(roomUpdateListeners)) {
+    try {
+      fn(room);
+    } catch {
+      roomUpdateListeners.delete(fn);
+    }
+  }
+}
+
+const sleepGuard = new SleepGuard({
+  listRooms: () => kernel.listRooms(),
+  listRunningTurnRoomIds: () => activeTurnHub.listRunningRoomIds(),
+  isSquadGroupRunning: (groupRoomId) => squadRunner.isGroupRunning(groupRoomId),
+  autoResetDelayMs: 300,
+  onAutoResetRooms: (roomIds) => {
+    for (const roomId of roomIds) {
+      const existing = kernel.getRoom(roomId);
+      if (!existing || !existing.preventSleep || existing.archived) continue;
+      try {
+        const updated = kernel.updateRoom(roomId, { preventSleep: false });
+        console.log(`[SleepGuard] auto-reset preventSleep=false for finished room=${roomId}`);
+        emitRoomUpdated(updated);
+      } catch {
+        // ignore concurrently deleted rooms
+      }
+    }
+  },
+});
+activeTurnHub.subscribeGlobalStatus((ev) => {
+  const isSupersededAbort =
+    ev.status === "aborted" &&
+    (ev.abortReason === "user_append_steer" || ev.abortReason === "superseded_by_new_turn");
+  sleepGuard.sync(
+    isSupersededAbort ? { suppressAutoResetRoomIds: [ev.roomId] } : undefined,
+  );
+});
+squadRunner.subscribeRunningState(() => {
+  sleepGuard.sync();
+});
+squadRunner.subscribe(() => {
+  sleepGuard.sync();
+});
+const iosSimulatorPlugin = new IosSimulatorPluginManager({ dataDir: defaultDataDir });
+engine.setIosSimulatorPlugin(iosSimulatorPlugin);
 const mcpAuthToken = crypto.randomBytes(20).toString("hex");
 app.use("/api/*", cors());
 
@@ -261,6 +340,7 @@ function terminateRoomBackgroundWork(
   }
   const execRes = engine.terminateRoomExecution(roomId, reason, options);
   const hubAborted = activeTurnHub.forceAbortRoom(roomId);
+  sleepGuard.sync();
   if (
     execRes.abortedController ||
     execRes.terminatedExecutions > 0 ||
@@ -344,6 +424,8 @@ function streamAttachedRunResponse(
     let unsubscribe: (() => void) | null = null;
     let unsubSchedules: (() => void) | null = null;
     let unsubScheduleTriggered: (() => void) | null = null;
+    let unsubPluginOpenPane: (() => void) | null = null;
+    let unsubRoomUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -353,6 +435,10 @@ function streamAttachedRunResponse(
       unsubSchedules = null;
       unsubScheduleTriggered?.();
       unsubScheduleTriggered = null;
+      unsubPluginOpenPane?.();
+      unsubPluginOpenPane = null;
+      unsubRoomUpdated?.();
+      unsubRoomUpdated = null;
       resolveDone();
     };
 
@@ -456,7 +542,8 @@ function streamAttachedRunResponse(
 
 // ==================== Health & Upstream SOP Core ====================
 
-app.get("/api/health", (c) => {
+app.get("/api/health", async (c) => {
+  await engine.refreshOllamaStateIfStale(10_000);
   const hub = kernel.getHubSnapshot();
   const sopCore = kernel.getUpstreamCoreStatus();
   const authPolicy = engine.authManager.getPolicy();
@@ -470,13 +557,16 @@ app.get("/api/health", (c) => {
       dataDir: defaultDataDir,
       codeMtimeMs: serverBootCodeMtimeMs,
       activeTurnCount: activeTurnHub.listRunningRoomIds().length,
+      sleepGuard: sleepGuard.getSnapshot(),
     },
     kernelConfig: kernel.getContextConfig(),
     llm: engine.getLlmPublicConfig(),
+    modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
     detectedClis: detectInstalledExternalClis(),
     auth: {
       preset: authPolicy.preset,
+      defaultPreset: authPolicy.preset,
       sandboxMode: authPolicy.sandboxMode,
       approvalPolicy: authPolicy.approvalPolicy,
       allowedDirectoriesCount: authPolicy.allowedDirectories.length,
@@ -1295,6 +1385,7 @@ app.get("/api/dataset/query", (c) => {
 // ==================== Chats (Direct Persona Chats & Groups) ====================
 
 app.get("/api/rooms", (c) => {
+  c.header("Cache-Control", "no-store");
   return c.json({ rooms: kernel.listRooms(), personas: kernel.listPersonas() });
 });
 
@@ -1306,6 +1397,11 @@ app.post("/api/rooms", async (c) => {
     icon: body.icon ? String(body.icon) : undefined,
     goal: body.goal ? String(body.goal) : undefined,
     activeSopName: body.activeSopName ? String(body.activeSopName) : undefined,
+    authState: {
+      preset: engine.authManager.getPolicy().preset,
+      autoBindFocusDir: true,
+      updatedAt: new Date().toISOString(),
+    },
   });
   return c.json({ room }, 201);
 });
@@ -1320,6 +1416,11 @@ app.post("/api/groups", async (c) => {
       goal: typeof body.goal === "string" ? body.goal : undefined,
       leadPersonaId: typeof body.leadPersonaId === "string" ? body.leadPersonaId : undefined,
       personaIds,
+      authState: {
+        preset: engine.authManager.getPolicy().preset,
+        autoBindFocusDir: true,
+        updatedAt: new Date().toISOString(),
+      },
     });
     return c.json({ room, rooms: kernel.listRooms() }, 201);
   } catch (err) {
@@ -1328,8 +1429,10 @@ app.post("/api/groups", async (c) => {
 });
 
 app.get("/api/rooms/active-turns", (c) => {
+  c.header("Cache-Control", "no-store");
   return c.json({
     runningRoomIds: activeTurnHub.listRunningRoomIds(),
+    recentlyFinishedRoomIds: activeTurnHub.listRecentlyFinishedRoomIds(),
     statuses: activeTurnHub.listActiveTurnStatuses(),
   });
 });
@@ -1351,6 +1454,8 @@ app.get("/api/rooms/turn-events", (c) => {
     let unsubscribe: (() => void) | null = null;
     let unsubSchedules: (() => void) | null = null;
     let unsubScheduleTriggered: (() => void) | null = null;
+    let unsubPluginOpenPane: (() => void) | null = null;
+    let unsubRoomUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -1360,6 +1465,10 @@ app.get("/api/rooms/turn-events", (c) => {
       unsubSchedules = null;
       unsubScheduleTriggered?.();
       unsubScheduleTriggered = null;
+      unsubPluginOpenPane?.();
+      unsubPluginOpenPane = null;
+      unsubRoomUpdated?.();
+      unsubRoomUpdated = null;
       resolveDone();
     };
 
@@ -1390,6 +1499,7 @@ app.get("/api/rooms/turn-events", (c) => {
         data: JSON.stringify({
           type: "turn_statuses_snapshot",
           runningRoomIds: activeTurnHub.listRunningRoomIds(),
+          recentlyFinishedRoomIds: activeTurnHub.listRecentlyFinishedRoomIds(),
           statuses: activeTurnHub.listActiveTurnStatuses(),
         }),
       }),
@@ -1425,6 +1535,26 @@ app.get("/api/rooms/turn-events", (c) => {
             }),
           );
         });
+        unsubPluginOpenPane = iosSimulatorPlugin.subscribeOpenPane((ev) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "plugin_open_pane",
+              data: JSON.stringify({ type: "plugin_open_pane", ...ev, ts: Date.now() }),
+            }),
+          );
+        });
+        const onRoomUpdated = (room: VirtualRoom) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "room_updated",
+              data: JSON.stringify({ type: "room_updated", room }),
+            }),
+          );
+        };
+        roomUpdateListeners.add(onRoomUpdated);
+        unsubRoomUpdated = () => {
+          roomUpdateListeners.delete(onRoomUpdated);
+        };
         await donePromise;
       }
     } finally {
@@ -1435,6 +1565,10 @@ app.get("/api/rooms/turn-events", (c) => {
       unsubSchedules = null;
       unsubScheduleTriggered?.();
       unsubScheduleTriggered = null;
+      unsubPluginOpenPane?.();
+      unsubPluginOpenPane = null;
+      unsubRoomUpdated?.();
+      unsubRoomUpdated = null;
       if (reqSignal) {
         reqSignal.removeEventListener("abort", closeSubscriber);
       }
@@ -1466,6 +1600,8 @@ app.get("/api/squads/events", (c) => {
     let unsubscribe: (() => void) | null = null;
     let unsubSchedules: (() => void) | null = null;
     let unsubScheduleTriggered: (() => void) | null = null;
+    let unsubPluginOpenPane: (() => void) | null = null;
+    let unsubRoomUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -1475,6 +1611,10 @@ app.get("/api/squads/events", (c) => {
       unsubSchedules = null;
       unsubScheduleTriggered?.();
       unsubScheduleTriggered = null;
+      unsubPluginOpenPane?.();
+      unsubPluginOpenPane = null;
+      unsubRoomUpdated?.();
+      unsubRoomUpdated = null;
       resolveDone();
     };
 
@@ -1630,6 +1770,7 @@ app.patch("/api/rooms/:id", async (c) => {
       goal: typeof body.goal === "string" ? body.goal : undefined,
       pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
       archived: typeof body.archived === "boolean" ? body.archived : undefined,
+      preventSleep: typeof body.preventSleep === "boolean" ? body.preventSleep : undefined,
       sharedBrief: typeof body.sharedBrief === "string" ? body.sharedBrief : undefined,
       latestTopicSummary:
         typeof body.latestTopicSummary === "string" ? body.latestTopicSummary : undefined,
@@ -1641,10 +1782,27 @@ app.patch("/api/rooms/:id", async (c) => {
           : body.squadState && typeof body.squadState === "object"
             ? body.squadState
             : undefined,
+      preferredLlm:
+        body.preferredLlm === null
+          ? null
+          : body.preferredLlm && typeof body.preferredLlm === "object"
+            ? {
+                mode: String(body.preferredLlm.mode || ""),
+                model: String(body.preferredLlm.model || ""),
+              }
+            : undefined,
     });
     if (body.archived === true) {
       terminateRoomBackgroundWork(roomId, "room_archived", { force: true });
     }
+    if (body.preferredLlm !== undefined) {
+      void engine.maybeStopIdleManagedOllama();
+    }
+    sleepGuard.sync(
+      typeof body.preventSleep === "boolean"
+        ? { cancelPendingResetRoomIds: [roomId] }
+        : undefined,
+    );
     return c.json({ room, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
@@ -1710,6 +1868,12 @@ app.post("/api/groups/:id/review/stream", async (c) => {
   const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
     ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
     : undefined;
+  const initialAuthPreset =
+    body.authPreset === "readonly" ||
+    body.authPreset === "workspace" ||
+    body.authPreset === "full-auto"
+      ? body.authPreset
+      : undefined;
   const memberPersonaIds = Array.isArray(body.memberPersonaIds)
     ? body.memberPersonaIds.map(String)
     : undefined;
@@ -1845,6 +2009,12 @@ app.post("/api/chats/draft/messages/stream", async (c) => {
   const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
     ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
     : undefined;
+  const initialAuthPreset =
+    body.authPreset === "readonly" ||
+    body.authPreset === "workspace" ||
+    body.authPreset === "full-auto"
+      ? body.authPreset
+      : undefined;
   const rawText = String(body.text || "").trim();
   const text =
     rawText ||
@@ -1866,6 +2036,7 @@ app.post("/api/chats/draft/messages/stream", async (c) => {
           attachments,
           locale,
           disabledContextPlugins,
+          initialAuthPreset,
           signal: run.abortController.signal,
         })
         .catch((err) => {
@@ -1946,6 +2117,7 @@ app.post("/api/rooms/:id/summary", async (c) => {
 });
 
 app.get("/api/rooms/:id/messages", (c) => {
+  c.header("Cache-Control", "no-store");
   const roomId = c.req.param("id");
   const segmentId = c.req.query("segmentId") || undefined;
   const beforeTsRaw = c.req.query("beforeTs");
@@ -2075,6 +2247,12 @@ app.post("/api/rooms/:id/messages/stream", async (c) => {
   const disabledContextPlugins = Array.isArray(body.disabledContextPlugins)
     ? body.disabledContextPlugins.filter((x: unknown): x is string => typeof x === "string")
     : undefined;
+  const initialAuthPreset =
+    body.authPreset === "readonly" ||
+    body.authPreset === "workspace" ||
+    body.authPreset === "full-auto"
+      ? body.authPreset
+      : undefined;
   const activeModel = engine.getActiveModelInfo().model;
   const run = activeTurnHub.createRun(roomId, text, attachments, activeModel, {
     runId: clientRunId,
@@ -2496,11 +2674,133 @@ app.post("/api/mcp", async (c) => {
   } catch {
     return c.json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
   }
-  const res = handleTedcubMcpRequest(kernel, payload, { defaultRoomId, defaultPersonaId });
+  const res = await handleTedcubMcpRequestAsync(kernel, payload, {
+    defaultRoomId,
+    defaultPersonaId,
+    iosSimulatorPlugin,
+  });
   if (res.status === 202 || !res.body) {
     return c.body(null, 202);
   }
   return c.json(res.body, res.status as 200);
+});
+
+// ==================== External On-Demand Plugin: iOS Simulator ====================
+
+app.get("/api/plugins/ios-simulator/status", async (c) => {
+  const probeEnv = c.req.query("probe") === "1";
+  const status = await iosSimulatorPlugin.getStatus({ probeEnv });
+  return c.json({ ok: true, status });
+});
+
+app.post("/api/plugins/ios-simulator/install", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    repoUrl?: string;
+    enableAfter?: boolean;
+    updateIfExists?: boolean;
+  };
+  try {
+    const status = await iosSimulatorPlugin.install({
+      repoUrl: typeof body.repoUrl === "string" ? body.repoUrl : undefined,
+      enableAfter: typeof body.enableAfter === "boolean" ? body.enableAfter : true,
+      updateIfExists: typeof body.updateIfExists === "boolean" ? body.updateIfExists : true,
+    });
+    return c.json({ ok: true, status });
+  } catch (err) {
+    const status = await iosSimulatorPlugin.getStatus();
+    return c.json({ ok: false, error: (err as Error).message, status }, 400);
+  }
+});
+
+app.post("/api/plugins/ios-simulator/toggle", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    enabled?: boolean;
+    autoShutdownOnTabClose?: boolean;
+  };
+  try {
+    if (typeof body.autoShutdownOnTabClose === "boolean") {
+      await iosSimulatorPlugin.setAutoShutdownOnTabClose(body.autoShutdownOnTabClose);
+    }
+    if (typeof body.enabled === "boolean") {
+      await iosSimulatorPlugin.setEnabled(body.enabled);
+    }
+    const status = await iosSimulatorPlugin.getStatus();
+    return c.json({ ok: true, status });
+  } catch (err) {
+    const status = await iosSimulatorPlugin.getStatus();
+    return c.json({ ok: false, error: (err as Error).message, status }, 400);
+  }
+});
+
+app.post("/api/plugins/ios-simulator/uninstall", async (c) => {
+  const status = await iosSimulatorPlugin.uninstall();
+  return c.json({ ok: true, status });
+});
+
+app.post("/api/plugins/ios-simulator/start", async (c) => {
+  try {
+    const info = await iosSimulatorPlugin.ensureRunning();
+    const status = await iosSimulatorPlugin.getStatus();
+    return c.json({ ok: true, ...info, status });
+  } catch (err) {
+    const status = await iosSimulatorPlugin.getStatus();
+    return c.json({ ok: false, error: (err as Error).message, status }, 400);
+  }
+});
+
+app.post("/api/plugins/ios-simulator/sleep", async (c) => {
+  const res = await iosSimulatorPlugin.sleepViewer();
+  return c.json(res);
+});
+
+app.post("/api/plugins/ios-simulator/tab-closed", async (c) => {
+  const res = await iosSimulatorPlugin.handleTabClosed();
+  const status = await iosSimulatorPlugin.getStatus();
+  return c.json({ ...res, status });
+});
+
+app.get("/api/plugins/ios-simulator/proxy", (c) => {
+  return c.redirect("/api/plugins/ios-simulator/proxy/", 302);
+});
+
+app.all("/api/plugins/ios-simulator/proxy/*", async (c) => {
+  try {
+    const { port: simPort } = await iosSimulatorPlugin.ensureRunning();
+    const prefix = "/api/plugins/ios-simulator/proxy";
+    const reqUrl = new URL(c.req.url);
+    const subPath = reqUrl.pathname.slice(prefix.length) || "/";
+    const upstreamUrl = `http://127.0.0.1:${simPort}${subPath}${reqUrl.search}`;
+    const method = c.req.method.toUpperCase();
+    const hasBody = method !== "GET" && method !== "HEAD";
+    const bodyBuf = hasBody ? await c.req.arrayBuffer() : undefined;
+
+    const upstreamRes = await fetch(upstreamUrl, {
+      method,
+      headers: hasBody
+        ? { "Content-Type": c.req.header("Content-Type") || "application/json" }
+        : undefined,
+      body: hasBody && bodyBuf ? bodyBuf : undefined,
+      signal: AbortSignal.timeout(45_000),
+    });
+
+    const headers = new Headers();
+    const ct = upstreamRes.headers.get("content-type");
+    if (ct) headers.set("Content-Type", ct);
+    const frameSeq = upstreamRes.headers.get("x-frame-seq");
+    if (frameSeq) headers.set("X-Frame-Seq", frameSeq);
+    headers.set("Cache-Control", "no-store");
+
+    if (upstreamRes.status === 204) {
+      return new Response(null, { status: 204, headers });
+    }
+    const payloadBuf = await upstreamRes.arrayBuffer();
+    return new Response(payloadBuf, {
+      status: upstreamRes.status,
+      headers,
+    });
+  } catch (err) {
+    return c.json({ ok: false, error: (err as Error).message }, 502);
+  }
 });
 
 app.post("/api/trails", async (c) => {
@@ -2522,9 +2822,11 @@ app.post("/api/trails", async (c) => {
   return c.json({ entry, trails: kernel.smellTrails() }, 201);
 });
 
-app.get("/api/config/llm", (c) => {
+app.get("/api/config/llm", async (c) => {
+  await engine.refreshOllamaStateIfStale(5_000);
   return c.json({
     llm: engine.getLlmPublicConfig(),
+    modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
   });
 });
@@ -2532,7 +2834,76 @@ app.get("/api/config/llm", (c) => {
 app.get("/api/providers", (c) => {
   return c.json({
     providers: engine.listProviderPlugins(),
+    modules: engine.getModulesPublicState(),
     activeMode: engine.getLlmPublicConfig().mode,
+  });
+});
+
+app.patch("/api/config/llm/modules/:id", async (c) => {
+  const id = normalizeEngineMode(c.req.param("id"));
+  const body = (await c.req.json().catch(() => ({}))) as {
+    enabled?: boolean;
+    defaultModel?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    models?: string[];
+  };
+  const result = await engine.updateProviderModule(id, {
+    enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+    defaultModel: typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+    baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+    apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+    models: Array.isArray(body.models) ? body.models.map(String) : undefined,
+  });
+  const effective = engine.getLlmPublicConfig();
+  const fbCfg = engine.getPersistedFallbackConfig();
+  savePersistedLlmConfig({
+    mode: effective.mode,
+    baseUrl: effective.baseUrl || undefined,
+    model: effective.model,
+    modules: engine.getPersistedModulesSnapshot(),
+    fallbackModule: fbCfg.fallbackModule,
+  });
+  return c.json({
+    ok: result.applied,
+    applied: result.applied,
+    warning: result.warning || null,
+    notice: result.notice || null,
+    serviceAction: result.serviceAction || null,
+    autoActivatedFallback: result.autoActivatedFallback || null,
+    module: result.module || null,
+    llm: effective,
+    modules: engine.getModulesPublicState(),
+    providers: engine.listProviderPlugins(),
+    detectedClis: detectInstalledExternalClis(),
+  });
+});
+
+app.put("/api/config/llm/fallback", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { moduleId?: string | null };
+  const rawId = body.moduleId;
+  const targetId = rawId === null || rawId === "" || rawId === undefined ? null : normalizeEngineMode(rawId);
+  const result = await engine.setFallbackModule(targetId);
+  const effective = engine.getLlmPublicConfig();
+  const fbCfg = engine.getPersistedFallbackConfig();
+  if (result.applied) {
+    savePersistedLlmConfig({
+      mode: effective.mode,
+      baseUrl: effective.baseUrl || undefined,
+      model: effective.model,
+      modules: engine.getPersistedModulesSnapshot(),
+      fallbackModule: fbCfg.fallbackModule,
+    });
+  }
+  return c.json({
+    ok: result.applied,
+    applied: result.applied,
+    warning: result.warning || null,
+    fallback: result.fallback,
+    llm: effective,
+    modules: engine.getModulesPublicState(),
+    providers: engine.listProviderPlugins(),
+    detectedClis: detectInstalledExternalClis(),
   });
 });
 
@@ -2570,12 +2941,178 @@ app.get("/api/setup/diagnostics", (c) => {
   });
 });
 
+app.post("/api/ollama/pull", async (c) => {
+  let body: {
+    model?: string;
+    autoSelect?: boolean;
+    activateAsDefault?: boolean;
+  } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    body = {};
+  }
+  const modelName = String(body.model || "").trim();
+  if (!modelName) {
+    return c.json({ ok: false, error: "缺少模型名称（model）" }, 400);
+  }
+
+  return streamSSE(c, async (stream) => {
+    const abortController = new AbortController();
+    stream.onAbort(() => abortController.abort());
+
+    const writeQueue: Array<Promise<void>> = [];
+    let lastEmitTs = 0;
+    let lastEmitPct = -1;
+    let lastEmitStatus = "";
+    const enqueueEvent = (eventName: string, data: unknown) => {
+      const p = stream
+        .writeSSE({
+          event: eventName,
+          data: JSON.stringify(data),
+        })
+        .catch(() => {
+          // client disconnected
+        });
+      writeQueue.push(p);
+    };
+
+    try {
+      const result = await engine.pullOllamaModel(
+        modelName,
+        {
+          autoSelect: body.autoSelect !== false,
+          activateAsDefault: Boolean(body.activateAsDefault),
+        },
+        (ev) => {
+          const now = Date.now();
+          // Throttle noisy byte ticks slightly while always flushing status changes & 100%
+          if (
+            ev.percent < 100 &&
+            ev.percent === lastEmitPct &&
+            ev.status === lastEmitStatus &&
+            now - lastEmitTs < 120
+          ) {
+            return;
+          }
+          lastEmitTs = now;
+          lastEmitPct = ev.percent;
+          lastEmitStatus = ev.status;
+          enqueueEvent("progress", { type: "progress", ...ev });
+        },
+        abortController.signal,
+      );
+
+      const fbCfg = engine.getPersistedFallbackConfig();
+      savePersistedLlmConfig({
+        mode: result.llm.mode,
+        baseUrl: result.llm.baseUrl || undefined,
+        model: result.llm.model,
+        modules: engine.getPersistedModulesSnapshot(),
+        fallbackModule: fbCfg.fallbackModule,
+      });
+
+      enqueueEvent("done", {
+        type: "done",
+        model: result.model,
+        llm: result.llm,
+        modules: result.modules,
+        providers: engine.listProviderPlugins(),
+      });
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        enqueueEvent("error", {
+          type: "error",
+          message: (err as Error)?.message || "Ollama 模型下载失败",
+        });
+      }
+    } finally {
+      await Promise.allSettled(writeQueue);
+    }
+  });
+});
+
+app.post("/api/setup/auto-bootstrap", async (c) => {
+  let body: {
+    allowAutoInstall?: boolean;
+    preserveActiveMode?: boolean;
+    lang?: "zh" | "en";
+  } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    body = {};
+  }
+
+  return streamSSE(c, async (stream) => {
+    const abortController = new AbortController();
+    stream.onAbort(() => abortController.abort());
+
+    const writeQueue: Array<Promise<void>> = [];
+    const enqueueEvent = (eventName: string, data: unknown) => {
+      const p = stream
+        .writeSSE({
+          event: eventName,
+          data: JSON.stringify(data),
+        })
+        .catch(() => {
+          // client disconnected
+        });
+      writeQueue.push(p);
+    };
+
+    try {
+      const summary = await engine.runAutoBootstrap(
+        {
+          allowAutoInstall: body.allowAutoInstall !== false,
+          preserveActiveMode: Boolean(body.preserveActiveMode),
+          lang: body.lang === "en" ? "en" : "zh",
+          signal: abortController.signal,
+        },
+        (evt) => {
+          enqueueEvent(evt.type, evt);
+        },
+      );
+
+      if (summary.ready) {
+        const effective = engine.getLlmPublicConfig();
+        const fbCfg = engine.getPersistedFallbackConfig();
+        savePersistedLlmConfig({
+          mode: effective.mode,
+          baseUrl: effective.baseUrl || undefined,
+          model: effective.model,
+          modules: engine.getPersistedModulesSnapshot(),
+          fallbackModule: fbCfg.fallbackModule,
+          lastWorking: fbCfg.lastWorking,
+        });
+      }
+
+      enqueueEvent("snapshot", {
+        type: "snapshot",
+        summary,
+        llm: engine.getLlmPublicConfig(),
+        modules: engine.getModulesPublicState(),
+        fallback: engine.getFallbackStatus(),
+        detectedClis: detectInstalledExternalClis(),
+      });
+    } catch (err) {
+      enqueueEvent("error", {
+        type: "error",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      await Promise.allSettled(writeQueue);
+    }
+  });
+});
+
 app.post("/api/config/llm", async (c) => {
   const body = await c.req.json();
   const mode = normalizeEngineMode(body.mode);
   const baseUrl = typeof body.baseUrl === "string" ? body.baseUrl.trim() : undefined;
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : undefined;
   const model = typeof body.model === "string" ? body.model.trim() : undefined;
+  const roomId = typeof body.roomId === "string" ? body.roomId.trim() : "";
   const result = await engine.updateLlmConfig({
     mode,
     baseUrl,
@@ -2583,21 +3120,30 @@ app.post("/api/config/llm", async (c) => {
     model,
   });
   const effective = engine.getLlmPublicConfig();
+  let updatedRoom = null;
   if (result.applied) {
     savePersistedLlmConfig({
       mode: effective.mode,
       baseUrl: effective.baseUrl || baseUrl,
-      apiKey,
+      ...(apiKey ? { apiKey } : {}),
       model: effective.model,
+      modules: engine.getPersistedModulesSnapshot(),
     });
+    if (roomId && kernel.getRoom(roomId)) {
+      updatedRoom = kernel.updateRoom(roomId, {
+        preferredLlm: { mode: effective.mode, model: effective.model },
+      });
+    }
   }
   return c.json({
     ok: result.applied,
     applied: result.applied,
     warning: result.warning || null,
     llm: effective,
+    modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
     detectedClis: detectInstalledExternalClis(),
+    ...(updatedRoom ? { room: updatedRoom } : {}),
   });
 });
 
@@ -2674,6 +3220,66 @@ app.delete("/api/auth/directories", async (c) => {
   return c.json({ policy });
 });
 
+app.get("/api/rooms/:id/auth", (c) => {
+  const roomId = c.req.param("id");
+  const snapshot = engine.getRoomAuthSnapshot(roomId);
+  if (!snapshot) return c.json({ error: "Room not found" }, 404);
+  return c.json({
+    snapshot,
+    pending: engine.authManager.listPending(roomId),
+    audit: engine.authManager.getAuditLog(30, roomId),
+    platform: process.platform,
+  });
+});
+
+app.put("/api/rooms/:id/auth", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+  try {
+    const { room, snapshot } = engine.updateRoomAuth(roomId, body);
+    emitRoomUpdated(room);
+    return c.json({
+      room,
+      snapshot,
+      pending: engine.authManager.listPending(roomId),
+      audit: engine.authManager.getAuditLog(30, roomId),
+    });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.post("/api/rooms/:id/auth/directories", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+  const dirPath = typeof body?.path === "string" ? body.path.trim() : "";
+  if (!dirPath) return c.json({ error: "path is required" }, 400);
+  try {
+    const { room, snapshot } = engine.updateRoomAuth(roomId, { addDirectory: dirPath });
+    emitRoomUpdated(room);
+    return c.json({ room, snapshot }, 201);
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
+app.delete("/api/rooms/:id/auth/directories", async (c) => {
+  const roomId = c.req.param("id");
+  const body = await c.req.json().catch(() => ({}));
+  const dirPath =
+    typeof body?.path === "string"
+      ? body.path.trim()
+      : (c.req.query("path") || "").trim();
+  if (!dirPath) return c.json({ error: "path is required" }, 400);
+  try {
+    const { room, snapshot } = engine.updateRoomAuth(roomId, { removeDirectory: dirPath });
+    emitRoomUpdated(room);
+    return c.json({ room, snapshot });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 404);
+  }
+});
+
 app.get("/api/auth/pending", (c) => {
   const roomId = c.req.query("roomId") || undefined;
   return c.json({ pending: engine.authManager.listPending(roomId) });
@@ -2686,9 +3292,16 @@ app.post("/api/auth/pending/:requestId/resolve", async (c) => {
   if (!["allow_once", "allow_session", "allow_always", "deny"].includes(decision)) {
     return c.json({ error: "Invalid approval decision" }, 400);
   }
+  const targetRoomId = engine.authManager
+    .listPending()
+    .find((r) => r.requestId === requestId)?.roomId;
   const resolved = engine.authManager.resolveRequest(requestId, decision);
   if (!resolved) {
     return c.json({ ok: false, error: "授权请求已过期或已处理" }, 404);
+  }
+  const updatedRoom = targetRoomId ? kernel.getRoom(targetRoomId) : null;
+  if (updatedRoom) {
+    emitRoomUpdated(updatedRoom);
   }
   return c.json({
     ok: true,
@@ -2696,6 +3309,8 @@ app.post("/api/auth/pending/:requestId/resolve", async (c) => {
     decision,
     policy: engine.authManager.getPolicy(),
     pending: engine.authManager.listPending(),
+    ...(updatedRoom ? { room: updatedRoom } : {}),
+    ...(targetRoomId ? { roomAuth: engine.getRoomAuthSnapshot(targetRoomId) ?? undefined } : {}),
   });
 });
 
@@ -2790,6 +3405,12 @@ function handleGracefulShutdown(signal: string): void {
   shutdownStarted = true;
   stopPeriodicWhitelistReaper();
   schedulerRunner.stop();
+  sleepGuard.dispose();
+  iosSimulatorPlugin.disposeSync();
+  const stoppedServices = stopAllManagedServicesSync();
+  if (stoppedServices.length > 0) {
+    console.log(`[ServiceLifecycle] shutdown (${signal}) stopped managed services=[${stoppedServices.join(",")}]`);
+  }
   const res = engine.terminateAllExecutions(`server_shutdown:${signal}`, true);
   if (res.terminatedExecutions > 0 || res.abortedControllers > 0) {
     console.log(

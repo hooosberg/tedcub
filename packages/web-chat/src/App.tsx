@@ -11,7 +11,11 @@ import {
   type GroupOriginExcerpt,
   type HealthInfo,
   type InteractivePromptPayload,
+  type IosSimulatorPluginStatus,
+  type LlmProviderMode,
+  type LlmSwitchedEvent,
   type PendingApprovalRequest,
+  type PermissionProfilePreset,
   type Persona,
   type SegmentResponse,
   type SopHubSnapshot,
@@ -35,6 +39,7 @@ import {
   type RightPaneQuickPanelItem,
   type SuggestedArtifactItem,
 } from "./components/RightPaneHost";
+import { RoomAuthModal } from "./components/RoomAuthModal";
 import { SettingsWindow, type SettingsTabId } from "./components/SettingsWindow";
 import { Sidebar } from "./components/Sidebar";
 import { SummaryBatonDialog } from "./components/SummaryBatonDialog";
@@ -95,6 +100,12 @@ import {
   SCHEDULER_TAB_ID,
   SchedulerTab,
 } from "./plugins/scheduler";
+import {
+  createIosSimulatorTab,
+  IOS_SIMULATOR_PLUGIN_ID,
+  IOS_SIMULATOR_TAB_ID,
+  IosSimulatorTab,
+} from "./plugins/ios-simulator";
 import { useAppPreferences } from "./preferences";
 import { playNotificationSlotSound } from "./audio";
 import {
@@ -367,6 +378,8 @@ export default function App() {
   const [showSummaryBaton, setShowSummaryBaton] = useState<boolean>(
     Boolean(initialWorkspace?.stage.kind === "room" && initialWorkspace.overlays.summaryBaton),
   );
+  const [showRoomAuthModal, setShowRoomAuthModal] = useState<boolean>(false);
+  const [draftAuthPreset, setDraftAuthPreset] = useState<PermissionProfilePreset | null>(null);
   const [showSettingsWindow, setShowSettingsWindow] = useState<boolean>(
     Boolean(initialWorkspace?.settings.open),
   );
@@ -441,6 +454,7 @@ export default function App() {
   const [rightPaneRevealSeq, setRightPaneRevealSeq] = useState(0);
   const [scheduleRefreshSeq, setScheduleRefreshSeq] = useState(0);
   const [activeScheduleCount, setActiveScheduleCount] = useState(0);
+  const [iosSimStatus, setIosSimStatus] = useState<IosSimulatorPluginStatus | null>(null);
 
   // Layout Management (Resizable middle & right widths + 3-column Right Pane expand)
   const initialLayoutRef = useRef<PersistedLayout | null>(null);
@@ -531,94 +545,6 @@ export default function App() {
       }
     };
   }, [rightPaneMounted]);
-
-  useEffect(() => {
-    if (prevTargetPaneModeRef.current === targetPaneMode) return;
-    const fromMode = visualPaneModeRef.current;
-    prevTargetPaneModeRef.current = targetPaneMode;
-
-    if (paneAnimTimerRef.current !== null) {
-      window.clearTimeout(paneAnimTimerRef.current);
-      paneAnimTimerRef.current = null;
-    }
-    if (paneRaf1Ref.current !== null) {
-      window.cancelAnimationFrame(paneRaf1Ref.current);
-      paneRaf1Ref.current = null;
-    }
-
-    const scheduleSettle = (nextMode: PaneMode) => {
-      paneAnimTimerRef.current = window.setTimeout(() => {
-        paneAnimTimerRef.current = null;
-        setIsPaneAnimating(false);
-        setRightFullWidth(nextMode === "expanded");
-        setCenterWidthMode(nextMode === "left" ? "left" : "right");
-      }, PANE_ANIMATION_MS + 30);
-    };
-
-    const launchWithPreFrame = (setupPreFrame: () => void, nextMode: PaneMode) => {
-      setupPreFrame();
-      let started = false;
-      const startSlide = () => {
-        if (started) return;
-        started = true;
-        if (paneRaf1Ref.current !== null) {
-          window.cancelAnimationFrame(paneRaf1Ref.current);
-          paneRaf1Ref.current = null;
-        }
-        if (paneAnimTimerRef.current !== null) {
-          window.clearTimeout(paneAnimTimerRef.current);
-          paneAnimTimerRef.current = null;
-        }
-        setIsPaneAnimating(true);
-        setVisualPaneMode(nextMode);
-        scheduleSettle(nextMode);
-      };
-      paneRaf1Ref.current = window.requestAnimationFrame(() => {
-        paneRaf1Ref.current = window.requestAnimationFrame(startSlide);
-      });
-      paneAnimTimerRef.current = window.setTimeout(startSlide, 36);
-    };
-
-    // Case 1: Opening Right before idle pre-warm finished
-    if (targetPaneMode !== "left" && !rightPaneMountedRef.current) {
-      launchWithPreFrame(() => {
-        setRightPaneMounted(true);
-        if (targetPaneMode === "expanded") {
-          setRightFullWidth(true);
-        }
-      }, targetPaneMode);
-      return;
-    }
-
-    // Case 2: Expanding Right from split ("right" -> "expanded")
-    // Pre-commit Right at full card width shifted +C (visually pixel-identical), then pure-GPU slide to 0!
-    if (targetPaneMode === "expanded" && !rightFullWidthRef.current) {
-      launchWithPreFrame(() => {
-        setIsPaneAnimating(false);
-        setRightFullWidth(true);
-      }, "expanded");
-      return;
-    }
-
-    // Case 3: Immediate Frame-1 GPU slide (<16ms):
-    // - left -> right (pre-warmed!)
-    // - right -> left
-    // - expanded -> right (keeps rightFullWidth=true during slide, settles to R on end!)
-    // - expanded -> left (keeps rightFullWidth=true during slide, settles to R on end!)
-    if (targetPaneMode === "right" && fromMode === "left") {
-      // If user manually dragged Right narrower than Left, pre-expand Center once so no gap appears
-      if (rightDrawerWidth < leftSidebarWidth) {
-        setCenterWidthMode("right");
-      }
-    } else if (targetPaneMode === "left" && fromMode !== "left") {
-      if (leftSidebarWidth < rightDrawerWidth) {
-        setCenterWidthMode("left");
-      }
-    }
-    setIsPaneAnimating(true);
-    setVisualPaneMode(targetPaneMode);
-    scheduleSettle(targetPaneMode);
-  }, [targetPaneMode, leftSidebarWidth, rightDrawerWidth]);
 
   useEffect(() => {
     return () => {
@@ -747,6 +673,88 @@ export default function App() {
     );
   }, [viewportWidth, effectiveCardWidth, rightDrawerWidth]);
 
+  useEffect(() => {
+    if (prevTargetPaneModeRef.current === targetPaneMode) return;
+    const fromMode = visualPaneModeRef.current;
+    prevTargetPaneModeRef.current = targetPaneMode;
+
+    if (paneAnimTimerRef.current !== null) {
+      window.clearTimeout(paneAnimTimerRef.current);
+      paneAnimTimerRef.current = null;
+    }
+    if (paneRaf1Ref.current !== null) {
+      window.cancelAnimationFrame(paneRaf1Ref.current);
+      paneRaf1Ref.current = null;
+    }
+
+    if (fromMode === targetPaneMode) {
+      if (targetPaneMode !== "left" && !rightPaneMountedRef.current) {
+        setRightPaneMounted(true);
+      }
+      setIsPaneAnimating(false);
+      setRightFullWidth(targetPaneMode === "expanded");
+      setCenterWidthMode(targetPaneMode === "left" ? "left" : "right");
+      setVisualPaneMode(targetPaneMode);
+      return;
+    }
+
+    const scheduleSettle = (nextMode: PaneMode) => {
+      paneAnimTimerRef.current = window.setTimeout(() => {
+        paneAnimTimerRef.current = null;
+        setIsPaneAnimating(false);
+        setRightFullWidth(nextMode === "expanded");
+        setCenterWidthMode(nextMode === "left" ? "left" : "right");
+      }, PANE_ANIMATION_MS + 35);
+    };
+
+    // Phase 1 (Pre-Frame):
+    // Always arm `isPaneAnimating(true)` BEFORE changing `visualPaneMode` so that:
+    // - incoming layers clear `visibility: hidden` (`--idle-hidden`) while still off-screen,
+    // - `--animating` (`transition` + `will-change: transform`) is committed on GPU layers first,
+    // - any pre-slide width setup (`rightFullWidth` / `centerWidthMode`) settles in Frame 0.
+    // This guarantees WebKit/WKWebView never drops Frame 1 or skips the CSS slide transition.
+    if (targetPaneMode !== "left" && !rightPaneMountedRef.current) {
+      setRightPaneMounted(true);
+    }
+    if (targetPaneMode === "expanded" && !rightFullWidthRef.current) {
+      setRightFullWidth(true);
+    }
+    if (targetPaneMode === "right" && fromMode === "left") {
+      if (effectiveRightWidth < effectiveLeftWidth) {
+        setCenterWidthMode("right");
+      }
+    } else if (targetPaneMode === "left" && fromMode !== "left") {
+      if (effectiveLeftWidth < effectiveRightWidth) {
+        setCenterWidthMode("left");
+      }
+    }
+    setIsPaneAnimating(true);
+
+    // Phase 2 (Slide Frame):
+    // Wait for Pre-Frame paint/compositor commit (double rAF; 120ms fallback only if tab is throttled)
+    // before mutating `visualPaneMode` so only `transform`/`opacity` animate during the slide.
+    let started = false;
+    const startSlide = () => {
+      if (started) return;
+      started = true;
+      if (paneRaf1Ref.current !== null) {
+        window.cancelAnimationFrame(paneRaf1Ref.current);
+        paneRaf1Ref.current = null;
+      }
+      if (paneAnimTimerRef.current !== null) {
+        window.clearTimeout(paneAnimTimerRef.current);
+        paneAnimTimerRef.current = null;
+      }
+      setVisualPaneMode(targetPaneMode);
+      scheduleSettle(targetPaneMode);
+    };
+
+    paneRaf1Ref.current = window.requestAnimationFrame(() => {
+      paneRaf1Ref.current = window.requestAnimationFrame(startSlide);
+    });
+    paneAnimTimerRef.current = window.setTimeout(startSlide, 120);
+  }, [targetPaneMode, effectiveLeftWidth, effectiveRightWidth]);
+
   const clampLeftWidth = useCallback(
     (candidate: number, cw = effectiveCardWidth) => {
       const maxByCard = Math.max(LAYOUT_LIMITS.LEFT_MIN, cw - LAYOUT_LIMITS.CENTER_MIN);
@@ -812,6 +820,14 @@ export default function App() {
     (tabId: string) => {
       const idx = rightPaneTabs.findIndex((t) => t.id === tabId);
       if (idx === -1) return;
+      if (tabId === IOS_SIMULATOR_TAB_ID) {
+        void api
+          .notifyIosSimulatorTabClosed()
+          .then((res) => {
+            if (res.status) setIosSimStatus(res.status);
+          })
+          .catch(() => {});
+      }
       const next = rightPaneTabs.filter((t) => t.id !== tabId);
       setRightPaneTabs(next);
       if (next.length === 0) {
@@ -855,6 +871,10 @@ export default function App() {
   activeRailRef.current = activeRail;
   const nextSegIdRef = useRef<string | null>(nextSegId);
   nextSegIdRef.current = nextSegId;
+  const viewingSegmentRoomIdRef = useRef<string | null>(viewingSegmentRoomId);
+  viewingSegmentRoomIdRef.current = viewingSegmentRoomId;
+  const globalTurnSseSnapshotReceivedRef = useRef<boolean>(false);
+  const prevSquadLiveGroupIdsRef = useRef<Set<string>>(new Set());
   const liveRoomTurnStatusesRef = useRef<Record<string, LiveRoomTurnStatus>>(liveRoomTurnStatuses);
   liveRoomTurnStatusesRef.current = liveRoomTurnStatuses;
   const backgroundRunningRoomIdsRef = useRef<string[]>(backgroundRunningRoomIds);
@@ -991,7 +1011,7 @@ export default function App() {
 
   const handleLoadSettingsTabData = useCallback(
     (tab: SettingsTabId) => {
-      if (tab === "sop" || tab === "trails" || tab === "auth") {
+      if (tab === "sop" || tab === "trails") {
         void refreshSopStatus();
       } else if (tab === "diag") {
         api
@@ -1057,22 +1077,103 @@ export default function App() {
     [],
   );
 
+  const applyLlmSwitchedEvent = useCallback((ev: LlmSwitchedEvent) => {
+    if (ev.room) {
+      const updatedRoom = ev.room;
+      setRooms((prev) =>
+        prev.some((r) => r.id === updatedRoom.id)
+          ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+          : [updatedRoom, ...prev],
+      );
+    } else if (ev.roomId) {
+      setRooms((prev) =>
+        prev.map((r) =>
+          r.id === ev.roomId
+            ? { ...r, preferredLlm: { mode: ev.mode, model: ev.model } }
+            : r,
+        ),
+      );
+    }
+    setHealth((prev) => {
+      if (!prev) return prev;
+      if (ev.llm || ev.modules) {
+        return {
+          ...prev,
+          llm: ev.llm ?? prev.llm,
+          modules: ev.modules ?? prev.modules,
+        };
+      }
+      if (
+        prev.llm.mode === ev.previousMode &&
+        (!ev.previousModel || prev.llm.model === ev.previousModel)
+      ) {
+        return {
+          ...prev,
+          llm: {
+            ...prev.llm,
+            mode: ev.mode,
+            model: ev.model,
+          },
+        };
+      }
+      return prev;
+    });
+  }, []);
+
   const handleQuickSelectModel = useCallback(
-    async (modelId: string) => {
+    async (modelId: string, mode?: LlmProviderMode) => {
       if (!health) return;
+      const targetRoomId = !draftMode && activeRoomId ? activeRoomId : undefined;
+      const activeRoom = targetRoomId ? rooms.find((r) => r.id === targetRoomId) : undefined;
+      const targetMode: LlmProviderMode =
+        mode ||
+        (activeRoom?.preferredLlm?.mode as LlmProviderMode | undefined) ||
+        health.llm.mode;
       try {
         const res = await api.updateLlmConfig({
-          mode: health.llm.mode,
+          mode: targetMode,
           model: modelId,
+          roomId: targetRoomId,
         });
+        if (res.warning) {
+          appendSystemNotice(`切换模型提示：${res.warning}`);
+        }
         setHealth((prev) =>
-          prev ? { ...prev, llm: res.llm, providers: res.providers ?? prev.providers } : prev,
+          prev
+            ? {
+                ...prev,
+                llm: res.llm,
+                modules: res.modules ?? prev.modules,
+                providers: res.providers ?? prev.providers,
+              }
+            : prev,
         );
+        if (res.room) {
+          setRooms((prev) => prev.map((r) => (r.id === res.room!.id ? res.room! : r)));
+        }
       } catch (err) {
         appendSystemNotice(`切换模型失败：${(err as Error).message}`);
       }
     },
-    [health, appendSystemNotice],
+    [health, draftMode, activeRoomId, rooms, appendSystemNotice],
+  );
+
+  const handleQuickSelectAuthPreset = useCallback(
+    async (preset: PermissionProfilePreset) => {
+      if (draftMode || !activeRoomId) {
+        setDraftAuthPreset(preset);
+        return;
+      }
+      try {
+        const res = await api.updateRoomAuth(activeRoomId, { preset });
+        if (res.room) {
+          setRooms((prev) => prev.map((r) => (r.id === res.room!.id ? res.room! : r)));
+        }
+      } catch (err) {
+        appendSystemNotice(`切换本聊天权限失败：${(err as Error).message}`, activeRoomId);
+      }
+    },
+    [draftMode, activeRoomId, appendSystemNotice],
   );
 
   const invalidateRoomMessagesCache = useCallback((roomId?: string | null) => {
@@ -1223,9 +1324,22 @@ export default function App() {
   useEffect(() => {
     return connectSquadBackendSync({
       onHydrated: ({ liveFlows }) => {
+        const prevLiveIds = prevSquadLiveGroupIdsRef.current;
+        const nextLiveIds = new Set(Object.keys(liveFlows));
+        prevSquadLiveGroupIdsRef.current = nextLiveIds;
         setLiveSquadFlowsByGroup(liveFlows);
         const rid = draftModeRef.current ? "" : activeRoomIdRef.current;
         setPausedSquadRecord(rid ? getPausedSquadRecordForRoom(rid) : null);
+        if (
+          rid &&
+          prevLiveIds.has(rid) &&
+          !nextLiveIds.has(rid) &&
+          activeRailRef.current === "chats" &&
+          !nextSegIdRef.current
+        ) {
+          invalidateRoomMessagesCache(rid);
+          void loadRoomMessages(rid).catch(() => {});
+        }
       },
       onRoomUpdated: (updatedRoom) => {
         setRooms((prev) =>
@@ -1295,26 +1409,31 @@ export default function App() {
   useEffect(() => {
     Promise.all([
       refreshAll(),
-      api.listActiveTurns().catch(() => ({ runningRoomIds: [], statuses: [] })),
+      api
+        .listActiveTurns()
+        .catch(() => ({ runningRoomIds: [], recentlyFinishedRoomIds: [], statuses: [] })),
     ])
       .then(([{ rooms: loadedRooms, personas: loadedPersonas }, activeTurns]) => {
-        setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
-        if (activeTurns.statuses && activeTurns.statuses.length > 0) {
-          const initialLive: Record<string, LiveRoomTurnStatus> = {};
-          const initialStartedAt: Record<string, number> = {};
-          for (const item of activeTurns.statuses) {
-            initialLive[item.roomId] =
-              item.status === "waiting_approval" ? "waiting_approval" : "typing";
-            if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
-              initialStartedAt[item.roomId] = item.startedAt;
+        if (!globalTurnSseSnapshotReceivedRef.current) {
+          setBackgroundRunningRoomIds(activeTurns.runningRoomIds);
+          if (activeTurns.statuses && activeTurns.statuses.length > 0) {
+            const initialLive: Record<string, LiveRoomTurnStatus> = {};
+            const initialStartedAt: Record<string, number> = {};
+            for (const item of activeTurns.statuses) {
+              initialLive[item.roomId] =
+                item.status === "waiting_approval" ? "waiting_approval" : "typing";
+              if (typeof item.startedAt === "number" && Number.isFinite(item.startedAt)) {
+                initialStartedAt[item.roomId] = item.startedAt;
+              }
+              if (item.runId) {
+                liveRoomRunIdsRef.current[item.roomId] = item.runId;
+              }
             }
-            if (item.runId) {
-              liveRoomRunIdsRef.current[item.roomId] = item.runId;
+            liveRoomTurnStatusesRef.current = initialLive;
+            setLiveRoomTurnStatuses(initialLive);
+            if (Object.keys(initialStartedAt).length > 0) {
+              setLiveRoomStartedAt(initialStartedAt);
             }
-          }
-          setLiveRoomTurnStatuses(initialLive);
-          if (Object.keys(initialStartedAt).length > 0) {
-            setLiveRoomStartedAt(initialStartedAt);
           }
         }
         const persisted = initialWorkspaceRef.current;
@@ -1388,6 +1507,27 @@ export default function App() {
 
         workspaceHydratedRef.current = true;
         setBooting(false);
+
+        const currentActiveRoomId = !draftModeRef.current ? activeRoomIdRef.current : "";
+        const finishedDuringBoot = new Set<string>(activeTurns.recentlyFinishedRoomIds || []);
+        if (globalTurnSseSnapshotReceivedRef.current) {
+          for (const rid of activeTurns.runningRoomIds) {
+            if (!(rid in liveRoomTurnStatusesRef.current)) {
+              finishedDuringBoot.add(rid);
+            }
+          }
+        }
+        if (
+          currentActiveRoomId &&
+          finishedDuringBoot.has(currentActiveRoomId) &&
+          !nextSegIdRef.current &&
+          (activeTurnRoomIdRef.current !== currentActiveRoomId ||
+            !activeStreamAbortRef.current ||
+            activeStreamAbortRef.current.signal.aborted)
+        ) {
+          invalidateRoomMessagesCache(currentActiveRoomId);
+          void loadRoomMessages(currentActiveRoomId).catch(() => {});
+        }
       })
       .catch((err) => {
         console.error(err);
@@ -1476,7 +1616,8 @@ export default function App() {
           });
         }
       },
-      onSnapshot: ({ runningRoomIds, statuses }) => {
+      onSnapshot: ({ runningRoomIds, recentlyFinishedRoomIds, statuses }) => {
+        globalTurnSseSnapshotReceivedRef.current = true;
         setBackgroundRunningRoomIds(runningRoomIds);
         const next: Record<string, LiveRoomTurnStatus> = {};
         const nextRunIds: Record<string, string> = {};
@@ -1495,21 +1636,31 @@ export default function App() {
           }
         }
         // Reconcile any room that finished while SSE was temporarily disconnected
-        // (computed outside setState updater to keep StrictMode pure).
+        // or right during page refresh before SSE/REST completed.
         const prev = liveRoomTurnStatusesRef.current;
         const finishedWhileAway: string[] = [];
         const finishedViewingRooms: string[] = [];
-        for (const prevRoomId of Object.keys(prev)) {
+        const candidateFinished = new Set<string>(Object.keys(prev));
+        if (Array.isArray(recentlyFinishedRoomIds)) {
+          for (const rid of recentlyFinishedRoomIds) {
+            candidateFinished.add(rid);
+          }
+        }
+        for (const prevRoomId of candidateFinished) {
           if (!(prevRoomId in next)) {
             const isViewing =
               activeRailRef.current === "chats" &&
               !draftModeRef.current &&
               activeRoomIdRef.current === prevRoomId;
             if (!isViewing) {
-              finishedWhileAway.push(prevRoomId);
+              if (prevRoomId in prev) {
+                finishedWhileAway.push(prevRoomId);
+              }
             } else if (
               !nextSegIdRef.current &&
-              (activeTurnRoomIdRef.current !== prevRoomId || !activeStreamAbortRef.current)
+              (activeTurnRoomIdRef.current !== prevRoomId ||
+                !activeStreamAbortRef.current ||
+                activeStreamAbortRef.current.signal.aborted)
             ) {
               finishedViewingRooms.push(prevRoomId);
             }
@@ -1524,6 +1675,7 @@ export default function App() {
             markUnreadRoomStatus(rid, "awaiting_reply");
           }
           for (const rid of finishedViewingRooms) {
+            invalidateRoomMessagesCache(rid);
             void loadRoomMessages(rid).catch(() => {});
           }
           api
@@ -1531,6 +1683,18 @@ export default function App() {
             .then((res) => setRooms(res.rooms))
             .catch(() => {});
         }
+      },
+      onPluginOpenPane: (ev) => {
+        if (ev.pluginId === IOS_SIMULATOR_PLUGIN_ID) {
+          latestUiActionsRef.current.handleOpenIosSimulator?.();
+        }
+      },
+      onRoomUpdated: (updatedRoom) => {
+        setRooms((prev) =>
+          prev.some((r) => r.id === updatedRoom.id)
+            ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+            : [updatedRoom, ...prev],
+        );
       },
       onStatus: (ev) => {
         if (ev.room) {
@@ -1640,6 +1804,21 @@ export default function App() {
     loadRoomMessages,
   ]);
 
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getIosSimulatorStatus(false)
+      .then((res) => {
+        if (!cancelled) setIosSimStatus(res.status);
+      })
+      .catch(() => {
+        // ignore if older backend doesn't expose this plugin route yet
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Clicking/viewing a room immediately clears its "awaiting reply / error" sidebar status back to idle
   useEffect(() => {
     if (activeRail === "chats" && !draftMode && activeRoomId) {
@@ -1653,7 +1832,7 @@ export default function App() {
       const requestedTab = (ev as CustomEvent<{ tab?: SettingsTabId }>).detail?.tab;
       openSettingsWindow(requestedTab || "general");
     };
-    const onOpenAuth = () => openSettingsWindow("auth");
+    const onOpenAuth = () => openSettingsWindow("diag");
     window.addEventListener("tedcub:open-settings", onOpenSettings);
     window.addEventListener("tedcub:open-auth-settings", onOpenAuth);
     return () => {
@@ -1665,7 +1844,10 @@ export default function App() {
   const handleResolveApproval = useCallback(
     async (requestId: string, decision: ApprovalDecision) => {
       try {
-        await api.resolvePendingApproval(requestId, decision);
+        const res = await api.resolvePendingApproval(requestId, decision);
+        if (res.room) {
+          setRooms((prev) => prev.map((r) => (r.id === res.room!.id ? res.room! : r)));
+        }
         setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
         setLiveSquadFlowsByGroup((prev) => {
           let changed = false;
@@ -1941,8 +2123,14 @@ export default function App() {
     if (!activeRoomNeedsReattach || !activeRoomId || draftMode) return;
     const targetRoomId = activeRoomId;
 
-    // Skip if handleSend or an existing reattach stream already owns this room
-    if (activeTurnRoomIdRef.current === targetRoomId && activeStreamAbortRef.current) return;
+    // Skip if handleSend or an existing active reattach stream already owns this room
+    if (
+      activeTurnRoomIdRef.current === targetRoomId &&
+      activeStreamAbortRef.current &&
+      !activeStreamAbortRef.current.signal.aborted
+    ) {
+      return;
+    }
     if (reattachAbortRef.current && !reattachAbortRef.current.signal.aborted) return;
 
     const attachCtrl = new AbortController();
@@ -2179,6 +2367,10 @@ export default function App() {
                     : [...prev, persona],
                 );
               },
+              onLlmSwitched: (ev) => {
+                if (attachCtrl.signal.aborted) return;
+                applyLlmSwitchedEvent(ev);
+              },
               onStepUpsert: (step) => {
                 if (attachCtrl.signal.aborted) return;
                 upsertStreamStep(step);
@@ -2216,6 +2408,7 @@ export default function App() {
                   setRooms((prev) => prev.map((r) => (r.id === ev.room!.id ? ev.room! : r)));
                 }
                 if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
+                  loadSeqRef.current += 1;
                   setMessages((prev) =>
                     dedupMsgs([
                       ...prev.filter((m) => !tempUserMsgId || m.id !== tempUserMsgId),
@@ -2253,15 +2446,17 @@ export default function App() {
                   });
                 }
                 setTraces((prev) => [res.trace, ...prev].slice(0, 30));
-                if (res.rollover.triggered) {
+                loadSeqRef.current += 1;
+                const hadSyncedHistory = viewingSegmentRoomIdRef.current === targetRoomId;
+                if (res.rollover.triggered || !hadSyncedHistory) {
                   const freshSeg = await api.getMessages(targetRoomId);
                   cacheRoomSegmentWindow(targetRoomId, freshSeg);
                   setMessages((prev) =>
                     dedupMsgs([
                       ...prev.filter((m) => !tempUserMsgId || m.id !== tempUserMsgId),
+                      ...freshSeg.messages,
                       res.userMessage,
                       res.assistantMessage,
-                      ...freshSeg.messages,
                     ]),
                   );
                   syncSegmentPaginationState(targetRoomId, freshSeg);
@@ -2296,25 +2491,29 @@ export default function App() {
             },
             attachCtrl.signal,
           );
-          if (attached && !handledTerminal && !attachCtrl.signal.aborted) {
+          if (!handledTerminal && !attachCtrl.signal.aborted) {
+            clearLiveRoomTurnStatus(targetRoomId);
+            invalidateRoomMessagesCache(targetRoomId);
             await loadRoomMessages(targetRoomId).catch(() => {});
           }
         } catch {
-          if (attached && !attachCtrl.signal.aborted) {
+          if (!attachCtrl.signal.aborted) {
+            clearLiveRoomTurnStatus(targetRoomId);
+            invalidateRoomMessagesCache(targetRoomId);
             await loadRoomMessages(targetRoomId).catch(() => {});
           }
         } finally {
+          if (activeStreamAbortRef.current === attachCtrl) {
+            activeStreamAbortRef.current = null;
+          }
+          if (activeTurnRoomIdRef.current === targetRoomId && activeStreamAbortRef.current === null) {
+            activeTurnRoomIdRef.current = "";
+          }
+          if (attachedRunId && activeTurnRunIdRef.current === attachedRunId) {
+            activeTurnRunIdRef.current = "";
+          }
           if (attached && !attachCtrl.signal.aborted) {
             clearStopFallbackTimer();
-            if (activeStreamAbortRef.current === attachCtrl) {
-              activeStreamAbortRef.current = null;
-            }
-            if (activeTurnRoomIdRef.current === targetRoomId) {
-              activeTurnRoomIdRef.current = "";
-            }
-            if (!attachedRunId || activeTurnRunIdRef.current === attachedRunId) {
-              activeTurnRunIdRef.current = "";
-            }
             setSending(false);
             setReviewRunning(false);
             setLiveReview(null);
@@ -2432,6 +2631,7 @@ export default function App() {
     pendingSegmentRestoreRef.current = null;
     setActiveRail("chats");
     setDraftMode(true);
+    setDraftAuthPreset(null);
     setActiveRoomId("");
     setMessages([]);
     setDraftNotices([]);
@@ -3141,7 +3341,10 @@ export default function App() {
     const displayContent = text || (outgoingAttachments ? `发送了 ${outgoingAttachments.length} 个附件` : "");
     const activeModelLabel = health
       ? health.llm.mode === "demo" ||
-        ((health.llm.mode === "zengate" || health.llm.mode === "openai-compatible") &&
+        ((health.llm.mode === "ninerouter" ||
+          health.llm.mode === "zengate" ||
+          health.llm.mode === "ollama" ||
+          health.llm.mode === "openai-compatible") &&
           (!health.llm.baseUrl || !health.llm.hasApiKey))
         ? "demo"
         : health.llm.model
@@ -3264,6 +3467,9 @@ export default function App() {
             : [...prev, persona],
         );
       },
+      onLlmSwitched: (ev: LlmSwitchedEvent) => {
+        applyLlmSwitchedEvent(ev);
+      },
       onStepUpsert: (step: ExecutionStep) => {
         if (isDetached()) return;
         upsertStreamStep(step);
@@ -3317,6 +3523,7 @@ export default function App() {
         clearStopFallbackTimer();
         finalizeLiveTaskPlan(targetRoomId, "stopped");
         if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
+          loadSeqRef.current += 1;
           setMessages((prev) =>
             dedup([
               ...prev.filter((m) => m.id !== tempId),
@@ -3381,6 +3588,7 @@ export default function App() {
         if (isDetached()) return;
         clearStopFallbackTimer();
         finalizeLiveTaskPlan(res.room.id, "completing", res.plan);
+        loadSeqRef.current += 1;
 
         if (res.rollover.triggered && targetRoomId) {
           const freshSeg = await api.getMessages(targetRoomId);
@@ -3388,9 +3596,9 @@ export default function App() {
           setMessages((prev) =>
             dedup([
               ...prev.filter((m) => m.id !== tempId),
+              ...freshSeg.messages,
               res.userMessage,
               res.assistantMessage,
-              ...freshSeg.messages,
             ]),
           );
           syncSegmentPaginationState(targetRoomId, freshSeg);
@@ -3469,6 +3677,8 @@ export default function App() {
 
     try {
       if (isDraftTurn) {
+        const chosenDraftPreset = draftAuthPreset || undefined;
+        setDraftAuthPreset(null);
         await api.sendDraftMessageStream(displayContent, handlers, {
           attachments: outgoingAttachments,
           signal: streamController.signal,
@@ -3476,6 +3686,7 @@ export default function App() {
           runId: clientRunId,
           disabledContextPlugins:
             disabledContextPlugins.length > 0 ? disabledContextPlugins : undefined,
+          authPreset: chosenDraftPreset,
         });
       } else if (effectiveTargetRoom) {
         await api.sendMessageStream(effectiveTargetRoom.id, displayContent, handlers, {
@@ -3682,6 +3893,24 @@ export default function App() {
       appendSystemNotice(`操作失败：${(err as Error).message}`);
     }
   };
+
+  const handleTogglePreventSleep = useCallback(
+    async (roomId: string, nextValue: boolean) => {
+      setRooms((curr) =>
+        curr.map((r) => (r.id === roomId ? { ...r, preventSleep: nextValue } : r)),
+      );
+      try {
+        const res = await api.updateRoom(roomId, { preventSleep: nextValue });
+        setRooms(res.rooms);
+      } catch (err) {
+        setRooms((curr) =>
+          curr.map((r) => (r.id === roomId ? { ...r, preventSleep: !nextValue } : r)),
+        );
+        appendSystemNotice(`防休眠开关保存失败：${(err as Error).message}`, roomId);
+      }
+    },
+    [],
+  );
 
   const handleConfirmDeleteRoom = async () => {
     if (!confirmDeleteRoom || deletingRoom) return;
@@ -4121,6 +4350,40 @@ export default function App() {
     setRightPaneRevealSeq((n) => n + 1);
     setRightPaneOpen(true);
   }, [uiPlugins.scheduler, selectedRoom, language]);
+
+  const handleOpenIosSimulator = useCallback(() => {
+    const tab = createIosSimulatorTab(language);
+    setRightPaneTabs((prev) => {
+      const idx = prev.findIndex((t) => t.id === tab.id);
+      if (idx >= 0) {
+        const copy = [...prev];
+        copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+        return copy;
+      }
+      return [...prev, tab];
+    });
+    setActiveRightTabId(tab.id);
+    setRightPaneRevealSeq((n) => n + 1);
+    setRightPaneOpen(true);
+  }, [language]);
+
+  const handleIosSimulatorStatusChange = useCallback((next: IosSimulatorPluginStatus) => {
+    setIosSimStatus(next);
+    if (!next.enabled) {
+      setRightPaneTabs((prevTabs) => {
+        if (!prevTabs.some((t) => t.id === IOS_SIMULATOR_TAB_ID)) return prevTabs;
+        const remaining = prevTabs.filter((t) => t.id !== IOS_SIMULATOR_TAB_ID);
+        if (remaining.length === 0) {
+          setActiveRightTabId(null);
+        } else {
+          setActiveRightTabId((curr) =>
+            remaining.some((t) => t.id === curr) ? curr : remaining[0].id,
+          );
+        }
+        return remaining;
+      });
+    }
+  }, []);
 
   const handleToggleSchedulerFromRail = useCallback(() => {
     if (!uiPlugins.scheduler) return;
@@ -4823,8 +5086,20 @@ export default function App() {
             : undefined,
       });
     }
+    if (iosSimStatus?.enabled) {
+      items.push({
+        pluginId: IOS_SIMULATOR_PLUGIN_ID,
+        title: isEn ? "iOS Simulator" : "iOS 模拟器",
+        subtitle: isEn ? "On-demand · Auto-off on close" : "按需启停 · 关标签自动关机",
+        badge: iosSimStatus.running
+          ? isEn
+            ? "Live"
+            : "运行中"
+          : undefined,
+      });
+    }
     return items;
-  }, [selectedRoom, uiPlugins, language, activeScheduleCount]);
+  }, [selectedRoom, uiPlugins, language, activeScheduleCount, iosSimStatus]);
 
   const handleToggleArtifactDrawer = useCallback(() => {
     if (rightPaneOpen) {
@@ -5244,6 +5519,7 @@ export default function App() {
     handleOpenChatInfo,
     handleOpenSquadBoard,
     handleOpenScheduler,
+    handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
   });
@@ -5260,6 +5536,7 @@ export default function App() {
     handleOpenChatInfo,
     handleOpenSquadBoard,
     handleOpenScheduler,
+    handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
   };
@@ -5341,6 +5618,8 @@ export default function App() {
       cur.handleOpenSquadBoard(cur.selectedRoomId);
     } else if (pluginId === SCHEDULER_PLUGIN_ID) {
       cur.handleOpenScheduler();
+    } else if (pluginId === IOS_SIMULATOR_PLUGIN_ID) {
+      cur.handleOpenIosSimulator();
     }
   }, []);
 
@@ -5361,7 +5640,6 @@ export default function App() {
   const isVisualRightExpanded = visualPaneMode === "expanded";
   const shouldAnimatePanes = isPaneAnimating && !resizingPanel;
   const paneAnimClass = shouldAnimatePanes ? "tedcub-pane-layer--animating" : "";
-  const isAsymmetricWidths = hasDesktopLeft && effectiveLeftWidth !== effectiveRightWidth;
 
   // Layer 1: Left Sidebar (`width = L`, GPU translate 0 <-> -L)
   const leftLayerX = isVisualLeftOpen ? 0 : -effectiveLeftWidth;
@@ -5373,36 +5651,53 @@ export default function App() {
   };
 
   // Layer 2: Center Stage (NEVER changes width during GPU slide; moves strictly via translate3d!)
+  // Uses CSS container width (`100cqw`) so window resize/zoom updates Frame 0 with zero React state lag.
   const centerSlotWidth =
     centerWidthMode === "left" ? centerWidthForLeft : centerWidthForRight;
-  const centerLayerX =
+  const centerSlotWidthCss =
+    centerWidthMode === "left"
+      ? hasDesktopLeft
+        ? `calc(100cqw - ${desktopLeftW}px)`
+        : "100cqw"
+      : viewportWidth < 680
+        ? "100cqw"
+        : `calc(100cqw - ${effectiveRightWidth}px)`;
+  const centerLayerXCss =
     visualPaneMode === "left"
-      ? desktopLeftW
+      ? `${desktopLeftW}px`
       : visualPaneMode === "expanded"
-        ? -centerWidthForRight
-        : 0;
+        ? viewportWidth < 680
+          ? "-100cqw"
+          : `calc(${effectiveRightWidth}px - 100cqw)`
+        : "0px";
   const isCenterIdleHidden = isVisualRightExpanded && !isPaneAnimating;
   const centerSlotStyle: React.CSSProperties = {
-    width: `${centerSlotWidth}px`,
-    transform: `translate3d(${centerLayerX}px, 0, 0)`,
+    width: centerSlotWidthCss,
+    transform: `translate3d(${centerLayerXCss}, 0, 0)`,
     opacity: isVisualRightExpanded ? 0.35 : 1,
     zIndex: 5,
   };
 
   // Layer 3: Right Pane (GPU translate W <-> C_right <-> 0; Fullscreen pins top-right buttons via inverse transform!)
-  const rightLayerWidth = rightFullWidth ? effectiveCardWidth : effectiveRightWidth;
-  const rightLayerX =
+  const rightLayerWidthCss = rightFullWidth ? "100cqw" : `${effectiveRightWidth}px`;
+  const rightLayerXCss =
     visualPaneMode === "left"
-      ? effectiveCardWidth
+      ? "100cqw"
       : visualPaneMode === "expanded"
-        ? 0
-        : centerWidthForRight;
-  const rightHeaderOffsetPx =
-    rightFullWidth && visualPaneMode === "right" ? -centerWidthForRight : 0;
+        ? "0px"
+        : viewportWidth < 680
+          ? "0px"
+          : `calc(100cqw - ${effectiveRightWidth}px)`;
+  const rightHeaderOffset =
+    rightFullWidth && visualPaneMode === "right"
+      ? viewportWidth < 680
+        ? "0px"
+        : `calc(${effectiveRightWidth}px - 100cqw)`
+      : 0;
   const isRightIdleHidden = !isVisualRightOpen && !isPaneAnimating;
   const rightSlotStyle: React.CSSProperties = {
-    width: `${rightLayerWidth}px`,
-    transform: `translate3d(${rightLayerX}px, 0, 0)`,
+    width: rightLayerWidthCss,
+    transform: `translate3d(${rightLayerXCss}, 0, 0)`,
     zIndex: 16,
   };
 
@@ -5416,7 +5711,7 @@ export default function App() {
         />
       )}
 
-      <div className="tedcub-frosted-base relative flex h-dvh w-full max-w-full overflow-hidden text-slate-900">
+      <div className="tedcub-frosted-base relative flex h-full w-full max-w-full overflow-hidden text-slate-900">
         {/* WeChat-aligned Leftmost Vertical Activity Rail (76px, directly on native Apple frosted baseplate) */}
         <div className="hidden h-full shrink-0 md:flex">
           <ActivityRail
@@ -5523,7 +5818,7 @@ export default function App() {
                 <ResizableDivider
                   direction="left"
                   edge="right"
-                  hidden={!isVisualLeftOpen}
+                  hidden={!isVisualLeftOpen && !shouldAnimatePanes}
                   onResizeStart={handleLeftDividerResizeStart}
                   onResize={handleLeftDividerResize}
                   onResizeEnd={handleDividerResizeEnd}
@@ -5593,6 +5888,9 @@ export default function App() {
                     onStop={handleStopGeneration}
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
+                    draftAuthPreset={draftAuthPreset}
+                    onSelectAuthPreset={handleQuickSelectAuthPreset}
+                    onOpenAuthSettings={() => openSettingsWindow("general")}
                     onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
                     notices={draftNotices}
                     onNotice={(msg) => appendSystemNotice(msg)}
@@ -5680,6 +5978,9 @@ export default function App() {
                     onOpenArtifact={handleOpenArtifact}
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
+                    onSelectAuthPreset={handleQuickSelectAuthPreset}
+                    onOpenAuthSettings={() => setShowRoomAuthModal(true)}
+                    onTogglePreventSleep={handleTogglePreventSleep}
                     onInputChange={handleInputChange}
                     onAttachmentsChange={handleAttachmentsChange}
                     onSend={() => void handleSend()}
@@ -5713,10 +6014,6 @@ export default function App() {
                 style={rightSlotStyle}
                 aria-hidden={!isVisualRightOpen}
                 className={`tedcub-pane-layer tedcub-pane-layer--isolated ${paneAnimClass} ${
-                  shouldAnimatePanes && (isAsymmetricWidths || rightFullWidth)
-                    ? "tedcub-pane-layer--elevated"
-                    : ""
-                } ${
                   isRightIdleHidden
                     ? "tedcub-pane-layer--idle-hidden"
                     : !isVisualRightOpen
@@ -5727,7 +6024,7 @@ export default function App() {
                 <ResizableDivider
                   direction="right"
                   edge="left"
-                  hidden={!isVisualRightOpen || isVisualRightExpanded}
+                  hidden={(!isVisualRightOpen && !shouldAnimatePanes) || isVisualRightExpanded}
                   onResizeStart={handleRightDividerResizeStart}
                   onResize={handleRightDividerResize}
                   onResizeEnd={handleDividerResizeEnd}
@@ -5744,7 +6041,7 @@ export default function App() {
                     expanded={isRightExpanded}
                     hibernateHeavyContent={rightPaneBodyHibernated && !isPreviewOpen}
                     revealSeq={rightPaneRevealSeq}
-                    headerRightOffsetPx={rightHeaderOffsetPx}
+                    headerRightOffset={rightHeaderOffset}
                     headerRightAnimate={shouldAnimatePanes && rightFullWidth}
                     onSelectTab={handleSelectRightTabStable}
                     onCloseTab={handleCloseRightTab}
@@ -5771,6 +6068,7 @@ export default function App() {
                             onOpenSearch={() => setShowSearch(true)}
                             onOpenSummaryBaton={() => setShowSummaryBaton(true)}
                             onOpenScheduler={uiPlugins.scheduler ? handleOpenScheduler : undefined}
+                            onOpenRoomAuth={() => setShowRoomAuthModal(true)}
                             onTriggerGroupReview={() => {
                               setInputText((prev) => {
                                 const next = prev.startsWith("@所有人")
@@ -5819,6 +6117,18 @@ export default function App() {
                           />
                         );
                       }
+                      if (tab.pluginId === IOS_SIMULATOR_PLUGIN_ID) {
+                        return (
+                          <IosSimulatorTab
+                            isVisible={
+                              isPreviewOpen &&
+                              activeRightTabId === IOS_SIMULATOR_TAB_ID &&
+                              !rightPaneBodyHibernated
+                            }
+                            onStatusChange={handleIosSimulatorStatusChange}
+                          />
+                        );
+                      }
                       return null;
                     }}
                     onRemoveRecent={handleRemoveRightRecent}
@@ -5854,6 +6164,15 @@ export default function App() {
         }}
       />
 
+      <RoomAuthModal
+        open={showRoomAuthModal}
+        room={selectedRoom}
+        onOpenChange={setShowRoomAuthModal}
+        onRoomUpdated={(updatedRoom) => {
+          setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
+        }}
+      />
+
       {/* Unified Two-Column Secondary Settings Window */}
       <SettingsWindow
         open={showSettingsWindow}
@@ -5874,6 +6193,8 @@ export default function App() {
         traces={traces}
         pluginStates={uiPlugins}
         onTogglePlugin={handleToggleUiPlugin}
+        onIosSimulatorStatusChange={handleIosSimulatorStatusChange}
+        onOpenIosSimulatorTab={handleOpenIosSimulator}
         onSaveLlmAndContext={async (payload) => {
           const { context, ...llmPayload } = payload;
           const res = await api.updateLlmConfig(llmPayload);
@@ -5886,6 +6207,7 @@ export default function App() {
               ? {
                   ...prev,
                   llm: res.llm,
+                  modules: res.modules ?? prev.modules,
                   providers: res.providers ?? prev.providers,
                   kernelConfig: ctxRes?.context ?? prev.kernelConfig,
                 }

@@ -5,7 +5,6 @@ import {
   Cpu,
   Info,
   Puzzle,
-  Shield,
   SlidersHorizontal,
   Sparkles,
   Trash2,
@@ -14,6 +13,7 @@ import {
 } from "lucide-react";
 import type {
   HealthInfo,
+  IosSimulatorPluginStatus,
   LlmProviderMode,
   Persona,
   SopHubSnapshot,
@@ -27,7 +27,6 @@ import type { SettingsSubTabState } from "../workspace-state";
 import { useAppPreferences } from "../preferences";
 import { AboutSettingsPanel } from "./AboutSettingsPanel";
 import { ArchiveManagerDialog } from "./ArchiveManagerDialog";
-import { AuthSettingsDialog } from "./AuthSettingsDialog";
 import { GeneralSettingsPanel } from "./GeneralSettingsPanel";
 import { LlmSettingsDialog } from "./LlmSettingsDialog";
 import { PluginsDialog } from "./PluginsDialog";
@@ -36,7 +35,6 @@ import { SopInspectorDrawer } from "./SopInspectorDrawer";
 export type SettingsTabId =
   | "general"
   | "model"
-  | "auth"
   | "plugins"
   | "archive"
   | "sop"
@@ -65,13 +63,6 @@ const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     labelKey: "settings.nav.model.label",
     subtitleKey: "settings.nav.model.subtitle",
     icon: Cpu,
-    group: "general",
-  },
-  {
-    id: "auth",
-    labelKey: "settings.nav.auth.label",
-    subtitleKey: "settings.nav.auth.subtitle",
-    icon: Shield,
     group: "general",
   },
   {
@@ -132,6 +123,8 @@ export function SettingsWindow({
   traces,
   pluginStates,
   onTogglePlugin,
+  onIosSimulatorStatusChange,
+  onOpenIosSimulatorTab,
   onSaveLlmAndContext,
   onAuthPolicyUpdated,
   onRestoredFromTrash,
@@ -160,6 +153,8 @@ export function SettingsWindow({
   traces: TurnTrace[];
   pluginStates: UiPluginStateMap;
   onTogglePlugin: (id: UiPluginId) => void;
+  onIosSimulatorStatusChange?: (status: IosSimulatorPluginStatus) => void;
+  onOpenIosSimulatorTab?: () => void;
   onSaveLlmAndContext: (payload: {
     mode: LlmProviderMode;
     baseUrl?: string;
@@ -212,19 +207,6 @@ export function SettingsWindow({
   const infoItems = SETTINGS_NAV_ITEMS.filter((i) => i.group === "info");
 
   const renderBadge = (id: SettingsTabId) => {
-    if (id === "auth" && health?.auth?.preset) {
-      const text =
-        health.auth.preset === "readonly"
-          ? t("settings.badge.readonly")
-          : health.auth.preset === "full-auto"
-            ? t("settings.badge.fullAuto")
-            : t("settings.badge.workspace");
-      return (
-        <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-          {text}
-        </span>
-      );
-    }
     if (id === "sop" && hub?.connected) {
       return (
         <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
@@ -388,7 +370,12 @@ export function SettingsWindow({
 
             {/* Active Setting View */}
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
-              {activeTab === "general" && <GeneralSettingsPanel />}
+              {activeTab === "general" && (
+                <GeneralSettingsPanel
+                  health={health}
+                  onDefaultAuthUpdated={onAuthPolicyUpdated}
+                />
+              )}
 
               {activeTab === "model" && (
                 <LlmSettingsDialog
@@ -401,21 +388,14 @@ export function SettingsWindow({
                 />
               )}
 
-              {activeTab === "auth" && (
-                <AuthSettingsDialog
-                  open={open}
-                  onOpenChange={onOpenChange}
-                  onPolicyUpdated={onAuthPolicyUpdated}
-                  embedded
-                />
-              )}
-
               {activeTab === "plugins" && (
                 <PluginsDialog
                   open={open}
                   onOpenChange={onOpenChange}
                   pluginStates={pluginStates}
                   onTogglePlugin={onTogglePlugin}
+                  onIosSimulatorStatusChange={onIosSimulatorStatusChange}
+                  onOpenIosSimulatorTab={onOpenIosSimulatorTab}
                   activeTab={subTabs?.plugins}
                   onTabChange={(next) => onSubTabChange?.("plugins", next)}
                   embedded

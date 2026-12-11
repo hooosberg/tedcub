@@ -1,15 +1,26 @@
 import type { ProviderPluginDescriptor, ProviderPluginId } from "./types.js";
 
 export const AGY_PLUGIN_PRESET_MODELS = [
+  "gemini-4-hydrogen-xhigh",
   "gemini-4-hydrogen-high",
   "gemini-4-hydrogen-medium",
   "gemini-4-hydrogen-low",
+  "gemini-4-neon-xhigh",
   "gemini-4-neon-high",
   "gemini-4-neon-medium",
+  "gemini-4-neon-low",
   "gemini-4-carbon-high",
   "gemini-4-carbon-medium",
-  "claude-sonnet-5-5-medium",
+  "gemini-4-carbon-low",
+  "gemini-pro-orchestrator",
+  "gemini-pro-orchestrator-neon",
+  "gemini-pro-orchestrator-argon",
+  "claude-opus-5-5-high",
   "claude-opus-5-5-medium",
+  "claude-opus-5-5-low",
+  "claude-sonnet-5-5-high",
+  "claude-sonnet-5-5-medium",
+  "claude-sonnet-5-5-low",
 ];
 
 export const CLAUDE_CLI_PRESET_MODELS = [
@@ -28,6 +39,37 @@ export const OPENCODE_CLI_PRESET_MODELS = [
   "default",
   "anthropic/claude-sonnet-4-5",
   "openai/gpt-5.3-codex",
+];
+
+/**
+ * Verified zero-cost, tool-capable OpenCode Free models via 9Router, ordered by live
+ * reasoning quality, JSON adherence, and streaming tool-call speed.
+ */
+export const NINEROUTER_FREE_MODELS_INTEL_ORDER = [
+  "oc/muse-ember-1.1-free",
+  "oc/deepseek-v4.1-flash-free",
+  "oc/nemotron-3.5-super-vl-free",
+  "oc/hy4-flash-free",
+  "oc/seaglass-alpha-free",
+  "oc/subq-savant-1.4-free",
+  "oc/nemotron-3.5-lightning-free",
+  "oc/iceman-free",
+  "oc/big-pickle",
+];
+
+/**
+ * Verified ZenGate free models ordered by live reasoning quality and direct-hit stability
+ * (deprioritizing/excluding weak 1.7B/30B and high-truncation models).
+ */
+export const ZENGATE_FREE_MODELS_INTEL_ORDER = [
+  "nvidia/nemotron-3-ultra-550b-a55b:free",
+  "meta/muse-ember-1.1:free",
+  "kilo-auto/free",
+  "reflection/beam-contributor",
+  "stealth/glyph-cluster",
+  "nvidia/nemotron-3.5-super-vl:free",
+  "nvidia/nemotron-3.5-lightning:free",
+  "openrouter/free",
 ];
 
 export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
@@ -53,6 +95,9 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       usageSemantics: "turn-cumulative",
     },
     requiresBinary: "agy",
+    loginCommand: "agy login",
+    setupHint: "Install Antigravity CLI (`agy`) and sign in before enabling this module.",
+    setupHintZh: "请先安装 Antigravity CLI（`agy`）并完成登录，再开启本模块。",
   },
   {
     id: "claude-cli",
@@ -76,6 +121,10 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       usageSemantics: "turn-cumulative",
     },
     requiresBinary: "claude",
+    installCommand: "npm install -g @anthropic-ai/claude-code",
+    loginCommand: "claude login",
+    setupHint: "Install Claude Code CLI and run `claude login` in terminal before enabling.",
+    setupHintZh: "请先安装 Claude Code CLI 并在终端执行 `claude login` 登录后再开启。",
   },
   {
     id: "codex-cli",
@@ -99,6 +148,10 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       usageSemantics: "turn-cumulative",
     },
     requiresBinary: "codex",
+    installCommand: "npm install -g @openai/codex",
+    loginCommand: "codex login",
+    setupHint: "Install OpenAI Codex CLI and sign in via `codex login` before enabling.",
+    setupHintZh: "请先安装 OpenAI Codex CLI 并执行 `codex login` 登录后再开启。",
   },
   {
     id: "opencode-cli",
@@ -122,6 +175,10 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       usageSemantics: "turn-cumulative",
     },
     requiresBinary: "opencode",
+    installCommand: "npm install -g opencode-ai",
+    loginCommand: "opencode auth login",
+    setupHint: "Install OpenCode CLI and configure at least one model provider before enabling.",
+    setupHintZh: "请先安装 OpenCode CLI 并配置好模型提供方后再开启。",
   },
   {
     id: "openai-compatible",
@@ -145,17 +202,18 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
     },
   },
   {
-    id: "zengate",
-    name: "Local Free Router Fallback (ZenGate)",
-    nameZh: "本地免费路由保底 (ZenGate)",
-    shortName: "ZenGate",
-    shortNameZh: "ZenGate",
+    id: "ninerouter",
+    name: "Local Free Router Priority (9Router)",
+    nameZh: "本地免费聚合首选 (9Router)",
+    shortName: "9Router",
+    shortNameZh: "9Router",
     kind: "model-api",
     description:
-      "Zero-cost local fallback gateway when your host AI has no CLI port or custom API key, powered by Tedcub's Pi Harness.",
+      "Primary zero-cost local AI gateway (OpenCode Free pool + RTK token compression), ranked by verified reasoning & tool-call capability.",
     descriptionZh:
-      "无 CLI 端口且无独立 API 时的开箱保底方案：对接本机 ZenGate 统一路由，由 Tedcub Pi Harness 驱动完整对话与工具循环。",
-    defaultModel: "mimo-v2.6-flash-free",
+      "首选免费本地聚合网关（免登录直通 OpenCode Free 池 + RTK 压缩省 Token），默认按实测智商与工具调用稳定性排序。",
+    defaultModel: "oc/muse-ember-1.1-free",
+    presetModels: NINEROUTER_FREE_MODELS_INTEL_ORDER,
     capabilities: {
       streamingThought: true,
       permissionBridge: true,
@@ -164,6 +222,64 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       supportsApiKey: false,
       usageSemantics: "per-step",
     },
+    requiresBinary: "9router",
+    installCommand: "npm install -g 9router",
+    loginCommand: "9router",
+    setupHint: "Install and launch 9Router local gateway (`npm install -g 9router`) for zero-key free models.",
+    setupHintZh: "安装并启动 9Router 本地免费网关（`npm install -g 9router`）即可零密钥使用免费模型池。",
+  },
+  {
+    id: "zengate",
+    name: "Local Free Router Fallback (ZenGate)",
+    nameZh: "本地免费路由兜底 (ZenGate)",
+    shortName: "ZenGate",
+    shortNameZh: "ZenGate",
+    kind: "model-api",
+    description:
+      "Zero-cost local fallback gateway when 9Router or a host CLI is unavailable, powered by Tedcub's Pi Harness.",
+    descriptionZh:
+      "9Router 或宿主 CLI 不可用时的开箱兜底免费路由：对接本机 ZenGate，由 Tedcub Pi Harness 驱动完整对话与工具循环。",
+    defaultModel: "nvidia/nemotron-3-ultra-550b-a55b:free",
+    presetModels: ZENGATE_FREE_MODELS_INTEL_ORDER,
+    capabilities: {
+      streamingThought: true,
+      permissionBridge: true,
+      ownsHarnessTools: true,
+      supportsCustomBaseUrl: false,
+      supportsApiKey: false,
+      usageSemantics: "per-step",
+    },
+    setupHint: "Start local ZenGate gateway on 127.0.0.1:8787 to enable fallback free models.",
+    setupHintZh: "启动本机 ZenGate 网关（127.0.0.1:8787）后即可启用兜底免费模型。",
+  },
+  {
+    id: "ollama",
+    name: "Local Offline Fallback (Ollama CLI)",
+    nameZh: "本机离线最保底 (Ollama CLI)",
+    shortName: "Ollama",
+    shortNameZh: "Ollama 本地",
+    kind: "model-api",
+    description:
+      "Lightweight CLI-first bridge to Ollama (127.0.0.1:11434/v1) with lazy on-demand start/stop for minimal idle power. No desktop tray app required.",
+    descriptionZh:
+      "轻量纯净 CLI 形态桥接本机 Ollama（127.0.0.1:11434/v1）：支持按需懒启停（不用时不驻留、零功耗），无需安装桌面端托盘壳，支持原生 `ollama pull`。",
+    defaultModel: "",
+    presetModels: [],
+    capabilities: {
+      streamingThought: true,
+      permissionBridge: true,
+      ownsHarnessTools: true,
+      supportsCustomBaseUrl: false,
+      supportsApiKey: false,
+      usageSemantics: "per-step",
+    },
+    requiresBinary: "ollama",
+    installCommand: "brew install ollama && ollama pull qwen3:8b",
+    loginCommand: "ollama serve",
+    setupHint:
+      "Install pure Ollama CLI (`brew install ollama` on macOS, no desktop app needed) and pull a model (`ollama pull qwen3:8b`). Tedcub starts/stops it on demand.",
+    setupHintZh:
+      "推荐安装纯净 CLI 版 Ollama（macOS 执行 `brew install ollama`，无需桌面端），拉取任意模型（如 `ollama pull qwen3:8b`）后由 Tedcub 按需自动启停、闲置零功耗。",
   },
   {
     id: "demo",

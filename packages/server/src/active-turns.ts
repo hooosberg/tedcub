@@ -77,6 +77,7 @@ export interface RoomTurnStatusEvent {
   room?: VirtualRoom;
   partialSaved?: boolean;
   hasInteractivePrompt?: boolean;
+  abortReason?: string;
   error?: string;
   timestamp: number;
 }
@@ -103,6 +104,7 @@ export interface ActiveTurnRun {
   model?: string;
   review?: ActiveGroupReviewState;
   abortController: AbortController;
+  abortReason?: string;
   terminalEvent?: HubTurnEvent;
   subscribers: Set<TurnSubscriber>;
   settled: boolean;
@@ -208,6 +210,7 @@ export class ActiveTurnHub {
     if (!cleanId) return { aborted: false, roomId: null };
     const run = this.runsById.get(cleanId);
     if (run) {
+      run.abortReason = reason;
       if (!run.abortController.signal.aborted) {
         run.abortController.abort(new Error(reason));
       }
@@ -279,6 +282,16 @@ export class ActiveTurnHub {
     } else if (ev.type === "persona_initialized") {
       run.persona = ev.persona;
       run.room = ev.room;
+    } else if (ev.type === "llm_switched") {
+      run.model = ev.model;
+      if (ev.room) {
+        run.room = ev.room;
+      } else if (run.room) {
+        run.room = {
+          ...run.room,
+          preferredLlm: { mode: ev.mode, model: ev.model },
+        };
+      }
     } else if (ev.type === "step_upsert") {
       const idx = run.steps.findIndex((s) => s.id === ev.step.id);
       if (idx >= 0) {
@@ -443,6 +456,7 @@ export class ActiveTurnHub {
             status: "aborted",
             room: ev.room ?? run.room,
             partialSaved: ev.partialSaved,
+            ...(run.abortReason ? { abortReason: run.abortReason } : {}),
             timestamp: Date.now(),
           });
         } else if (ev.type === "review_aborted") {
@@ -640,6 +654,18 @@ export class ActiveTurnHub {
     const out: string[] = [];
     for (const [roomId, run] of this.runsByRoom.entries()) {
       if (run.status === "running") out.push(roomId);
+    }
+    return out;
+  }
+
+  listRecentlyFinishedRoomIds(): string[] {
+    const out: string[] = [];
+    for (const [roomId, run] of this.runsByRoom.entries()) {
+      if (run.status !== "running" && run.status !== "aborted") {
+        out.push(roomId);
+      } else if (run.status === "aborted" && run.terminalEvent?.type === "aborted" && run.terminalEvent.partialSaved) {
+        out.push(roomId);
+      }
     }
     return out;
   }

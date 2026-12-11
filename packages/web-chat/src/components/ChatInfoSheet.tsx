@@ -13,6 +13,7 @@ import {
   Plus,
   Search,
   Settings2,
+  Shield,
   Shuffle,
   Trash2,
   UserPlus,
@@ -43,6 +44,7 @@ export function ChatInfoSheet({
   onTriggerGroupReview,
   onOpenSquadBoard,
   onOpenScheduler,
+  onOpenRoomAuth,
   focusNameRequestSeq = 0,
 }: {
   open?: boolean;
@@ -73,6 +75,7 @@ export function ChatInfoSheet({
   onOpenSquadBoard?: () => void;
   /** Provided only when the removable `scheduler` UI plugin is enabled */
   onOpenScheduler?: () => void;
+  onOpenRoomAuth?: () => void;
 }) {
   const [subView, setSubView] = useState<InfoSubView>("overview");
   const [removingMode, setRemovingMode] = useState(false);
@@ -832,6 +835,33 @@ export function ChatInfoSheet({
                     <span>定时提醒与执行</span>
                   </span>
                   <ChevronRight className="h-4 w-4 text-slate-300" />
+                </button>
+              )}
+
+              {onOpenRoomAuth && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onOpenRoomAuth();
+                  }}
+                  className="flex w-full items-center justify-between px-4 py-3 text-left text-[13px] text-slate-800 transition hover:bg-slate-50"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Shield className="h-4 w-4 text-emerald-600" />
+                    <span>本聊天权限与目录</span>
+                  </span>
+                  <span className="flex items-center gap-1.5">
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600">
+                      {room.authState?.preset === "full-auto"
+                        ? "全自动"
+                        : room.authState?.preset === "workspace"
+                          ? "审批执行"
+                          : room.authState?.preset === "readonly"
+                            ? "只读观察"
+                            : "跟随默认"}
+                    </span>
+                    <ChevronRight className="h-4 w-4 text-slate-300" />
+                  </span>
                 </button>
               )}
             </div>

@@ -190,25 +190,25 @@ export function AboutSettingsPanel({
               className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-slate-800"
             >
               <Sparkles className="h-3 w-3" />
-              <span>{language === "en" ? "Open AI Setup Prompt" : "打开 AI 一键配对"}</span>
+              <span>{language === "en" ? "Open Model & Auto Setup" : "打开模型与自动体检"}</span>
             </button>
           )}
         </div>
         <ol className="mt-2.5 space-y-1.5 text-[11.5px] leading-relaxed text-slate-600">
           <li>
             {language === "en"
-              ? "1. Prerequisite: Have any desktop/CLI AI tool installed (Antigravity, Claude Code, Codex, OpenCode, WorkBuddy, Cursor, Doubao, Qwen, etc.)."
-              : "1. 前置条件：电脑上有任意一款外部 AI 工具（Antigravity / Claude Code / Codex / OpenCode / WorkBuddy / 豆包 / 千问等）。"}
+              ? "1. One-click auto setup: Open “Model & Context” and click “One-Click Auto Setup” at the top to detect local AI CLIs (Antigravity / Claude Code / Codex / OpenCode) and wire the 9Router → ZenGate → Ollama free fallback chain."
+              : "1. 一键自动体检：点右上角进入「模型与上下文」，点击顶部「一键自动体检」，自动识别本机已有 AI 工具并打通 9Router → ZenGate → Ollama 免费保底链。"}
           </li>
           <li>
             {language === "en"
-              ? "2. Zero-config pairing: Open “AI Setup Prompt”, pick your AI tool, copy the tailored prompt, and paste it to that AI — it pairs CLI/API or sets up the ZenGate free fallback automatically."
-              : "2. 粘贴提示词自动配对：点右上角「打开 AI 一键配对」，选你正在用的 AI，一键复制提示词粘给它，自动配通 CLI / API 或 ZenGate 保底通道与推荐 MCP 工具。"}
+              ? "2. Module-level setup: Expand any module card to run its install/login command or copy an AI setup prompt for your external AI tool."
+              : "2. 按需接单模块：也可展开任意模块卡，查看安装/登录命令，或一键复制代配提示词交给外部 AI 自动配通。"}
           </li>
           <li>
             {language === "en"
-              ? "3. Maintain via AI: Whenever you want to switch models, add MCP tools, or update Tedcub, simply copy a maintenance prompt for your external AI."
-              : "3. 后期零负担维护：换模型、装浏览器/桌面操控插件或升级内核，随时复制运维提示词交给外部 AI 完成。"}
+              ? "3. Maintain via AI: Use the quick-copy maintenance shortcuts at the bottom of “Model & Context” whenever you want an external AI to install MCP plugins or check updates."
+              : "3. 后期零负担维护：页面最底提供外部 AI 运维快捷复制，装 MCP 插件或检查更新随时复制交给外部 AI 完成。"}
           </li>
         </ol>
       </section>

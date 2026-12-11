@@ -2,6 +2,19 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { ZENGATE_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
+import {
+  isManagedServiceRunning,
+  recordManagedServicePid,
+  stopManagedService,
+  type ManagedServiceStopResult,
+} from "./service-lifecycle.js";
+
+const ZENGATE_EXCLUDED_MODELS = new Set([
+  "liquid/lfm-3-1.7b:free",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "recursive/flint-v1.1:free",
+]);
 
 export interface ZenGateModelInfo {
   id: string;
@@ -12,6 +25,7 @@ export interface ZenGateModelInfo {
 export interface ZenGateRuntimeInfo {
   detected: boolean;
   running: boolean;
+  managedByTedcub: boolean;
   baseUrl: string;
   apiKey: string;
   defaultModel: string;
@@ -60,12 +74,14 @@ async function isHealthOk(baseUrl: string): Promise<boolean> {
   }
 }
 
-export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
+export async function ensureZenGateRunning(options?: {
+  autoStart?: boolean;
+}): Promise<ZenGateRuntimeInfo> {
   const cfg = readZenConfig();
   const baseUrl = `http://127.0.0.1:${cfg.port}`;
   let running = await isHealthOk(baseUrl);
 
-  if (!running) {
+  if (!running && options?.autoStart !== false) {
     const bin = findZenBinary();
     if (bin) {
       const zenHome = getZenHome();
@@ -75,6 +91,9 @@ export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
         detached: true,
         stdio: ["ignore", logFd, logFd],
       });
+      if (child.pid) {
+        recordManagedServicePid("zengate", child.pid, cfg.port);
+      }
       child.unref();
       fs.closeSync(logFd);
 
@@ -89,7 +108,7 @@ export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
   }
 
   let models: ZenGateModelInfo[] = [];
-  let defaultModel = "deepseek-v4.1-flash-free";
+  let defaultModel = ZENGATE_FREE_MODELS_INTEL_ORDER[0];
 
   if (running && cfg.mainKey) {
     try {
@@ -120,7 +139,13 @@ export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
           data?: Array<{ id: string; context_window?: number }>;
         };
         const rawList = (json.data || []).filter(
-          (m) => !m.id.endsWith(" (light)") && !m.id.endsWith(" (deep)"),
+          (m) =>
+            !m.id.endsWith(" (light)") &&
+            !m.id.endsWith(" (deep)") &&
+            !ZENGATE_EXCLUDED_MODELS.has(m.id),
+        );
+        const intelRank = new Map(
+          ZENGATE_FREE_MODELS_INTEL_ORDER.map((id, idx) => [id, idx] as const),
         );
         models = rawList
           .map((m) => ({
@@ -128,22 +153,19 @@ export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
             contextWindow: m.context_window || 200000,
             state: stateMap.get(m.id) || "ready",
           }))
-          .filter((m) => !["unavailable", "throttled", "region-blocked"].includes(m.state));
+          .filter((m) => !["unavailable", "throttled", "region-blocked"].includes(m.state))
+          .sort((a, b) => {
+            const ra = intelRank.get(a.id) ?? 999;
+            const rb = intelRank.get(b.id) ?? 999;
+            if (ra !== rb) return ra - rb;
+            return a.id.localeCompare(b.id);
+          });
 
-        // Prefer fast, tool-capable models verified low TTFT over slow overthinking pools
-        const fastOrder = [
-          "mimo-v2.6-flash-free",
-          "deepseek-v4.1-flash-free",
-          "nemotron-3.5-lightning-free",
-          "nemotron-3.5-super-vl-free",
-          "nvidia/nemotron-3.5-lightning:free",
-          "nvidia/nemotron-3.5-super-vl:free",
-          "liquid/lfm-3-1.7b:free",
-          "recursive/flint-v1.1:free",
-        ];
-        const fastHit = fastOrder.find((id) => models.some((m) => m.id === id));
-        if (fastHit) {
-          defaultModel = fastHit;
+        const topHit = ZENGATE_FREE_MODELS_INTEL_ORDER.find((id) =>
+          models.some((m) => m.id === id),
+        );
+        if (topHit) {
+          defaultModel = topHit;
         } else if (models.length > 0 && !models.some((m) => m.id === defaultModel)) {
           defaultModel = models[0].id;
         }
@@ -156,9 +178,16 @@ export async function ensureZenGateRunning(): Promise<ZenGateRuntimeInfo> {
   return {
     detected: cfg.exists || running,
     running,
+    managedByTedcub: running && isManagedServiceRunning("zengate"),
     baseUrl,
     apiKey: cfg.mainKey,
     defaultModel,
     models,
   };
+}
+
+export async function stopZenGateService(): Promise<ManagedServiceStopResult> {
+  const cfg = readZenConfig();
+  const baseUrl = `http://127.0.0.1:${cfg.port}`;
+  return stopManagedService("zengate", () => isHealthOk(baseUrl));
 }

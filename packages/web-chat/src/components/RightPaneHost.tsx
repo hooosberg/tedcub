@@ -15,6 +15,7 @@ import {
   Plus,
   Puzzle,
   SlidersHorizontal,
+  Smartphone,
   Sparkles,
   X,
 } from "lucide-react";
@@ -45,6 +46,9 @@ function inferIcon(targetPath?: string, pluginId?: string) {
   }
   if (pluginId === "scheduler") {
     return <AlarmClock className="h-3.5 w-3.5 shrink-0 text-amber-600" />;
+  }
+  if (pluginId === "ios-simulator") {
+    return <Smartphone className="h-3.5 w-3.5 shrink-0 text-sky-600" />;
   }
   if (pluginId && pluginId !== "artifact-preview") {
     return <Puzzle className="h-3.5 w-3.5 shrink-0 text-indigo-500" />;
@@ -96,7 +100,7 @@ export const RightPaneHost = React.memo(function RightPaneHost({
   expanded = false,
   hibernateHeavyContent = false,
   revealSeq = 0,
-  headerRightOffsetPx = 0,
+  headerRightOffset = 0,
   headerRightAnimate = false,
   onSelectTab,
   onCloseTab,
@@ -118,8 +122,8 @@ export const RightPaneHost = React.memo(function RightPaneHost({
   hibernateHeavyContent?: boolean;
   /** Incremented by external launchers to dismiss Workspace home overlay and reveal the target tab */
   revealSeq?: number;
-  /** Counter-translation (px) keeping top-right controls pinned during pure-GPU fullscreen slide */
-  headerRightOffsetPx?: number;
+  /** Counter-translation keeping top-right controls pinned during pure-GPU fullscreen slide */
+  headerRightOffset?: string | number;
   headerRightAnimate?: boolean;
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
@@ -315,8 +319,17 @@ export const RightPaneHost = React.memo(function RightPaneHost({
         {/* Right: Expand / Restore + Top-Right Sidebar Toggle (counter-translates during GPU fullscreen slide) */}
         <div
           style={
-            headerRightOffsetPx !== 0 || headerRightAnimate
-              ? { transform: `translate3d(${headerRightOffsetPx}px, 0, 0)` }
+            (headerRightOffset !== 0 &&
+              headerRightOffset !== "0" &&
+              headerRightOffset !== "0px") ||
+            headerRightAnimate
+              ? {
+                  transform: `translate3d(${
+                    typeof headerRightOffset === "number"
+                      ? `${headerRightOffset}px`
+                      : headerRightOffset
+                  }, 0, 0)`,
+                }
               : undefined
           }
           className={`tedcub-pane-header-pin relative z-20 flex h-[52px] shrink-0 items-center gap-1 ${

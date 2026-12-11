@@ -10,7 +10,23 @@ import type {
   PendingApprovalRequest,
   PermissionCheckInput,
   PermissionProfilePreset,
+  ToolCapability,
 } from "./types.js";
+
+export interface RoomAuthResolution {
+  policy: HarnessAuthPolicy;
+  sessionGrants?: Iterable<string>;
+}
+
+export type RoomAuthResolver = (roomId: string) => RoomAuthResolution | null | undefined;
+
+export type RoomAuthGrantHandler = (params: {
+  roomId: string;
+  decision: "allow_session" | "allow_always";
+  grantKey: string;
+  capability: ToolCapability;
+  targetPaths: string[];
+}) => void;
 
 interface PendingEntry {
   request: PendingApprovalRequest;
@@ -40,6 +56,10 @@ export interface HarnessAuthManagerOptions {
   /** Runtime read-only directories (e.g. bundled skills) auto-allowed for read without persisting into writable allowedDirectories. */
   readOnlyAllowedDirectories?: string[];
   approvalTimeoutMs?: number;
+  /** Optional per-room effective policy & persisted grant resolver (Layer 2A/2C hook). */
+  resolveRoomAuth?: RoomAuthResolver;
+  /** Optional persistence hook when user clicks allow_session / allow_always inside a specific room. */
+  onRoomAuthGrant?: RoomAuthGrantHandler;
 }
 
 /**
@@ -57,6 +77,8 @@ export class HarnessAuthManager {
   private readonly pending = new Map<string, PendingEntry>();
   private readonly auditLog: AuthAuditEntry[] = [];
   private readonly listeners = new Set<AuthEventListener>();
+  private resolveRoomAuth?: RoomAuthResolver;
+  private onRoomAuthGrant?: RoomAuthGrantHandler;
 
   constructor(opts: HarnessAuthManagerOptions) {
     this.policyFilePath = path.join(opts.dataDir, "permissions.json");
@@ -64,7 +86,17 @@ export class HarnessAuthManager {
     this.readOnlyAllowedDirectories = Array.from(
       new Set((opts.readOnlyAllowedDirectories || []).map((d) => d.trim()).filter(Boolean)),
     );
+    this.resolveRoomAuth = opts.resolveRoomAuth;
+    this.onRoomAuthGrant = opts.onRoomAuthGrant;
     this.policy = this.loadOrInitPolicy(opts.defaultAllowedDirectories || []);
+  }
+
+  setRoomAuthHooks(hooks: {
+    resolveRoomAuth?: RoomAuthResolver;
+    onRoomAuthGrant?: RoomAuthGrantHandler;
+  }): void {
+    this.resolveRoomAuth = hooks.resolveRoomAuth;
+    this.onRoomAuthGrant = hooks.onRoomAuthGrant;
   }
 
   private loadOrInitPolicy(defaultAllowedDirs: string[]): HarnessAuthPolicy {
@@ -72,7 +104,7 @@ export class HarnessAuthManager {
       if (fs.existsSync(this.policyFilePath)) {
         const raw = fs.readFileSync(this.policyFilePath, "utf-8");
         const parsed = JSON.parse(raw) as Partial<HarnessAuthPolicy>;
-        const base = createPresetPolicy(parsed.preset || "workspace", defaultAllowedDirs);
+        const base = createPresetPolicy(parsed.preset || "readonly", defaultAllowedDirs);
         return {
           ...base,
           ...parsed,
@@ -94,7 +126,8 @@ export class HarnessAuthManager {
     } catch {
       // Fall through to clean default policy
     }
-    const fresh = createPresetPolicy("workspace", defaultAllowedDirs);
+    // Fresh installs always start in the safest read-only baseline; users opt-in to write/full-auto.
+    const fresh = createPresetPolicy("readonly", defaultAllowedDirs);
     this.savePolicy(fresh);
     return fresh;
   }
@@ -127,6 +160,16 @@ export class HarnessAuthManager {
 
   getPolicy(): HarnessAuthPolicy {
     return structuredClone(this.policy);
+  }
+
+  getEffectivePolicy(roomId?: string): HarnessAuthPolicy {
+    if (roomId && this.resolveRoomAuth) {
+      const resolved = this.resolveRoomAuth(roomId);
+      if (resolved?.policy) {
+        return structuredClone(resolved.policy);
+      }
+    }
+    return this.getPolicy();
   }
 
   applyPreset(preset: PermissionProfilePreset): HarnessAuthPolicy {
@@ -225,8 +268,9 @@ export class HarnessAuthManager {
     return cancelled;
   }
 
-  getAuditLog(limit = 30): AuthAuditEntry[] {
-    return this.auditLog.slice(-limit).reverse();
+  getAuditLog(limit = 30, roomId?: string): AuthAuditEntry[] {
+    const filtered = roomId ? this.auditLog.filter((a) => a.roomId === roomId) : this.auditLog;
+    return filtered.slice(-limit).reverse();
   }
 
   private recordAudit(
@@ -258,7 +302,8 @@ export class HarnessAuthManager {
     entry.cleanupAbort?.();
     this.pending.delete(requestId);
 
-    const roomKey = entry.request.roomId || "__global__";
+    const roomId = entry.request.roomId;
+    const roomKey = roomId || "__global__";
     if (decision === "allow_session") {
       let set = this.sessionGrants.get(roomKey);
       if (!set) {
@@ -266,8 +311,25 @@ export class HarnessAuthManager {
         this.sessionGrants.set(roomKey, set);
       }
       set.add(entry.grantKey);
+      if (roomId && this.onRoomAuthGrant) {
+        this.onRoomAuthGrant({
+          roomId,
+          decision: "allow_session",
+          grantKey: entry.grantKey,
+          capability: entry.request.capability,
+          targetPaths: entry.targetPaths,
+        });
+      }
     } else if (decision === "allow_always") {
-      if (entry.request.capability === "external_directory" && entry.targetPaths.length > 0) {
+      if (roomId && this.onRoomAuthGrant) {
+        this.onRoomAuthGrant({
+          roomId,
+          decision: "allow_always",
+          grantKey: entry.grantKey,
+          capability: entry.request.capability,
+          targetPaths: entry.targetPaths,
+        });
+      } else if (entry.request.capability === "external_directory" && entry.targetPaths.length > 0) {
         for (const tp of entry.targetPaths) {
           this.addAllowedDirectory(tp);
         }
@@ -293,9 +355,16 @@ export class HarnessAuthManager {
     },
   ): Promise<AuthorizationResult> {
     const roomKey = input.roomId || "__global__";
-    const grants = this.sessionGrants.get(roomKey);
+    const roomResolved = input.roomId ? this.resolveRoomAuth?.(input.roomId) : undefined;
+    const effectivePolicy = roomResolved?.policy ?? this.policy;
+    const grants = new Set<string>(this.sessionGrants.get(roomKey) || []);
+    if (roomResolved?.sessionGrants) {
+      for (const g of roomResolved.sessionGrants) {
+        grants.add(g);
+      }
+    }
     const evaluated = evaluatePolicy(
-      this.policy,
+      effectivePolicy,
       input,
       grants,
       this.readOnlyAllowedDirectories,

@@ -520,7 +520,10 @@ async function runLlmSynthesis(
   }
 
   const useLive =
-    (llmConfig.mode === "zengate" || llmConfig.mode === "openai-compatible") &&
+    (llmConfig.mode === "ninerouter" ||
+      llmConfig.mode === "zengate" ||
+      llmConfig.mode === "ollama" ||
+      llmConfig.mode === "openai-compatible") &&
     Boolean(llmConfig.baseUrl) &&
     Boolean(llmConfig.apiKey);
   if (!useLive) return null;

@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Coffee,
   Copy,
   FileText,
   Folder,
@@ -33,8 +34,10 @@ import {
   type ExecutionStep,
   type GroupOriginContext,
   type HealthInfo,
+  type LlmProviderMode,
   type InteractivePromptPayload,
   type PendingApprovalRequest,
+  type PermissionProfilePreset,
   type Persona,
   type SopHubSnapshot,
   type VirtualRoom,
@@ -159,8 +162,11 @@ interface ChatStageProps {
     selectedRemovals?: SquadRemoveSpec[],
   ) => Promise<void>;
   onOpenArtifact?: (path: string, label?: string) => void;
-  onSelectModel?: (modelId: string) => Promise<void> | void;
+  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
   onOpenModelSettings?: () => void;
+  onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
+  onOpenAuthSettings?: () => void;
+  onTogglePreventSleep?: (roomId: string, nextValue: boolean) => Promise<void> | void;
   onNotice?: (message: string) => void;
 }
 
@@ -1029,9 +1035,25 @@ export function ChatStage({
   onOpenArtifact,
   onSelectModel,
   onOpenModelSettings,
+  onSelectAuthPreset,
+  onOpenAuthSettings,
+  onTogglePreventSleep,
   onNotice,
 }: ChatStageProps) {
   const isGroup = room.kind === "group" || room.personas.length > 1;
+  const preventSleepEnabled = Boolean(room.preventSleep);
+  const isRoomProcessRunning = useMemo(() => {
+    if (sending || reviewRunning) return true;
+    if (runningRoomIds.includes(room.id)) return true;
+    if (room.kind === "group") {
+      const runningSet = new Set(runningRoomIds);
+      if (allRooms.some((r) => r.parentGroupId === room.id && runningSet.has(r.id))) {
+        return true;
+      }
+    }
+    return false;
+  }, [allRooms, reviewRunning, room.id, room.kind, runningRoomIds, sending]);
+  const isPreventSleepLive = preventSleepEnabled && isRoomProcessRunning;
   const activePersona: Persona | null =
     room.personas.find((p) => p.id === room.activePersonaId) || room.personas[0] || null;
   const isViewingHistoricalSegment = Boolean(
@@ -1828,8 +1850,63 @@ export function ChatStage({
           </div>
         </div>
 
-        {!artifactDrawerOpen && onToggleArtifactDrawer && (
-          <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1.5" data-no-drag="true">
+          {onTogglePreventSleep && (
+            <button
+              type="button"
+              role="switch"
+              aria-checked={preventSleepEnabled}
+              aria-label={isPreventSleepLive ? t("chat.preventSleepActive") : t("chat.preventSleep")}
+              title={
+                isPreventSleepLive
+                  ? t("chat.preventSleepTipActive")
+                  : preventSleepEnabled
+                    ? t("chat.preventSleepTipIdle")
+                    : t("chat.preventSleepTipOff")
+              }
+              data-no-drag="true"
+              onClick={() => void onTogglePreventSleep(room.id, !preventSleepEnabled)}
+              className={`group inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-2 text-[11.5px] font-medium transition ${
+                isPreventSleepLive
+                  ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/80 hover:bg-emerald-100/70"
+                  : preventSleepEnabled
+                    ? "bg-blue-50 text-blue-700 ring-1 ring-blue-200 hover:bg-blue-100"
+                    : "text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+              }`}
+            >
+              <Coffee
+                className={`h-3.5 w-3.5 shrink-0 ${
+                  isPreventSleepLive
+                    ? "animate-pulse text-emerald-600"
+                    : preventSleepEnabled
+                      ? "text-blue-600"
+                      : "text-slate-400 group-hover:text-slate-600"
+                }`}
+                strokeWidth={2}
+              />
+              <span className="hidden whitespace-nowrap sm:inline">
+                {isPreventSleepLive ? t("chat.preventSleepActive") : t("chat.preventSleep")}
+              </span>
+              <span
+                aria-hidden="true"
+                className={`relative inline-flex h-[16px] w-[28px] shrink-0 items-center rounded-full transition-colors ${
+                  isPreventSleepLive
+                    ? "bg-emerald-500"
+                    : preventSleepEnabled
+                      ? "bg-blue-500"
+                      : "bg-slate-200/95 ring-1 ring-inset ring-slate-300/70"
+                }`}
+              >
+                <span
+                  className={`inline-block h-[12px] w-[12px] rounded-full bg-white shadow-sm transition-transform ${
+                    preventSleepEnabled ? "translate-x-[14px]" : "translate-x-[2px]"
+                  }`}
+                />
+              </span>
+            </button>
+          )}
+
+          {!artifactDrawerOpen && onToggleArtifactDrawer && (
             <button
               type="button"
               onClick={onToggleArtifactDrawer}
@@ -1840,8 +1917,8 @@ export function ChatStage({
             >
               <PanelRight className="h-[15px] w-[15px]" />
             </button>
-          </div>
-        )}
+          )}
+        </div>
       </header>
 
       {/* Historical Segment Bookmark Banner (only shown when inspecting an older segment) */}
@@ -2115,6 +2192,8 @@ export function ChatStage({
               runningRoomIds={runningRoomIds}
               hub={hub}
               health={health}
+              roomPreferredLlm={room.preferredLlm}
+              roomAuthState={room.authState}
               enableMentions={enableMentions}
               placeholder={
                 sending || reviewRunning
@@ -2131,6 +2210,8 @@ export function ChatStage({
               onStop={onStop}
               onSelectModel={onSelectModel}
               onOpenModelSettings={onOpenModelSettings}
+              onSelectAuthPreset={onSelectAuthPreset}
+              onOpenAuthSettings={onOpenAuthSettings}
               onOpenArtifact={onOpenArtifact}
               onNotice={onNotice}
               inputRefExternal={composerRef}

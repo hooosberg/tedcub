@@ -5,12 +5,16 @@ import {
   AtSign,
   Check,
   ChevronDown,
+  Download,
   FileText,
   Folder,
   Image as ImageIcon,
   Loader2,
   Plus,
   Settings2,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Upload,
   X,
@@ -19,7 +23,11 @@ import {
   api,
   type ChatAttachment,
   type HealthInfo,
+  type LlmProviderMode,
+  type PermissionProfilePreset,
   type Persona,
+  type ProviderModulePublicState,
+  type RoomAuthState,
   type SopHubSnapshot,
   type VirtualRoom,
 } from "../api";
@@ -38,64 +46,147 @@ const MAX_TEXTAREA_HEIGHT_PX = 180;
 function formatBytes(size: number): string {
   if (size < 1024) return `${size}B`;
   if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)}KB`;
-  return `${(size / (1024 * 1024)).toFixed(1)}MB`;
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)}MB`;
+  return `${(size / (1024 * 1024 * 1024)).toFixed(2)}GB`;
 }
 
-function getProviderShortLabel(
+function getProviderShortLabelForMode(
+  mode: LlmProviderMode | string | undefined,
   health: HealthInfo | null | undefined,
   isZh: boolean,
 ): string {
-  if (!health) return isZh ? "模型" : "Model";
-  const matched = health.providers?.find((p) => p.id === health.llm.mode);
-  if (matched) return (isZh ? matched.shortNameZh || matched.shortName : matched.shortName);
-  switch (health.llm.mode) {
+  switch (mode) {
     case "gemini-cli":
-      return "Antigravity CLI";
+      return "Antigravity";
     case "claude-cli":
-      return "Claude Code CLI";
+      return "Claude";
     case "codex-cli":
-      return "Codex CLI";
+      return "Codex";
     case "opencode-cli":
-      return "OpenCode CLI";
+      return "OpenCode";
+    case "ninerouter":
+      return "9Router";
     case "zengate":
       return "ZenGate";
+    case "ollama":
+      return "Ollama";
     case "openai-compatible":
       return isZh ? "独立 API" : "Custom API";
-    default:
+    case "demo":
       return isZh ? "离线演示" : "Demo";
+    default: {
+      const matched = health?.providers?.find((p) => p.id === mode);
+      if (matched) return isZh ? matched.shortNameZh || matched.shortName : matched.shortName;
+      return isZh ? "模型" : "Model";
+    }
   }
 }
 
-function getAvailableModelsForActiveProvider(health: HealthInfo | null | undefined): string[] {
+function getAvailableModelsForMode(
+  mode: LlmProviderMode,
+  health: HealthInfo | null | undefined,
+  activeModelForMode?: string,
+): string[] {
   if (!health) return [];
-  const current = health.llm.model?.trim();
+  const mod = health.modules?.find((m) => m.id === mode);
   let list: string[] = [];
-  if (health.llm.mode === "gemini-cli") {
+  if (mod && mod.models.length > 0) {
+    list = mod.models;
+  } else if (mode === "gemini-cli") {
     list = health.llm.geminiCliModels || [
+      "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-low",
+      "gemini-4-neon-xhigh",
       "gemini-4-neon-high",
+      "gemini-4-neon-medium",
+      "gemini-4-neon-low",
       "gemini-4-carbon-high",
+      "gemini-4-carbon-medium",
+      "gemini-4-carbon-low",
+      "gemini-pro-orchestrator",
+      "gemini-pro-orchestrator-neon",
+      "gemini-pro-orchestrator-argon",
+      "claude-opus-5-5-high",
+      "claude-opus-5-5-medium",
+      "claude-opus-5-5-low",
+      "claude-sonnet-5-5-high",
+      "claude-sonnet-5-5-medium",
+      "claude-sonnet-5-5-low",
     ];
-  } else if (
-    health.llm.mode === "claude-cli" ||
-    health.llm.mode === "codex-cli" ||
-    health.llm.mode === "opencode-cli"
-  ) {
-    const matched = health.providers?.find((p) => p.id === health.llm.mode);
-    list = matched?.presetModels || (current ? [current] : []);
-  } else if (health.llm.mode === "zengate") {
-    list = (health.llm.availableModels || []).map((m) => m.id);
-  } else if (health.llm.mode === "openai-compatible") {
-    list = current ? [current] : [];
+  } else if (mode === "claude-cli" || mode === "codex-cli" || mode === "opencode-cli") {
+    const matched = health.providers?.find((p) => p.id === mode);
+    list = matched?.presetModels || [];
+  } else if (mode === "ollama") {
+    list =
+      health.llm.mode === "ollama"
+        ? (health.llm.availableModels || []).map((m) => m.id)
+        : [];
+  } else if (mode === "ninerouter" || mode === "zengate") {
+    const liveList =
+      health.llm.mode === mode ? (health.llm.availableModels || []).map((m) => m.id) : [];
+    if (liveList.length > 0) {
+      list = liveList;
+    } else {
+      const matched = health.providers?.find((p) => p.id === mode);
+      list = matched?.presetModels || [];
+    }
+  } else if (mode === "openai-compatible") {
+    list = health.llm.mode === "openai-compatible" && health.llm.model ? [health.llm.model] : [];
   } else {
     list = ["demo-local"];
   }
   const unique = new Set<string>(list.filter(Boolean));
-  if (current) unique.add(current);
+  if (activeModelForMode) unique.add(activeModelForMode);
   return Array.from(unique);
 }
+
+const AUTH_PRESET_OPTIONS: Array<{
+  id: PermissionProfilePreset;
+  shortZh: string;
+  shortEn: string;
+  titleZh: string;
+  titleEn: string;
+  badgeZh?: string;
+  badgeEn?: string;
+  descZh: string;
+  descEn: string;
+}> = [
+  {
+    id: "readonly",
+    shortZh: "只读观察",
+    shortEn: "Read-Only",
+    titleZh: "只读观察",
+    titleEn: "Read-Only",
+    badgeZh: "默认",
+    badgeEn: "Default",
+    descZh: "只读分析，禁止改文件，终端与扩展工具逐次确认",
+    descEn: "Read & analyze only; blocks edits, asks before shell or external tools",
+  },
+  {
+    id: "workspace",
+    shortZh: "审批执行",
+    shortEn: "Ask to Act",
+    titleZh: "审批执行",
+    titleEn: "Ask to Act",
+    badgeZh: "平衡",
+    badgeEn: "Balanced",
+    descZh: "读取与安全查询自动放行，修改文件与执行命令前弹窗确认",
+    descEn: "Safe reads auto-allow; edits & commands prompt for approval",
+  },
+  {
+    id: "full-auto",
+    shortZh: "全自动",
+    shortEn: "Full Auto",
+    titleZh: "全自动",
+    titleEn: "Full Auto",
+    badgeZh: "免打扰",
+    badgeEn: "Hands-Free",
+    descZh: "非高危操作免弹窗执行，仍硬拦截敏感路径与破坏性命令",
+    descEn: "Auto-runs non-destructive actions; keeps sensitive guards",
+  },
+];
 
 export function ChatComposer({
   value,
@@ -111,6 +202,9 @@ export function ChatComposer({
   rooms = [],
   runningRoomIds = [],
   health = null,
+  roomPreferredLlm = null,
+  roomAuthState = null,
+  draftAuthPreset = null,
   pluginRegistry = defaultComposerPluginRegistry,
   enableMentions = true,
   autoFocus = false,
@@ -121,6 +215,8 @@ export function ChatComposer({
   onStop,
   onSelectModel,
   onOpenModelSettings,
+  onSelectAuthPreset,
+  onOpenAuthSettings,
   onOpenArtifact,
   onNotice,
   inputRefExternal,
@@ -139,6 +235,9 @@ export function ChatComposer({
   runningRoomIds?: string[];
   hub?: SopHubSnapshot | null;
   health?: HealthInfo | null;
+  roomPreferredLlm?: { mode: string; model: string } | null;
+  roomAuthState?: RoomAuthState | null;
+  draftAuthPreset?: PermissionProfilePreset | null;
   pluginRegistry?: ComposerPluginRegistry;
   enableMentions?: boolean;
   autoFocus?: boolean;
@@ -150,8 +249,10 @@ export function ChatComposer({
   ) => void;
   onSubmit: () => void;
   onStop?: () => void;
-  onSelectModel?: (modelId: string) => Promise<void> | void;
+  onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
   onOpenModelSettings?: () => void;
+  onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
+  onOpenAuthSettings?: () => void;
   onOpenArtifact?: (path: string, label?: string) => void;
   onNotice?: (message: string) => void;
   inputRefExternal?: React.RefObject<HTMLTextAreaElement | null>;
@@ -167,6 +268,25 @@ export function ChatComposer({
   const [activeSuggestionIdx, setActiveSuggestionIdx] = useState<number>(0);
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const [authPickerOpen, setAuthPickerOpen] = useState(false);
+  const [switchingAuth, setSwitchingAuth] = useState(false);
+  const [pickerModuleId, setPickerModuleId] = useState<LlmProviderMode | null>(null);
+  const [ollamaPullState, setOllamaPullState] = useState<{
+    model: string;
+    status: string;
+    percent: number;
+    completedBytes?: number;
+    totalBytes?: number;
+    error?: string;
+  } | null>(null);
+  const [ollamaCustomModel, setOllamaCustomModel] = useState("");
+  const ollamaPullAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      ollamaPullAbortRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (autoFocus) {
@@ -202,18 +322,83 @@ export function ChatComposer({
   }, [enableMentions, activeCaret, value, pluginRegistry, isGroup, currentRoomId, groupMembers, rooms, runningRoomIds]);
 
   const suggestions = activeTrigger?.suggestions ?? [];
-  const availableModels = useMemo(() => getAvailableModelsForActiveProvider(health), [health]);
   const isZh = language === "zh-CN";
   const resolvedPlaceholder =
     placeholder ||
     (isZh
       ? "输入消息，可拖入文件、粘贴图片或 @ 搭档接入摘要…"
       : "Message Tedcub, drop files, paste images, or @ mention a partner…");
+
+  const enabledModules = useMemo<ProviderModulePublicState[]>(() => {
+    const list = (health?.modules || []).filter((m) => m.enabled);
+    if (list.length > 0) return list;
+    return [];
+  }, [health?.modules]);
+
+  const effectiveMode: LlmProviderMode = useMemo(() => {
+    if (!health) return "demo";
+    const prefMode = roomPreferredLlm?.mode as LlmProviderMode | undefined;
+    if (prefMode) {
+      const prefEnabled = enabledModules.some((m) => m.id === prefMode);
+      if (prefEnabled || prefMode === health.llm.mode) {
+        return prefMode;
+      }
+    }
+    return health.llm.mode;
+  }, [health, roomPreferredLlm?.mode, enabledModules]);
+
+  const activeModelId = useMemo(() => {
+    if (!health) return "demo-local";
+    if (roomPreferredLlm?.mode === effectiveMode && roomPreferredLlm.model?.trim()) {
+      return roomPreferredLlm.model.trim();
+    }
+    if (health.llm.mode === effectiveMode && health.llm.model?.trim()) {
+      return health.llm.model.trim();
+    }
+    const mod = enabledModules.find((m) => m.id === effectiveMode);
+    return mod?.defaultModel || health.llm.model || "demo-local";
+  }, [health, roomPreferredLlm, effectiveMode, enabledModules]);
+
   const providerShortLabel = useMemo(
-    () => getProviderShortLabel(health, isZh),
-    [health, isZh],
+    () => getProviderShortLabelForMode(effectiveMode, health, isZh),
+    [effectiveMode, health, isZh],
   );
-  const activeModelId = health?.llm.model || "demo-local";
+
+  // Synchronize picker tab to current room's active module whenever opened
+  useEffect(() => {
+    if (!modelPickerOpen) return;
+    if (enabledModules.some((m) => m.id === effectiveMode)) {
+      setPickerModuleId(effectiveMode);
+    } else if (enabledModules.length > 0) {
+      setPickerModuleId(enabledModules[0].id as LlmProviderMode);
+    } else {
+      setPickerModuleId(effectiveMode);
+    }
+  }, [modelPickerOpen, effectiveMode, enabledModules]);
+
+  const viewingModuleId: LlmProviderMode = pickerModuleId || effectiveMode;
+  const viewingModuleModels = useMemo(
+    () =>
+      getAvailableModelsForMode(
+        viewingModuleId,
+        health,
+        viewingModuleId === effectiveMode ? activeModelId : undefined,
+      ),
+    [viewingModuleId, health, effectiveMode, activeModelId],
+  );
+  const viewingModuleShortLabel = useMemo(
+    () => getProviderShortLabelForMode(viewingModuleId, health, isZh),
+    [viewingModuleId, health, isZh],
+  );
+  const viewingModuleState = useMemo(
+    () => enabledModules.find((m) => m.id === viewingModuleId) || null,
+    [enabledModules, viewingModuleId],
+  );
+  const effectiveModuleState = useMemo(
+    () => enabledModules.find((m) => m.id === effectiveMode) || null,
+    [enabledModules, effectiveMode],
+  );
+  const hasMultipleModules = enabledModules.length >= 2;
 
   useEffect(() => {
     setActiveSuggestionIdx(0);
@@ -362,15 +547,106 @@ export function ChatComposer({
     }
   };
 
-  const handlePickModel = async (nextModel: string) => {
+  const handlePickModel = async (nextModel: string, nextMode: LlmProviderMode) => {
     setModelPickerOpen(false);
-    if (!onSelectModel || nextModel === activeModelId) return;
+    if (!onSelectModel || (nextModel === activeModelId && nextMode === effectiveMode)) return;
     setSwitchingModel(true);
     try {
-      await onSelectModel(nextModel);
+      await onSelectModel(nextModel, nextMode);
     } finally {
       setSwitchingModel(false);
     }
+  };
+
+  const defaultAuthPreset: PermissionProfilePreset =
+    health?.auth?.defaultPreset || health?.auth?.preset || "readonly";
+  const currentAuthPreset: PermissionProfilePreset = currentRoomId
+    ? roomAuthState?.preset || defaultAuthPreset
+    : draftAuthPreset || defaultAuthPreset;
+  const currentAuthMeta =
+    AUTH_PRESET_OPTIONS.find((item) => item.id === currentAuthPreset) || AUTH_PRESET_OPTIONS[0];
+  const roomCustomRuleCount = currentRoomId
+    ? Object.keys(roomAuthState?.capabilities || {}).length +
+      (roomAuthState?.allowedDirectories?.length || 0) +
+      (roomAuthState?.sessionGrants?.length || 0)
+    : 0;
+
+  const handlePickAuthPreset = async (nextPreset: PermissionProfilePreset) => {
+    setAuthPickerOpen(false);
+    if (!onSelectAuthPreset || nextPreset === currentAuthPreset) return;
+    setSwitchingAuth(true);
+    try {
+      await onSelectAuthPreset(nextPreset);
+    } finally {
+      setSwitchingAuth(false);
+    }
+  };
+
+  const handleStartOllamaPull = async (rawName: string) => {
+    const modelName = rawName.trim();
+    if (!modelName) return;
+    ollamaPullAbortRef.current?.abort();
+    const controller = new AbortController();
+    ollamaPullAbortRef.current = controller;
+    setOllamaPullState({
+      model: modelName,
+      status: isZh ? "正在连接 Ollama 仓库…" : "Connecting to Ollama registry…",
+      percent: 1,
+    });
+    let finishedModel: string | null = null;
+    try {
+      await api.pullOllamaModelStream(
+        { model: modelName, autoSelect: true },
+        {
+          onProgress: (ev) => {
+            setOllamaPullState({
+              model: ev.model,
+              status: ev.status,
+              percent: ev.percent,
+              completedBytes: ev.completedBytes,
+              totalBytes: ev.totalBytes,
+            });
+          },
+          onDone: (ev) => {
+            finishedModel = ev.model;
+          },
+          onError: (msg) => {
+            setOllamaPullState((prev) => ({
+              model: prev?.model || modelName,
+              status: isZh ? "下载失败" : "Download failed",
+              percent: prev?.percent || 0,
+              error: msg,
+            }));
+          },
+        },
+        controller.signal,
+      );
+      if (!controller.signal.aborted && finishedModel) {
+        setOllamaPullState(null);
+        setOllamaCustomModel("");
+        await onSelectModel?.(finishedModel, "ollama");
+        onNotice?.(
+          isZh
+            ? `本地模型 ${finishedModel} 下载完成，已自动切换并设为就绪。`
+            : `Local model ${finishedModel} downloaded and selected.`,
+        );
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        setOllamaPullState({
+          model: modelName,
+          status: isZh ? "下载中断" : "Download interrupted",
+          percent: 0,
+          error: (err as Error)?.message || (isZh ? "下载失败" : "Download failed"),
+        });
+      }
+    }
+  };
+
+  const handleCancelOllamaPull = () => {
+    ollamaPullAbortRef.current?.abort();
+    ollamaPullAbortRef.current = null;
+    setOllamaPullState(null);
   };
 
   const hasDraftInput = Boolean(value.trim()) || attachments.length > 0;
@@ -677,7 +953,7 @@ export function ChatComposer({
               )}
             </button>
 
-            {/* Inline Model Picker for Active Provider */}
+            {/* Inline Modular Model Picker (Top: Enabled Modules -> Bottom: Models) */}
             {health && (
               <Popover.Root open={modelPickerOpen} onOpenChange={setModelPickerOpen}>
                 <Popover.Trigger asChild>
@@ -686,19 +962,26 @@ export function ChatComposer({
                     disabled={switchingModel}
                     title={
                       isZh
-                        ? `当前接口：${providerShortLabel} · 点击切换模型`
-                        : `Provider: ${providerShortLabel} · Click to switch model`
+                        ? `当前模块：${providerShortLabel} · 模型：${activeModelId} · 点击随时切换`
+                        : `Module: ${providerShortLabel} · Model: ${activeModelId} · Click to switch`
                     }
-                    className="inline-flex h-8 min-w-0 max-w-full items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                    className="inline-flex h-8 min-w-0 max-w-[230px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
                     {switchingModel ? (
                       <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
                     ) : (
                       <span
                         className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                          health.llm.mode === "demo" ? "bg-amber-400" : "bg-emerald-500"
+                          effectiveMode === "demo" || (effectiveModuleState && !effectiveModuleState.available)
+                            ? "bg-amber-400"
+                            : "bg-emerald-500"
                         }`}
                       />
+                    )}
+                    {hasMultipleModules && (
+                      <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold text-slate-600">
+                        {providerShortLabel}
+                      </span>
                     )}
                     <span className="truncate">{activeModelId}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
@@ -710,36 +993,234 @@ export function ChatComposer({
                     side="top"
                     align="start"
                     sideOffset={8}
-                    className="z-50 w-64 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
+                    className="z-50 w-72 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
                   >
-                    <div className="mb-1 flex items-center justify-between border-b border-slate-100 px-2.5 py-1.5">
-                      <span className="font-medium text-slate-500">{providerShortLabel}</span>
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                        {isZh
-                          ? `${availableModels.length} 个可用`
-                          : `${availableModels.length} available`}
-                      </span>
-                    </div>
+                    {/* Top: Enabled Module Switcher (shown cleanly when >= 2 modules enabled) */}
+                    {hasMultipleModules ? (
+                      <div className="mb-1.5 border-b border-slate-100 pb-1.5">
+                        <div className="flex flex-wrap gap-1 px-1 pt-0.5">
+                          {enabledModules.map((mod) => {
+                            const modId = mod.id as LlmProviderMode;
+                            const isViewing = modId === viewingModuleId;
+                            const isCurrentActive = modId === effectiveMode;
+                            const shortName = getProviderShortLabelForMode(modId, health, isZh);
+                            return (
+                              <button
+                                key={mod.id}
+                                type="button"
+                                onClick={() => setPickerModuleId(modId)}
+                                className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                                  isViewing
+                                    ? "bg-slate-900 text-white shadow-2xs"
+                                    : "bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
+                                }`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${
+                                    isCurrentActive
+                                      ? "bg-emerald-400"
+                                      : mod.available
+                                        ? isViewing
+                                          ? "bg-white/60"
+                                          : "bg-slate-400/70"
+                                        : "bg-amber-400"
+                                  }`}
+                                />
+                                <span>{shortName}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between px-2 text-[10.5px] text-slate-400">
+                          <span>
+                            {viewingModuleId === "ninerouter" || viewingModuleId === "zengate"
+                              ? isZh
+                                ? "免费模型 · 按智商优先"
+                                : "Free models · IQ ranked"
+                              : viewingModuleId === "ollama"
+                                ? isZh
+                                  ? "本机离线模型 · 最保底"
+                                  : "Local offline · fallback"
+                                : viewingModuleShortLabel}
+                          </span>
+                          <span>
+                            {isZh
+                              ? `${viewingModuleModels.length} 个可用`
+                              : `${viewingModuleModels.length} available`}
+                          </span>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="mb-1 flex items-center justify-between border-b border-slate-100 px-2.5 py-1.5">
+                        <span className="font-medium text-slate-500">
+                          {viewingModuleShortLabel}
+                        </span>
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                          {isZh
+                            ? `${viewingModuleModels.length} 个可用`
+                            : `${viewingModuleModels.length} available`}
+                        </span>
+                      </div>
+                    )}
 
-                    <div className="max-h-56 space-y-0.5 overflow-y-auto">
-                      {availableModels.map((m) => {
-                        const selected = m === activeModelId;
+                    {/* Bottom: Model List for Selected Module */}
+                    {viewingModuleState && !viewingModuleState.available && (
+                      <div className="mb-1.5 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-800">
+                        {isZh
+                          ? "该模块当前未就绪，发送消息时将自动切换保底通道代答。"
+                          : "Module unavailable right now; sending will auto-route via fallback."}
+                      </div>
+                    )}
+                    {/* Pinned Live Ollama Download Progress Card (always visible without scrolling) */}
+                    {viewingModuleId === "ollama" && ollamaPullState && (
+                      <div
+                        className={`mb-1.5 rounded-xl border px-2.5 py-2 ${
+                          ollamaPullState.error
+                            ? "border-rose-200 bg-rose-50/80 text-rose-800"
+                            : "border-sky-200 bg-sky-50/80 text-sky-900"
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5 font-mono text-[11px] font-semibold">
+                            {!ollamaPullState.error && (
+                              <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />
+                            )}
+                            <span className="truncate">{ollamaPullState.model}</span>
+                          </div>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            {!ollamaPullState.error && (
+                              <span className="font-mono text-[10.5px] font-semibold text-sky-700">
+                                {ollamaPullState.percent}%
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              onClick={handleCancelOllamaPull}
+                              className="rounded px-1.5 py-0.5 text-[10px] font-medium text-slate-500 hover:bg-white/80 hover:text-slate-900"
+                            >
+                              {ollamaPullState.error
+                                ? isZh
+                                  ? "关闭"
+                                  : "Dismiss"
+                                : isZh
+                                  ? "取消"
+                                  : "Cancel"}
+                            </button>
+                          </div>
+                        </div>
+                        {!ollamaPullState.error ? (
+                          <>
+                            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-sky-100">
+                              <div
+                                className="h-full rounded-full bg-sky-500 transition-all duration-200"
+                                style={{ width: `${Math.max(4, ollamaPullState.percent)}%` }}
+                              />
+                            </div>
+                            <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-sky-700/90">
+                              <span className="truncate">{ollamaPullState.status}</span>
+                              {ollamaPullState.totalBytes ? (
+                                <span className="shrink-0 font-mono">
+                                  {formatBytes(ollamaPullState.completedBytes || 0)} /{" "}
+                                  {formatBytes(ollamaPullState.totalBytes)}
+                                </span>
+                              ) : null}
+                            </div>
+                          </>
+                        ) : (
+                          <div className="mt-1 text-[10.5px] leading-snug">
+                            {ollamaPullState.error}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    <div className="max-h-60 space-y-0.5 overflow-y-auto">
+                      {viewingModuleModels.map((m) => {
+                        const selected = viewingModuleId === effectiveMode && m === activeModelId;
+                        const isOllamaCloud =
+                          viewingModuleId === "ollama" && m.toLowerCase().endsWith(":cloud");
                         return (
                           <button
-                            key={m}
+                            key={`${viewingModuleId}:${m}`}
                             type="button"
-                            onClick={() => void handlePickModel(m)}
+                            onClick={() => void handlePickModel(m, viewingModuleId)}
                             className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-left transition ${
                               selected
                                 ? "bg-slate-100 font-medium text-slate-900"
                                 : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
                             }`}
                           >
-                            <span className="truncate font-mono text-[11.5px]">{m}</span>
-                            {selected && <Check className="h-3.5 w-3.5 shrink-0 text-slate-900" />}
+                            <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">
+                              {m}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              {viewingModuleId === "ollama" && (
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                    isOllamaCloud
+                                      ? "bg-sky-50 text-sky-700"
+                                      : "bg-emerald-50 text-emerald-700"
+                                  }`}
+                                >
+                                  {isOllamaCloud
+                                    ? isZh
+                                      ? "云端免费"
+                                      : "Cloud"
+                                    : isZh
+                                      ? "本地"
+                                      : "Local"}
+                                </span>
+                              )}
+                              {selected && <Check className="h-3.5 w-3.5 shrink-0 text-slate-900" />}
+                            </span>
                           </button>
                         );
                       })}
+
+                      {/* Ollama Thin Bridge: empty hint + single-row native `ollama pull` */}
+                      {viewingModuleId === "ollama" && (
+                        <>
+                          {viewingModuleModels.length === 0 && (
+                            <div className="px-2.5 py-2 text-[11px] text-slate-400">
+                              {isZh
+                                ? "本机 Ollama 暂无已拉取模型，可在下方直接拉取。"
+                                : "No models in Ollama yet — pull a tag below."}
+                            </div>
+                          )}
+
+                          <div className="mt-1.5 border-t border-slate-100 px-1 pt-1.5">
+                            <div className="flex items-center gap-1">
+                              <input
+                                type="text"
+                                value={ollamaCustomModel}
+                                onChange={(e) => setOllamaCustomModel(e.target.value)}
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    void handleStartOllamaPull(ollamaCustomModel);
+                                  }
+                                }}
+                                disabled={Boolean(ollamaPullState && !ollamaPullState.error)}
+                                placeholder={
+                                  isZh ? "ollama pull 模型名，如 qwen3:8b" : "ollama pull tag, e.g. qwen3:8b"
+                                }
+                                className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1 font-mono text-[10.5px] text-slate-700 outline-none focus:border-sky-400 focus:bg-white"
+                              />
+                              <button
+                                type="button"
+                                disabled={
+                                  !ollamaCustomModel.trim() ||
+                                  Boolean(ollamaPullState && !ollamaPullState.error)
+                                }
+                                onClick={() => void handleStartOllamaPull(ollamaCustomModel)}
+                                className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-900 px-2 py-1 text-[10.5px] font-medium text-white hover:bg-slate-800 disabled:opacity-40"
+                              >
+                                <Download className="h-3 w-3" />
+                                <span>{isZh ? "拉取" : "Pull"}</span>
+                              </button>
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
 
                     {onOpenModelSettings && (
@@ -755,7 +1236,7 @@ export function ChatComposer({
                         >
                           <Settings2 className="h-3.5 w-3.5" />
                           <span>
-                            {isZh ? "切换接口或配置上下文…" : "Switch provider or context…"}
+                            {isZh ? "管理模型模块与上下文…" : "Manage modules & context…"}
                           </span>
                         </button>
                       </>
@@ -763,6 +1244,178 @@ export function ChatComposer({
                   </Popover.Content>
                 </Popover.Portal>
               </Popover.Root>
+            )}
+
+            {/* Inline 3-Level Permission Preset Switcher */}
+            {health?.auth && onSelectAuthPreset && (
+              <Popover.Root open={authPickerOpen} onOpenChange={setAuthPickerOpen}>
+                <Popover.Trigger asChild>
+                  <button
+                    type="button"
+                    disabled={switchingAuth}
+                    title={
+                      isZh
+                        ? `当前权限：${currentAuthMeta.titleZh}（${currentAuthMeta.descZh}）· 点击切换`
+                        : `Permission: ${currentAuthMeta.titleEn} (${currentAuthMeta.descEn}) · Click to switch`
+                    }
+                    className={`inline-flex h-8 shrink-0 items-center gap-1 rounded-full px-2.5 text-[12px] font-medium transition disabled:opacity-50 ${
+                      currentAuthPreset === "full-auto"
+                        ? "bg-amber-50/90 text-amber-700 hover:bg-amber-100/80"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                    }`}
+                  >
+                    {switchingAuth ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : currentAuthPreset === "full-auto" ? (
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    ) : currentAuthPreset === "workspace" ? (
+                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-600" />
+                    ) : (
+                      <Shield className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+                    )}
+                    <span className="whitespace-nowrap">
+                      {isZh ? currentAuthMeta.shortZh : currentAuthMeta.shortEn}
+                    </span>
+                    <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
+                  </button>
+                </Popover.Trigger>
+
+                <Popover.Portal>
+                  <Popover.Content
+                    side="top"
+                    align="start"
+                    sideOffset={8}
+                    className="z-50 w-72 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
+                  >
+                    <div className="mb-1 flex items-center justify-between border-b border-slate-100 px-2.5 py-1.5">
+                      <span className="font-medium text-slate-600">
+                        {isZh ? "操作权限档位" : "Permission Level"}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                        {currentRoomId
+                          ? isZh
+                            ? "仅本聊天生效"
+                            : "This chat"
+                          : isZh
+                            ? "本聊天初始"
+                            : "New chat"}
+                      </span>
+                    </div>
+
+                    <div className="space-y-0.5">
+                      {AUTH_PRESET_OPTIONS.map((opt) => {
+                        const selected = opt.id === currentAuthPreset;
+                        const isDefaultPreset = opt.id === defaultAuthPreset;
+                        const badgeText = isDefaultPreset
+                          ? isZh
+                            ? "默认"
+                            : "Default"
+                          : isZh
+                            ? opt.badgeZh === "默认"
+                              ? undefined
+                              : opt.badgeZh
+                            : opt.badgeEn === "Default"
+                              ? undefined
+                              : opt.badgeEn;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => void handlePickAuthPreset(opt.id)}
+                            className={`flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left transition ${
+                              selected
+                                ? "bg-slate-100 text-slate-900"
+                                : "text-slate-600 hover:bg-slate-50 hover:text-slate-900"
+                            }`}
+                          >
+                            <span className="mt-0.5 shrink-0">
+                              {opt.id === "full-auto" ? (
+                                <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />
+                              ) : opt.id === "workspace" ? (
+                                <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
+                              ) : (
+                                <Shield className="h-3.5 w-3.5 text-slate-500" />
+                              )}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[11.5px] font-medium">
+                                  {isZh ? opt.titleZh : opt.titleEn}
+                                </span>
+                                {badgeText && (
+                                  <span className="rounded bg-slate-200/70 px-1.5 py-0.5 text-[9.5px] font-medium text-slate-600">
+                                    {badgeText}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="mt-0.5 text-[10.5px] leading-snug text-slate-400">
+                                {isZh ? opt.descZh : opt.descEn}
+                              </div>
+                            </div>
+                            {selected && (
+                              <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-900" />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {currentRoomId && (
+                      <div className="mx-1.5 mt-1 rounded-lg bg-slate-50 px-2 py-1 text-[10px] text-slate-500">
+                        {roomCustomRuleCount > 0
+                          ? isZh
+                            ? `已记忆 ${roomCustomRuleCount} 项本聊天规则 · 状态联动${roomAuthState?.autoBindFocusDir === false ? "关闭" : "开启"}`
+                            : `${roomCustomRuleCount} chat rule(s) saved · State link ${roomAuthState?.autoBindFocusDir === false ? "off" : "on"}`
+                          : isZh
+                            ? `状态联动${roomAuthState?.autoBindFocusDir === false ? "关闭" : "开启"}：自动跟随本聊天聚焦目录`
+                            : `State-linked: auto-follows this chat's focused folder`}
+                      </div>
+                    )}
+
+                    {onOpenAuthSettings && (
+                      <>
+                        <div className="my-1 border-t border-slate-100" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAuthPickerOpen(false);
+                            onOpenAuthSettings();
+                          }}
+                          className="flex w-full items-center gap-2 rounded-xl px-2.5 py-1.5 text-left text-[11.5px] text-slate-500 transition hover:bg-slate-100 hover:text-slate-900"
+                        >
+                          <Settings2 className="h-3.5 w-3.5" />
+                          <span>
+                            {currentRoomId
+                              ? isZh
+                                ? "本聊天权限细则与目录…"
+                                : "Chat permissions & folders…"
+                              : isZh
+                                ? "修改新建对话默认权限…"
+                                : "Change default for new chats…"}
+                          </span>
+                        </button>
+                      </>
+                    )}
+                  </Popover.Content>
+                </Popover.Portal>
+              </Popover.Root>
+            )}
+
+            {/* Background Ollama download mini status pill when popover is closed */}
+            {ollamaPullState && !ollamaPullState.error && !modelPickerOpen && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPickerModuleId("ollama");
+                  setModelPickerOpen(true);
+                }}
+                title={isZh ? "点击查看 Ollama 本地模型下载进度" : "View Ollama model download progress"}
+                className="inline-flex max-w-[168px] items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-700 transition hover:bg-sky-100"
+              >
+                <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-600" />
+                <span className="truncate font-mono">{ollamaPullState.model}</span>
+                <span className="shrink-0 font-mono text-[10px]">{ollamaPullState.percent}%</span>
+              </button>
             )}
           </div>
 

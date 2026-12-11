@@ -25,6 +25,10 @@ import type {
   RewindMode,
   RewindResult,
   RolloverEvent,
+  RoomAuthAction,
+  RoomAuthCapability,
+  RoomAuthPreset,
+  RoomAuthState,
   RoomSquadState,
   ScheduledTask,
   ScheduledTaskKind,
@@ -63,7 +67,10 @@ import type {
   PendingApprovalRequest,
   PermissionProfilePreset,
 } from "@chat-sop/harness-auth";
-import type { ProviderPluginDescriptor } from "@chat-sop/provider-plugins";
+import type {
+  ProviderModulePublicState,
+  ProviderPluginDescriptor,
+} from "@chat-sop/provider-plugins";
 
 export {
   ALL_PERSONA_AVATARS,
@@ -94,6 +101,10 @@ export type {
   RewindMode,
   RewindResult,
   RolloverEvent,
+  RoomAuthAction,
+  RoomAuthCapability,
+  RoomAuthPreset,
+  RoomAuthState,
   RoomSquadState,
   ScheduledTask,
   ScheduledTaskKind,
@@ -172,11 +183,12 @@ export type {
   HarnessAuthPolicy,
   PendingApprovalRequest,
   PermissionProfilePreset,
+  ProviderModulePublicState,
   ProviderPluginDescriptor,
 };
 
 export interface DetectedCliRuntime {
-  id: "gemini-cli" | "claude-cli" | "codex-cli" | "opencode-cli" | "zengate";
+  id: "gemini-cli" | "claude-cli" | "codex-cli" | "opencode-cli" | "ninerouter" | "zengate" | "ollama";
   binary: string;
   installed: boolean;
   resolvedPath: string | null;
@@ -187,9 +199,25 @@ export type LlmProviderMode =
   | "claude-cli"
   | "codex-cli"
   | "opencode-cli"
+  | "ninerouter"
   | "zengate"
+  | "ollama"
   | "openai-compatible"
   | "demo";
+
+export interface FallbackPolicyStatus {
+  configuredModuleId: LlmProviderMode | null;
+  effectiveModuleId: LlmProviderMode | null;
+  effectiveModel: string | null;
+  effectiveReason:
+    | "configured"
+    | "last_working"
+    | "free_gateway"
+    | "available_module"
+    | "local_ollama"
+    | "none";
+  lastWorking: { mode: LlmProviderMode; model: string; updatedAt: string } | null;
+}
 
 export interface HealthInfo {
   ok: boolean;
@@ -206,14 +234,19 @@ export interface HealthInfo {
     baseUrl: string;
     model: string;
     hasApiKey: boolean;
+    nineRouterRunning?: boolean;
     zenGateRunning: boolean;
+    ollamaRunning?: boolean;
     availableModels: ZenGateModelInfo[];
     geminiCliModels?: string[];
+    fallback?: FallbackPolicyStatus;
   };
+  modules?: ProviderModulePublicState[];
   providers?: Array<ProviderPluginDescriptor & { active: boolean }>;
   detectedClis?: DetectedCliRuntime[];
   auth?: {
     preset: PermissionProfilePreset;
+    defaultPreset?: PermissionProfilePreset;
     sandboxMode: string;
     approvalPolicy: string;
     allowedDirectoriesCount: number;
@@ -229,6 +262,23 @@ export interface HealthInfo {
     mountsCount: number;
     runsCount: number;
   };
+}
+
+export interface RoomAuthSnapshot {
+  roomId: string;
+  authState: RoomAuthState;
+  effectivePolicy: HarnessAuthPolicy;
+  focusedDirs: string[];
+  inheritedFromGroupId?: string;
+  sessionGrants: string[];
+}
+
+export interface RoomAuthResponse {
+  room?: VirtualRoom;
+  snapshot: RoomAuthSnapshot;
+  pending: PendingApprovalRequest[];
+  audit: AuthAuditEntry[];
+  platform?: string;
 }
 
 export interface SegmentResponse {
@@ -305,6 +355,19 @@ export interface GlobalMessageSearchResult {
   groups: GlobalMessageSearchRoomGroup[];
 }
 
+export interface LlmSwitchedEvent {
+  type: "llm_switched";
+  roomId: string;
+  mode: LlmProviderMode;
+  model: string;
+  previousMode: LlmProviderMode;
+  previousModel: string;
+  reason: "fallback";
+  room?: VirtualRoom;
+  llm?: HealthInfo["llm"];
+  modules?: ProviderModulePublicState[];
+}
+
 export interface StreamHandlers {
   onRunStarted?: (ev: {
     runId: string;
@@ -314,6 +377,7 @@ export interface StreamHandlers {
   onRoomCreated?: (room: VirtualRoom) => void;
   onSpeakerResolved?: (persona: Persona, room: VirtualRoom) => void;
   onPersonaInitialized?: (persona: Persona, room: VirtualRoom) => void;
+  onLlmSwitched?: (ev: LlmSwitchedEvent) => void;
   onStatus?: (text: string) => void;
   onStepUpsert?: (step: ExecutionStep) => void;
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
@@ -473,15 +537,49 @@ export interface SchedulerTriggeredEvent {
   triggeredAt: string;
 }
 
+export interface PluginOpenPaneEvent {
+  type: "plugin_open_pane";
+  pluginId: string;
+  reason?: string;
+  ts: number;
+}
+
+export interface IosSimulatorPluginStatus {
+  id: "ios-simulator";
+  platformSupported: boolean;
+  xcodeAvailable: boolean;
+  repoUrl: string;
+  installDir: string;
+  installed: boolean;
+  helpersBuilt: boolean;
+  enabled: boolean;
+  autoShutdownOnTabClose: boolean;
+  running: boolean;
+  port: number | null;
+  pid: number | null;
+  installing: boolean;
+  installStage: string;
+  installError: string | null;
+  commitSha: string | null;
+  installedAt: string | null;
+}
+
 export interface GlobalTurnEventsHandlers {
-  onSnapshot?: (payload: { runningRoomIds: string[]; statuses: ActiveTurnStatusItem[] }) => void;
+  onSnapshot?: (payload: {
+    runningRoomIds: string[];
+    recentlyFinishedRoomIds?: string[];
+    statuses: ActiveTurnStatusItem[];
+  }) => void;
   onStatus?: (ev: RoomTurnStatusEvent) => void;
   onSchedulerUpdated?: () => void;
   onSchedulerTriggered?: (ev: SchedulerTriggeredEvent) => void;
+  onPluginOpenPane?: (ev: PluginOpenPaneEvent) => void;
+  onRoomUpdated?: (room: VirtualRoom) => void;
 }
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    cache: "no-store",
     headers: { "Content-Type": "application/json" },
     ...init,
   });
@@ -606,6 +704,8 @@ async function consumeSseStream(
         handlers.onSpeakerResolved?.(ev.persona, ev.room);
       } else if (ev.type === "persona_initialized" && ev.persona && ev.room) {
         handlers.onPersonaInitialized?.(ev.persona, ev.room);
+      } else if (ev.type === "llm_switched" && ev.mode && ev.model) {
+        handlers.onLlmSwitched?.(ev as LlmSwitchedEvent);
       } else if (ev.type === "status") handlers.onStatus?.(ev.text);
       else if (ev.type === "step_upsert" && ev.step) handlers.onStepUpsert?.(ev.step);
       else if (ev.type === "plan_update" && Array.isArray(ev.steps)) {
@@ -774,6 +874,7 @@ export const api = {
       goal?: string;
       pinned?: boolean;
       archived?: boolean;
+      preventSleep?: boolean;
       sharedBrief?: string;
       latestTopicSummary?: string;
       primaryPersonaId?: string;
@@ -1032,6 +1133,7 @@ export const api = {
       locale?: "en" | "zh-CN";
       runId?: string;
       disabledContextPlugins?: string[];
+      authPreset?: PermissionProfilePreset;
     },
   ) =>
     consumeSseStream(
@@ -1042,6 +1144,7 @@ export const api = {
         locale: options?.locale,
         runId: options?.runId,
         disabledContextPlugins: options?.disabledContextPlugins,
+        authPreset: options?.authPreset,
       },
       handlers,
       options?.signal,
@@ -1100,9 +1203,11 @@ export const api = {
     ),
 
   listActiveTurns: () =>
-    jsonFetch<{ runningRoomIds: string[]; statuses?: ActiveTurnStatusItem[] }>(
-      "/api/rooms/active-turns",
-    ),
+    jsonFetch<{
+      runningRoomIds: string[];
+      recentlyFinishedRoomIds?: string[];
+      statuses?: ActiveTurnStatusItem[];
+    }>("/api/rooms/active-turns"),
 
   subscribeGlobalTurnEvents: (handlers: GlobalTurnEventsHandlers): (() => void) => {
     if (typeof EventSource === "undefined") {
@@ -1113,10 +1218,14 @@ export const api = {
       try {
         const data = JSON.parse(e.data) as {
           runningRoomIds?: string[];
+          recentlyFinishedRoomIds?: string[];
           statuses?: ActiveTurnStatusItem[];
         };
         handlers.onSnapshot?.({
           runningRoomIds: Array.isArray(data.runningRoomIds) ? data.runningRoomIds : [],
+          recentlyFinishedRoomIds: Array.isArray(data.recentlyFinishedRoomIds)
+            ? data.recentlyFinishedRoomIds
+            : [],
           statuses: Array.isArray(data.statuses) ? data.statuses : [],
         });
       } catch {
@@ -1146,15 +1255,39 @@ export const api = {
         // Ignore malformed frame
       }
     };
+    const onPluginOpenPane = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as PluginOpenPaneEvent;
+        if (data && data.pluginId) {
+          handlers.onPluginOpenPane?.(data);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    const onRoomUpdated = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as { room?: VirtualRoom };
+        if (data?.room?.id) {
+          handlers.onRoomUpdated?.(data.room);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
     es.addEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
     es.addEventListener("turn_status", onTurnStatus as EventListener);
     es.addEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
     es.addEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
+    es.addEventListener("plugin_open_pane", onPluginOpenPane as EventListener);
+    es.addEventListener("room_updated", onRoomUpdated as EventListener);
     return () => {
       es.removeEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
       es.removeEventListener("turn_status", onTurnStatus as EventListener);
       es.removeEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
       es.removeEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
+      es.removeEventListener("plugin_open_pane", onPluginOpenPane as EventListener);
+      es.removeEventListener("room_updated", onRoomUpdated as EventListener);
       es.close();
     };
   },
@@ -1432,14 +1565,107 @@ export const api = {
     baseUrl?: string;
     apiKey?: string;
     model?: string;
+    roomId?: string;
   }) =>
     jsonFetch<{
+      ok?: boolean;
+      applied?: boolean;
+      warning?: string | null;
       llm: HealthInfo["llm"];
+      modules?: ProviderModulePublicState[];
       providers?: HealthInfo["providers"];
       detectedClis?: DetectedCliRuntime[];
+      room?: VirtualRoom;
     }>("/api/config/llm", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  updateProviderModule: (
+    id: LlmProviderMode,
+    payload: {
+      enabled?: boolean;
+      defaultModel?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      models?: string[];
+    },
+  ) =>
+    jsonFetch<{
+      ok: boolean;
+      applied: boolean;
+      warning: string | null;
+      notice?: string | null;
+      serviceAction?: "started" | "stopped_managed" | "already_stopped" | "external_kept" | null;
+      autoActivatedFallback?: LlmProviderMode | null;
+      module: ProviderModulePublicState | null;
+      llm: HealthInfo["llm"];
+      modules: ProviderModulePublicState[];
+      providers?: HealthInfo["providers"];
+      detectedClis?: DetectedCliRuntime[];
+    }>(`/api/config/llm/modules/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+
+  pullOllamaModelStream: async (
+    payload: { model: string; autoSelect?: boolean; activateAsDefault?: boolean },
+    handlers: {
+      onProgress?: (ev: {
+        model: string;
+        status: string;
+        percent: number;
+        completedBytes?: number;
+        totalBytes?: number;
+      }) => void;
+      onDone?: (ev: {
+        model: string;
+        llm: HealthInfo["llm"];
+        modules: ProviderModulePublicState[];
+      }) => void | Promise<void>;
+      onError?: (message: string) => void;
+    },
+    signal?: AbortSignal,
+  ) => {
+    await consumeRawSseStream(
+      "/api/ollama/pull",
+      payload,
+      async (ev) => {
+        if (ev.type === "progress") {
+          handlers.onProgress?.({
+            model: String(ev.model || payload.model),
+            status: String(ev.status || ""),
+            percent: Number(ev.percent) || 0,
+            completedBytes: typeof ev.completedBytes === "number" ? ev.completedBytes : undefined,
+            totalBytes: typeof ev.totalBytes === "number" ? ev.totalBytes : undefined,
+          });
+        } else if (ev.type === "done") {
+          await handlers.onDone?.({
+            model: String(ev.model || payload.model),
+            llm: ev.llm,
+            modules: Array.isArray(ev.modules) ? ev.modules : [],
+          });
+        } else if (ev.type === "error") {
+          handlers.onError?.(String(ev.message || "Ollama pull failed"));
+        }
+      },
+      signal,
+    );
+  },
+
+  setFallbackModule: (moduleId: LlmProviderMode | null) =>
+    jsonFetch<{
+      ok: boolean;
+      applied: boolean;
+      warning: string | null;
+      fallback: FallbackPolicyStatus;
+      llm: HealthInfo["llm"];
+      modules: ProviderModulePublicState[];
+      providers?: HealthInfo["providers"];
+      detectedClis?: DetectedCliRuntime[];
+    }>("/api/config/llm/fallback", {
+      method: "PUT",
+      body: JSON.stringify({ moduleId }),
     }),
 
   updateContextConfig: (payload: Partial<ContextStrategyConfig>) =>
@@ -1489,6 +1715,45 @@ export const api = {
       body: JSON.stringify({ path: dirPath }),
     }),
 
+  getRoomAuth: (roomId: string) =>
+    jsonFetch<RoomAuthResponse>(`/api/rooms/${encodeURIComponent(roomId)}/auth`),
+
+  updateRoomAuth: (
+    roomId: string,
+    patch: {
+      preset?: RoomAuthPreset;
+      capabilities?: Partial<Record<RoomAuthCapability, RoomAuthAction | null>>;
+      allowedDirectories?: string[];
+      addDirectory?: string;
+      removeDirectory?: string;
+      autoBindFocusDir?: boolean;
+      clearSessionGrants?: boolean;
+      reset?: boolean;
+    },
+  ) =>
+    jsonFetch<RoomAuthResponse>(`/api/rooms/${encodeURIComponent(roomId)}/auth`, {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+
+  addRoomAuthDirectory: (roomId: string, dirPath: string) =>
+    jsonFetch<{ room: VirtualRoom; snapshot: RoomAuthSnapshot }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/auth/directories`,
+      {
+        method: "POST",
+        body: JSON.stringify({ path: dirPath }),
+      },
+    ),
+
+  removeRoomAuthDirectory: (roomId: string, dirPath: string) =>
+    jsonFetch<{ room: VirtualRoom; snapshot: RoomAuthSnapshot }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/auth/directories`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ path: dirPath }),
+      },
+    ),
+
   listPendingApprovals: (roomId?: string) =>
     jsonFetch<{ pending: PendingApprovalRequest[] }>(
       `/api/auth/pending${roomId ? `?roomId=${encodeURIComponent(roomId)}` : ""}`,
@@ -1501,6 +1766,8 @@ export const api = {
       decision: ApprovalDecision;
       policy: HarnessAuthPolicy;
       pending: PendingApprovalRequest[];
+      room?: VirtualRoom;
+      roomAuth?: RoomAuthSnapshot;
     }>(`/api/auth/pending/${encodeURIComponent(requestId)}/resolve`, {
       method: "POST",
       body: JSON.stringify({ decision }),
@@ -1585,5 +1852,145 @@ export const api = {
   deleteSchedule: (id: string) =>
     jsonFetch<{ ok: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
       method: "DELETE",
+    }),
+
+  runAutoBootstrapStream: (
+    options: {
+      allowAutoInstall?: boolean;
+      preserveActiveMode?: boolean;
+      lang?: "zh" | "en";
+    },
+    handlers: {
+      onProgress?: (ev: { percent: number; stage: string; message: string }) => void;
+      onLog?: (ev: {
+        level: "cmd" | "info" | "ok" | "warn" | "error";
+        tag: string;
+        text: string;
+        ts: number;
+      }) => void;
+      onNode?: (ev: {
+        nodeId: "cli" | "ninerouter" | "zengate" | "ollama";
+        status: "pending" | "checking" | "installing" | "ready" | "skipped" | "error";
+        detail: string;
+        modelsCount?: number;
+      }) => void;
+      onDone?: (summary: {
+        ready: boolean;
+        activeMode: LlmProviderMode;
+        activeModel: string;
+        enabledModules: LlmProviderMode[];
+        detectedClis: Array<{ id: LlmProviderMode; label: string; version?: string }>;
+        freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama">;
+        fallbackModule: LlmProviderMode | null;
+        installedNineRouterNow: boolean;
+        durationMs: number;
+      }) => void;
+      onSnapshot?: (ev: Record<string, any>) => void | Promise<void>;
+      onError?: (message: string) => void;
+    },
+    signal?: AbortSignal,
+  ) =>
+    consumeRawSseStream(
+      "/api/setup/auto-bootstrap",
+      options,
+      async (ev) => {
+        if (ev.type === "progress") {
+          handlers.onProgress?.({
+            percent: Number(ev.percent) || 0,
+            stage: String(ev.stage || ""),
+            message: String(ev.message || ""),
+          });
+        } else if (ev.type === "log") {
+          handlers.onLog?.({
+            level: (ev.level || "info") as "cmd" | "info" | "ok" | "warn" | "error",
+            tag: String(ev.tag || "INFO"),
+            text: String(ev.text || ""),
+            ts: Number(ev.ts) || Date.now(),
+          });
+        } else if (ev.type === "node") {
+          handlers.onNode?.({
+            nodeId: ev.nodeId,
+            status: ev.status,
+            detail: String(ev.detail || ""),
+            modelsCount: typeof ev.modelsCount === "number" ? ev.modelsCount : undefined,
+          });
+        } else if (ev.type === "done" && ev.summary) {
+          handlers.onDone?.(ev.summary);
+        } else if (ev.type === "snapshot") {
+          await handlers.onSnapshot?.(ev);
+        } else if (ev.type === "error") {
+          handlers.onError?.(String(ev.message || "自动配置失败"));
+        }
+      },
+      signal,
+    ),
+
+  getIosSimulatorStatus: (probe = false) =>
+    jsonFetch<{ ok: boolean; status: IosSimulatorPluginStatus }>(
+      `/api/plugins/ios-simulator/status${probe ? "?probe=1" : ""}`,
+    ),
+
+  installIosSimulatorPlugin: (opts?: {
+    repoUrl?: string;
+    enableAfter?: boolean;
+    updateIfExists?: boolean;
+  }) =>
+    jsonFetch<{ ok: boolean; status: IosSimulatorPluginStatus; error?: string }>(
+      "/api/plugins/ios-simulator/install",
+      {
+        method: "POST",
+        body: JSON.stringify(opts || {}),
+      },
+    ),
+
+  toggleIosSimulatorPlugin: (patch: {
+    enabled?: boolean;
+    autoShutdownOnTabClose?: boolean;
+  }) =>
+    jsonFetch<{ ok: boolean; status: IosSimulatorPluginStatus; error?: string }>(
+      "/api/plugins/ios-simulator/toggle",
+      {
+        method: "POST",
+        body: JSON.stringify(patch),
+      },
+    ),
+
+  uninstallIosSimulatorPlugin: () =>
+    jsonFetch<{ ok: boolean; status: IosSimulatorPluginStatus }>(
+      "/api/plugins/ios-simulator/uninstall",
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
+
+  startIosSimulatorPlugin: () =>
+    jsonFetch<{
+      ok: boolean;
+      port?: number;
+      pid?: number;
+      status: IosSimulatorPluginStatus;
+      error?: string;
+    }>("/api/plugins/ios-simulator/start", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  sleepIosSimulatorPlugin: () =>
+    jsonFetch<{ ok: boolean }>("/api/plugins/ios-simulator/sleep", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+
+  notifyIosSimulatorTabClosed: () =>
+    jsonFetch<{
+      ok: boolean;
+      vmShutdown: boolean;
+      skippedExternalLease: boolean;
+      serverStopped: boolean;
+      status: IosSimulatorPluginStatus;
+    }>("/api/plugins/ios-simulator/tab-closed", {
+      method: "POST",
+      body: JSON.stringify({}),
     }),
 };

@@ -1137,6 +1137,7 @@ html[data-theme="dark"] .tedcub-rail-divider {
 /* ONE Unified Floating Rounded White Card wrapping Left List + Center Stage + Right Reader */
 /* Uses true inner `border` (box-sizing: border-box) so left/top/right/bottom 1px borders are NEVER clipped */
 .tedcub-unified-card {
+  container-type: inline-size;
   border-radius: var(--tc-card-radius);
   background-color: #ffffff;
   border: 1px solid rgba(15, 23, 42, 0.09);
@@ -1632,14 +1633,6 @@ html[data-theme="dark"] .tedcub-prompt-primary:disabled {
   will-change: transform;
 }
 
-.tedcub-pane-layer--elevated {
-  box-shadow: -8px 0 24px rgba(15, 23, 42, 0.08);
-}
-
-html[data-theme="dark"] .tedcub-pane-layer--elevated {
-  box-shadow: -10px 0 28px rgba(0, 0, 0, 0.42);
-}
-
 .tedcub-pane-layer--offscreen {
   pointer-events: none;
   user-select: none;
@@ -1796,13 +1789,7 @@ html[data-theme="dark"] .tedcub-sound-slider::-webkit-slider-thumb {
 
 @media (prefers-reduced-motion: reduce) {
   :root {
-    --tc-duration-pane: 1ms;
     --tc-duration-modal: 1ms;
-  }
-  .tedcub-pane-layer--animating,
-  .tedcub-pane-header-pin--animating {
-    transition-duration: 1ms;
-    will-change: auto;
   }
   .tedcub-dialog-overlay[data-state="open"],
   .tedcub-dialog-content[data-state="open"] {

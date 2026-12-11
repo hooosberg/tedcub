@@ -3,16 +3,20 @@ import * as Dialog from "@radix-ui/react-dialog";
 import {
   Blocks,
   Cpu,
-  Layers,
+  Download,
+  ExternalLink,
+  Loader2,
   Puzzle,
   RefreshCw,
   Search,
   Server,
+  Smartphone,
   Sparkles,
+  Trash2,
   Wrench,
   X,
 } from "lucide-react";
-import { api, type PiCapabilitiesSnapshot } from "../api";
+import { api, type IosSimulatorPluginStatus, type PiCapabilitiesSnapshot } from "../api";
 import { useAppPreferences } from "../preferences";
 import {
   BUILTIN_UI_PLUGINS,
@@ -28,6 +32,8 @@ export function PluginsDialog({
   embedded = false,
   activeTab: controlledTab,
   onTabChange,
+  onIosSimulatorStatusChange,
+  onOpenIosSimulatorTab,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -36,6 +42,8 @@ export function PluginsDialog({
   embedded?: boolean;
   activeTab?: "ui" | "pi";
   onTabChange?: (tab: "ui" | "pi") => void;
+  onIosSimulatorStatusChange?: (status: IosSimulatorPluginStatus) => void;
+  onOpenIosSimulatorTab?: () => void;
 }) {
   const { language } = useAppPreferences();
   const isZh = language === "zh-CN";
@@ -49,6 +57,19 @@ export function PluginsDialog({
   const [engineMode, setEngineMode] = useState<string>("");
   const [loadingPi, setLoadingPi] = useState(false);
   const [skillQuery, setSkillQuery] = useState("");
+  const [iosSimStatus, setIosSimStatus] = useState<IosSimulatorPluginStatus | null>(null);
+  const [iosSimBusy, setIosSimBusy] = useState(false);
+  const [iosSimError, setIosSimError] = useState<string | null>(null);
+
+  const loadIosSim = useCallback(async () => {
+    try {
+      const res = await api.getIosSimulatorStatus(true);
+      setIosSimStatus(res.status);
+      onIosSimulatorStatusChange?.(res.status);
+    } catch {
+      // ignore if backend not updated yet
+    }
+  }, [onIosSimulatorStatusChange]);
 
   const loadPi = useCallback(async () => {
     setLoadingPi(true);
@@ -66,7 +87,50 @@ export function PluginsDialog({
   useEffect(() => {
     if (!open) return;
     void loadPi();
-  }, [open, loadPi]);
+    void loadIosSim();
+  }, [open, loadPi, loadIosSim]);
+
+  const handleInstallIosSim = async (updateIfExists = true) => {
+    setIosSimBusy(true);
+    setIosSimError(null);
+    try {
+      const res = await api.installIosSimulatorPlugin({ enableAfter: true, updateIfExists });
+      setIosSimStatus(res.status);
+      onIosSimulatorStatusChange?.(res.status);
+    } catch (err) {
+      setIosSimError((err as Error).message || (isZh ? "安装失败" : "Install failed"));
+    } finally {
+      setIosSimBusy(false);
+    }
+  };
+
+  const handleToggleIosSim = async (patch: { enabled?: boolean; autoShutdownOnTabClose?: boolean }) => {
+    setIosSimBusy(true);
+    setIosSimError(null);
+    try {
+      const res = await api.toggleIosSimulatorPlugin(patch);
+      setIosSimStatus(res.status);
+      onIosSimulatorStatusChange?.(res.status);
+    } catch (err) {
+      setIosSimError((err as Error).message || (isZh ? "更新失败" : "Update failed"));
+    } finally {
+      setIosSimBusy(false);
+    }
+  };
+
+  const handleUninstallIosSim = async () => {
+    setIosSimBusy(true);
+    setIosSimError(null);
+    try {
+      const res = await api.uninstallIosSimulatorPlugin();
+      setIosSimStatus(res.status);
+      onIosSimulatorStatusChange?.(res.status);
+    } catch (err) {
+      setIosSimError((err as Error).message || (isZh ? "卸载失败" : "Uninstall failed"));
+    } finally {
+      setIosSimBusy(false);
+    }
+  };
 
   const filteredSkills = useMemo(() => {
     if (!piSnap) return [];
@@ -136,32 +200,6 @@ export function PluginsDialog({
 
           {/* Body */}
           <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-xs">
-            {/* Layer Boundary Banner */}
-            <div className="rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 text-[11px] leading-relaxed text-slate-600">
-              <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                <Layers className="h-3.5 w-3.5 text-slate-500" />
-                <span>
-                  {isZh
-                    ? "职责边界：UI 层只做表现与预览，能力执行全归 Pi 内核层"
-                    : "Layer Boundary: UI handles presentation; Pi runtime owns execution"}
-                </span>
-              </div>
-              <div className="mt-1 space-y-0.5">
-                <div>
-                  <strong className="text-slate-700">Layer 1 (UI)</strong>
-                  {isZh
-                    ? "：右侧文件/HTML/图片预览栏、输入框 `@` 触发器、插件启停开关——不碰底层文件执行与协议逻辑。"
-                    : ": Artifact preview drawer, composer @ mentions, and UI toggles — zero low-level execution."}
-                </div>
-                <div>
-                  <strong className="text-slate-700">Layer 2C (Pi Core)</strong>
-                  {isZh
-                    ? "：统一管理 Tools、Skills、MCP Servers 扫描与安全读写门禁，通过只读 API 透传给 UI，不重复开发。"
-                    : ": Manages Tools, Skills, MCP server discovery, and guarded execution via read-only inspection APIs."}
-                </div>
-              </div>
-            </div>
-
             {tab === "ui" ? (
               <div className="space-y-2.5">
                 {BUILTIN_UI_PLUGINS.map((plugin) => {
@@ -205,6 +243,182 @@ export function PluginsDialog({
                     </div>
                   );
                 })}
+
+                {/* External On-Demand Tool Plugins (Zero footprint when disabled / closed) */}
+                <div className="pt-2">
+                  <div className="mb-2 flex items-center justify-between px-0.5">
+                    <span className="text-[11px] font-semibold tracking-wide text-slate-500">
+                      {isZh
+                        ? "外接按需工具插件（未启用 0 进程 / 0 Token 占用）"
+                        : "External On-Demand Tool Plugins (0 Processes / 0 Token When Disabled)"}
+                    </span>
+                  </div>
+                  <div className="rounded-xl border border-slate-200/90 bg-white p-3.5 shadow-2xs">
+                    <div className="flex items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
+                            <Smartphone className="h-3.5 w-3.5 text-sky-600" />
+                            <span>{isZh ? "iOS 模拟器（外接工作台）" : "iOS Simulator (External Pane)"}</span>
+                          </span>
+                          <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
+                            External · GitHub + MCP
+                          </span>
+                          {iosSimStatus?.commitSha && (
+                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                              @{iosSimStatus.commitSha}
+                            </span>
+                          )}
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                              iosSimStatus?.running
+                                ? "bg-emerald-50 text-emerald-700"
+                                : iosSimStatus?.installed
+                                  ? "bg-slate-100 text-slate-600"
+                                  : "bg-amber-50 text-amber-700"
+                            }`}
+                          >
+                            {iosSimStatus?.running
+                              ? isZh
+                                ? "运行中"
+                                : "Running"
+                              : iosSimStatus?.installed
+                                ? isZh
+                                  ? "已安装 · 0 进程休眠"
+                                  : "Installed · Idle (0 proc)"
+                                : isZh
+                                  ? "未安装"
+                                  : "Not Installed"}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
+                          {isZh
+                            ? "从 GitHub 按需拉取 hooosberg/antigravity-ios-simulator 并在本机编译：在右侧标签栏提供无头 iOS 模拟器画面与触摸交互，同时按需向 AI 挂载 3 个精简 MCP 工具（启停/安装运行/触控/截屏）。关闭标签页即自动停服并释放模拟器内存。"
+                            : "Fetched on demand from github.com/hooosberg/antigravity-ios-simulator: embeds a live headless iOS Simulator tab in the right pane and mounts 3 compact MCP tools for AI only while enabled. Auto-shuts down VM and exits to 0 processes when the tab closes."}
+                        </p>
+                      </div>
+
+                      {iosSimStatus?.installed && (
+                        <button
+                          type="button"
+                          role="switch"
+                          disabled={iosSimBusy}
+                          aria-checked={Boolean(iosSimStatus.enabled)}
+                          onClick={() => void handleToggleIosSim({ enabled: !iosSimStatus.enabled })}
+                          className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50 ${
+                            iosSimStatus.enabled ? "bg-emerald-600" : "bg-slate-300"
+                          }`}
+                        >
+                          <span
+                            className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
+                              iosSimStatus.enabled ? "translate-x-4.5" : "translate-x-1"
+                            }`}
+                          />
+                        </button>
+                      )}
+                    </div>
+
+                    {iosSimStatus && !iosSimStatus.platformSupported && (
+                      <div className="mt-2 rounded-lg bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-500">
+                        {isZh ? "仅支持 macOS（需本机 Xcode / CoreSimulator）" : "Requires macOS with Xcode / CoreSimulator"}
+                      </div>
+                    )}
+
+                    {iosSimError && (
+                      <div className="mt-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-700">
+                        {iosSimError}
+                      </div>
+                    )}
+
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+                      {iosSimStatus?.installed ? (
+                        <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600">
+                          <input
+                            type="checkbox"
+                            disabled={iosSimBusy}
+                            checked={iosSimStatus.autoShutdownOnTabClose ?? true}
+                            onChange={(e) =>
+                              void handleToggleIosSim({ autoShutdownOnTabClose: e.target.checked })
+                            }
+                            className="h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+                          />
+                          <span>
+                            {isZh
+                              ? "关闭标签时自动关闭模拟器虚拟机（释放 2–4GB 内存）"
+                              : "Auto-shut down simulator VM when closing tab"}
+                          </span>
+                        </label>
+                      ) : (
+                        <span className="text-[11px] text-slate-400">
+                          {isZh
+                            ? "安装后默认在关闭标签时自动关闭模拟器释放内存"
+                            : "Auto-shuts down the VM on tab close once installed"}
+                        </span>
+                      )}
+
+                      <div className="flex items-center gap-1.5">
+                        {!iosSimStatus?.installed ? (
+                          <button
+                            type="button"
+                            disabled={iosSimBusy || (iosSimStatus ? !iosSimStatus.platformSupported : false)}
+                            onClick={() => void handleInstallIosSim(true)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-white transition hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            {iosSimBusy ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Download className="h-3 w-3" />
+                            )}
+                            <span>
+                              {iosSimBusy
+                                ? isZh
+                                  ? "拉取与编译中…"
+                                  : "Installing…"
+                                : isZh
+                                  ? "从 GitHub 安装"
+                                  : "Install from GitHub"}
+                            </span>
+                          </button>
+                        ) : (
+                          <>
+                            {iosSimStatus.enabled && onOpenIosSimulatorTab && (
+                              <button
+                                type="button"
+                                disabled={iosSimBusy}
+                                onClick={() => {
+                                  onOpenChange(false);
+                                  onOpenIosSimulatorTab();
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg bg-sky-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-sky-700 disabled:opacity-50"
+                              >
+                                <ExternalLink className="h-3 w-3" />
+                                <span>{isZh ? "打开模拟器" : "Open Tab"}</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={iosSimBusy}
+                              onClick={() => void handleInstallIosSim(true)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 disabled:opacity-50"
+                            >
+                              <RefreshCw className={`h-3 w-3 ${iosSimBusy ? "animate-spin" : ""}`} />
+                              <span>{isZh ? "更新" : "Update"}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={iosSimBusy}
+                              onClick={() => void handleUninstallIosSim()}
+                              className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              <span>{isZh ? "卸载" : "Uninstall"}</span>
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             ) : !pluginStates["pi-capabilities"] ? (
               <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-4 text-center text-amber-800">

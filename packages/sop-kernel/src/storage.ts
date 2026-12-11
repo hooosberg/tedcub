@@ -415,6 +415,9 @@ export class LocalSopStorage {
     if (typeof room.archived !== "boolean") {
       room.archived = false;
     }
+    if (typeof room.preventSleep !== "boolean") {
+      room.preventSleep = false;
+    }
     room.personas = room.personas.map((p) => this.normalizePersona(p));
     return room;
   }

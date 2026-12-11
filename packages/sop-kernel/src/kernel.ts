@@ -62,6 +62,7 @@ import type {
   RewindMode,
   RewindResult,
   RolloverEvent,
+  RoomAuthState,
   RoomSquadState,
   ScheduledTask,
   ScheduledTaskStatus,
@@ -509,6 +510,75 @@ export class SopKernel {
     }
 
     return os.homedir();
+  }
+
+  /**
+   * Returns concrete project/working directories currently associated with a specific room's
+   * live state (registered file/folder assets, parent group assets, or hot-context project match).
+   * Intentionally NEVER returns raw `os.homedir()` or `/` so per-room auto-bind stays scoped.
+   */
+  resolveRoomFocusedDirs(roomId: string): string[] {
+    const isExistingDir = (dir?: string | null): dir is string => {
+      if (!dir) return false;
+      try {
+        return fs.existsSync(dir) && fs.statSync(dir).isDirectory();
+      } catch {
+        return false;
+      }
+    };
+
+    const homeAbs = path.resolve(os.homedir());
+    const rootAbs = path.parse(homeAbs).root;
+    const result: string[] = [];
+    const seen = new Set<string>();
+    const pushDir = (candidate?: string | null) => {
+      if (!isExistingDir(candidate)) return;
+      const abs = path.resolve(candidate);
+      if (abs === homeAbs || abs === rootAbs) return;
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        result.push(abs);
+      }
+    };
+
+    const room = this.storage.loadRoom(roomId);
+    if (!room) return result;
+
+    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    const candidateAssets = [...(room.assets || [])].reverse();
+    if (room.parentGroupId) {
+      const pg = this.storage.loadRoom(room.parentGroupId);
+      if (pg?.assets) candidateAssets.push(...[...pg.assets].reverse());
+    }
+    for (const asset of candidateAssets) {
+      if ((asset.kind === "file" || asset.kind === "folder") && path.isAbsolute(asset.location)) {
+        const root = inferProjectRoot(asset.location, mountAbsPaths);
+        pushDir(root);
+      }
+    }
+
+    const hintText = `${room.latestTopicSummary || ""} ${room.runState?.goal || ""}`
+      .trim()
+      .toLowerCase();
+    if (hintText.length >= 2) {
+      const hot = this.hotContext.load();
+      for (const p of hot.projects) {
+        const labelLow = p.label.toLowerCase();
+        const idLow = p.id.toLowerCase();
+        if (
+          (labelLow.length >= 2 && hintText.includes(labelLow)) ||
+          (idLow.length >= 2 && hintText.includes(idLow))
+        ) {
+          pushDir(p.root);
+        }
+      }
+    }
+
+    if (isExistingDir(this.config.workspaceRootDir)) {
+      pushDir(this.config.workspaceRootDir);
+    }
+
+    return result;
   }
 
   getResolvedMounts(): Record<string, string> {
@@ -1053,6 +1123,7 @@ export class SopKernel {
   createDirectRoomFromPrompt(
     firstUserText: string,
     uiLocale?: AppLocale,
+    options?: { authState?: RoomAuthState },
   ): { room: VirtualRoom; persona: Persona } {
     const turnLocale = resolveTurnLocale(firstUserText, uiLocale);
     const isZh = turnLocale === "zh-CN";
@@ -1088,6 +1159,8 @@ export class SopKernel {
       userInitiatedDirect: true,
       pinned: false,
       archived: false,
+      preventSleep: false,
+      ...(options?.authState ? { authState: structuredClone(options.authState) } : {}),
       latestTopicSummary: topicPreview,
       name: persona.name,
       description: persona.role,
@@ -1188,6 +1261,7 @@ export class SopKernel {
       parentGroupId,
       pinned: false,
       archived: false,
+      preventSleep: false,
       latestTopicSummary: persona.role,
       name: persona.name,
       description: persona.bio || persona.role,
@@ -1247,6 +1321,7 @@ export class SopKernel {
     personaIds: string[];
     goal?: string;
     leadPersonaId?: string;
+    authState?: RoomAuthState;
   }): VirtualRoom {
     const uniqueIds = Array.from(new Set(input.personaIds.filter(Boolean)));
     const allPersonas = this.storage.loadPersonas();
@@ -1280,6 +1355,8 @@ export class SopKernel {
       ...(explicitLead ? { primaryPersonaId: explicitLead } : {}),
       pinned: false,
       archived: false,
+      preventSleep: false,
+      ...(input.authState ? { authState: structuredClone(input.authState) } : {}),
       latestTopicSummary: members.map((m) => m.name).join("、"),
       sharedBrief: input.goal?.trim() || "",
       name: input.name?.trim() || defaultName,
@@ -1341,6 +1418,7 @@ export class SopKernel {
       const existingIds = targetRoom.personas.map((p) => p.id);
       const group = this.createGroupFromPersonas({
         personaIds: [...existingIds, persona.id],
+        ...(targetRoom.authState ? { authState: targetRoom.authState } : {}),
       });
       return { room: group, createdNewGroup: true, alreadyMember: false, addedPersona: persona };
     }
@@ -1909,10 +1987,13 @@ export class SopKernel {
       goal?: string;
       pinned?: boolean;
       archived?: boolean;
+      preventSleep?: boolean;
       sharedBrief?: string;
       latestTopicSummary?: string;
       primaryPersonaId?: string;
       squadState?: RoomSquadState | null;
+      preferredLlm?: { mode: string; model: string } | null;
+      authState?: RoomAuthState | null;
     },
   ): VirtualRoom {
     const room = this.requireRoom(roomId);
@@ -1975,6 +2056,17 @@ export class SopKernel {
         room.primaryPersonaId = patch.squadState.leadPersonaId;
       }
     }
+    if (patch.preferredLlm !== undefined) {
+      if (patch.preferredLlm === null) {
+        room.preferredLlm = undefined;
+      } else {
+        const nextMode = patch.preferredLlm.mode?.trim();
+        const nextModel = patch.preferredLlm.model?.trim();
+        if (nextMode && nextModel) {
+          room.preferredLlm = { mode: nextMode, model: nextModel };
+        }
+      }
+    }
     if (typeof patch.pinned === "boolean") {
       room.pinned = patch.pinned;
       room.pinnedAt = patch.pinned ? now : undefined;
@@ -1986,6 +2078,12 @@ export class SopKernel {
         room.pinned = false;
         room.pinnedAt = undefined;
       }
+    }
+    if (typeof patch.preventSleep === "boolean") {
+      room.preventSleep = patch.preventSleep;
+    }
+    if (patch.authState !== undefined) {
+      room.authState = patch.authState === null ? undefined : structuredClone(patch.authState);
     }
     room.updatedAt = now;
     this.storage.saveRoom(room);
@@ -2018,6 +2116,7 @@ export class SopKernel {
     activeSopName?: string;
     kind?: "direct" | "group";
     personas?: Persona[];
+    authState?: RoomAuthState;
   }): VirtualRoom {
     const now = new Date().toISOString();
     const segId = "seg_001";
@@ -2041,6 +2140,8 @@ export class SopKernel {
       id: makeId("room"),
       kind: input.kind || "group",
       pinned: false,
+      preventSleep: false,
+      ...(input.authState ? { authState: structuredClone(input.authState) } : {}),
       name: input.name.trim() || "新建群聊",
       description: input.description?.trim() || "无物理文件夹绑定的语义协作群",
       icon: input.icon?.trim() || "💬",
@@ -3632,11 +3733,15 @@ export class SopKernel {
     segmentId: string,
     cliSessionId: string,
     personaSyncedAt?: string,
+    cliSessionProvider?: string,
   ): void {
     const room = this.requireRoom(roomId);
     const seg = room.segments.find((s) => s.segmentId === segmentId);
     if (!seg) return;
     seg.cliSessionId = cliSessionId;
+    if (cliSessionProvider) {
+      seg.cliSessionProvider = cliSessionProvider;
+    }
     if (personaSyncedAt) {
       seg.cliPersonaSyncedAt = personaSyncedAt;
     }
@@ -3654,8 +3759,9 @@ export class SopKernel {
     const targetSegId = segmentId || room.activeSegmentId;
     const seg = room.segments.find((s) => s.segmentId === targetSegId);
     if (!seg) return;
-    if (!seg.cliSessionId && !seg.cliPersonaSyncedAt) return;
+    if (!seg.cliSessionId && !seg.cliSessionProvider && !seg.cliPersonaSyncedAt) return;
     seg.cliSessionId = undefined;
+    seg.cliSessionProvider = undefined;
     seg.cliPersonaSyncedAt = undefined;
     room.updatedAt = new Date().toISOString();
     this.storage.saveRoom(room);

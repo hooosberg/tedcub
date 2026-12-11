@@ -13,6 +13,12 @@ import {
 import { normalizeInteractivePromptPayload } from "./interactive-prompt-parser.js";
 import { normalizePlanPayload } from "./plan-parser.js";
 import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
+import type {
+  IosSimControlToolParams,
+  IosSimDeviceToolParams,
+  IosSimScreenshotToolParams,
+  IosSimulatorPluginManager,
+} from "./ios-simulator-plugin.js";
 
 function expandLocalPath(rawPath: string): string {
   const trimmed = rawPath.trim();
@@ -225,13 +231,15 @@ export interface NativeSopToolHooks {
   profile?: ToolProfile;
   /** Whether the modular scheduler tool is enabled for this turn (defaults to true). */
   enableScheduler?: boolean;
+  /** Optional external iOS Simulator plugin manager (0 tools added when disabled/absent). */
+  iosSimulatorPlugin?: IosSimulatorPluginManager;
 }
 
 const FULL_PROFILE_RE =
   /(?:\bsop\b|trails?|避坑|冷却|抑制|封号|渠道|推广|发布|上架|提审|全库|跨房|审计|校验图|backprop|validate|channel|campaign|dataset|syndicat)/i;
 
 const WORK_PROFILE_RE =
-  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|定时|提醒|备忘|记一下|闹钟|日程|到时候|每天|每周|每月|明天|后天|下周|点钟|几点|分钟后|小时后|周期|轮询|cron|schedule|timer|remind|memo|alarm|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture)/i;
+  /(?:~\/|\/[\w.-]+\/|代码|文件|目录|脚本|渲染|剪辑|配音|分镜|视频|宣传片|编译|构建|报错|修复|重构|测试|表格|文档|方案|计划|拆解|截图|截屏|录屏|教程|演示|写一个|改一下|定时|提醒|备忘|记一下|闹钟|日程|到时候|每天|每周|每月|明天|后天|下周|点钟|几点|分钟后|小时后|周期|轮询|模拟器|真机|cron|schedule|timer|remind|memo|alarm|read|write|edit|file|folder|code|script|build|render|debug|plan|project|screenshot|tutorial|walkthrough|capture|ios|simulator|xcode|simctl|iphone)/i;
 
 /**
  * Classifies a turn into a 3-tier tool loading profile for Tedcub-owned runtimes (API / ZenGate / Ollama).
@@ -720,6 +728,125 @@ export function createNativeSopTools(
     },
   };
 
+  const IosSimDeviceSchema = Type.Object({
+    action: Type.Union([
+      Type.Literal("status"),
+      Type.Literal("boot"),
+      Type.Literal("install_launch"),
+      Type.Literal("shutdown"),
+      Type.Literal("shutdown_all"),
+      Type.Literal("open_pane"),
+    ]),
+    udid: Type.Optional(Type.String()),
+    deviceName: Type.Optional(Type.String()),
+    appPath: Type.Optional(Type.String()),
+    bundleId: Type.Optional(Type.String()),
+    openPane: Type.Optional(Type.Boolean()),
+    force: Type.Optional(Type.Boolean()),
+  });
+
+  const IosSimControlSchema = Type.Object({
+    action: Type.Union([
+      Type.Literal("tap"),
+      Type.Literal("swipe"),
+      Type.Literal("button"),
+      Type.Literal("rotate"),
+      Type.Literal("hinge"),
+      Type.Literal("mute"),
+    ]),
+    x: Type.Optional(Type.Number()),
+    y: Type.Optional(Type.Number()),
+    toX: Type.Optional(Type.Number()),
+    toY: Type.Optional(Type.Number()),
+    durationMs: Type.Optional(Type.Number()),
+    holdMs: Type.Optional(Type.Number()),
+    button: Type.Optional(
+      Type.Union([
+        Type.Literal("home"),
+        Type.Literal("lock"),
+        Type.Literal("side"),
+        Type.Literal("siri"),
+      ]),
+    ),
+    orientation: Type.Optional(
+      Type.Union([
+        Type.Literal("portrait"),
+        Type.Literal("landscapeLeft"),
+        Type.Literal("landscapeRight"),
+        Type.Literal("portraitUpsideDown"),
+      ]),
+    ),
+    posture: Type.Optional(
+      Type.Union([Type.Literal("closed"), Type.Literal("half"), Type.Literal("open")]),
+    ),
+    degrees: Type.Optional(Type.Number()),
+    muted: Type.Optional(Type.Boolean()),
+  });
+
+  const IosSimScreenshotSchema = Type.Object({
+    outputPath: Type.Optional(Type.String()),
+    openPane: Type.Optional(Type.Boolean()),
+  });
+
+  const simPlugin = hooks?.iosSimulatorPlugin;
+  const iosSimDeviceTool: AgentTool<typeof IosSimDeviceSchema> | null =
+    simPlugin && simPlugin.isEnabled()
+      ? {
+          name: "tedcub_ios_sim_device",
+          label: "iOS 模拟器设备管理",
+          description:
+            "控制外接 macOS 无头 iOS 模拟器（单实例 max-1 队列锁）：status 查询、boot 启动、install_launch 安装并拉起 .app、shutdown/shutdown_all 关机释放内存、open_pane 在右侧栏打开实时画面。",
+          parameters: IosSimDeviceSchema,
+          execute: async (_id, params: Static<typeof IosSimDeviceSchema>) => {
+            const res = await simPlugin.executeDeviceTool(params as IosSimDeviceToolParams);
+            return {
+              content: [{ type: "text", text: res.text }],
+              details: { ok: res.ok, ...(res.data || {}) },
+            };
+          },
+        }
+      : null;
+
+  const iosSimControlTool: AgentTool<typeof IosSimControlSchema> | null =
+    simPlugin && simPlugin.isEnabled()
+      ? {
+          name: "tedcub_ios_sim_control",
+          label: "iOS 模拟器交互控制",
+          description:
+            "向运行中的 iOS 模拟器发送触摸点击(tap)/滑动(swipe，归一化 0..1 坐标)、物理按键(home/lock/side/siri)、屏幕旋转(rotate)、折叠铰链(hinge)或静音(mute)。",
+          parameters: IosSimControlSchema,
+          execute: async (_id, params: Static<typeof IosSimControlSchema>) => {
+            const res = await simPlugin.executeControlTool(params as IosSimControlToolParams);
+            return {
+              content: [{ type: "text", text: res.text }],
+              details: { ok: res.ok, ...(res.data || {}) },
+            };
+          },
+        }
+      : null;
+
+  const iosSimScreenshotTool: AgentTool<typeof IosSimScreenshotSchema> | null =
+    simPlugin && simPlugin.isEnabled()
+      ? {
+          name: "tedcub_ios_sim_screenshot",
+          label: "iOS 模拟器截屏",
+          description: "截取当前运行中的 iOS 模拟器画面为 PNG 并返回路径，供直接查看界面。",
+          parameters: IosSimScreenshotSchema,
+          execute: async (_id, params: Static<typeof IosSimScreenshotSchema>) => {
+            const res = await simPlugin.executeScreenshotTool(params as IosSimScreenshotToolParams);
+            return {
+              content: [{ type: "text", text: res.text }],
+              details: { ok: res.ok, ...(res.data || {}) },
+            };
+          },
+        }
+      : null;
+
+  const iosSimTools: AgentTool<any>[] =
+    iosSimDeviceTool && iosSimControlTool && iosSimScreenshotTool
+      ? [iosSimDeviceTool, iosSimControlTool, iosSimScreenshotTool]
+      : [];
+
   const enableScheduler = hooks?.enableScheduler !== false;
   const profile: ToolProfile = hooks?.profile || "full";
   if (profile === "chat") {
@@ -739,6 +866,7 @@ export function createNativeSopTools(
       updateSopState,
       registerLogicalAsset,
       ...(enableScheduler ? [scheduleTool] : []),
+      ...iosSimTools,
     ];
   }
 
@@ -761,5 +889,6 @@ export function createNativeSopTools(
     appendTrail,
     runChannelAction,
     ...(enableScheduler ? [scheduleTool] : []),
+    ...iosSimTools,
   ];
 }

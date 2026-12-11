@@ -1,5 +1,11 @@
 import { buildRecentChatsSummary, type SopKernel, type TrailSign } from "@chat-sop/sop-kernel";
 import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
+import type {
+  IosSimControlToolParams,
+  IosSimDeviceToolParams,
+  IosSimScreenshotToolParams,
+  IosSimulatorPluginManager,
+} from "./ios-simulator-plugin.js";
 
 export interface McpJsonRpcRequest {
   jsonrpc?: string;
@@ -226,6 +232,98 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
         allRooms: { type: "boolean", description: "For list: set true to list tasks across all rooms" },
       },
       required: ["action"],
+    },
+  },
+];
+
+/**
+ * Dynamically mounted ONLY when the external `ios-simulator` plugin is installed & enabled.
+ * Zero token cost when disabled.
+ */
+export const IOS_SIMULATOR_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: "tedcub_ios_sim_device",
+    description:
+      "Control the macOS headless iOS Simulator via Tedcub's external plugin (single-instance max-1 sim-gate). Supports status, boot, install_launch (.app + bundleId), shutdown, shutdown_all, and open_pane (reveals the live interactive simulator tab in Tedcub's right pane).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "boot", "install_launch", "shutdown", "shutdown_all", "open_pane"],
+          description: "Device lifecycle operation",
+        },
+        udid: { type: "string", description: "Optional explicit simulator UDID" },
+        deviceName: {
+          type: "string",
+          description: "Optional device name substring (e.g. 'iPhone 16 Pro' or 'iPhone Duo')",
+        },
+        appPath: { type: "string", description: "For install_launch: path to built .app bundle" },
+        bundleId: { type: "string", description: "For install_launch: app bundle identifier to launch" },
+        openPane: {
+          type: "boolean",
+          description: "Automatically open Tedcub's right-pane iOS Simulator tab (default true for boot/install_launch)",
+        },
+        force: { type: "boolean", description: "Force takeover if another lease is held" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "tedcub_ios_sim_control",
+    description:
+      "Interact with the booted iOS Simulator: tap or swipe using normalized 0..1 coordinates, press hardware buttons (home/lock/side/siri), rotate orientation, adjust iPhone Duo hinge posture/angle, or toggle simulator-only mute.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["tap", "swipe", "button", "rotate", "hinge", "mute"],
+          description: "Interaction type",
+        },
+        x: { type: "number", description: "Normalized X coordinate (0..1) for tap or swipe start" },
+        y: { type: "number", description: "Normalized Y coordinate (0..1) for tap or swipe start" },
+        toX: { type: "number", description: "Normalized end X coordinate (0..1) for swipe" },
+        toY: { type: "number", description: "Normalized end Y coordinate (0..1) for swipe" },
+        durationMs: { type: "number", description: "Swipe duration in ms (default 260)" },
+        holdMs: { type: "number", description: "Tap hold duration in ms (default 80)" },
+        button: {
+          type: "string",
+          enum: ["home", "lock", "side", "siri"],
+          description: "Hardware button name for action='button'",
+        },
+        orientation: {
+          type: "string",
+          enum: ["portrait", "landscapeLeft", "landscapeRight", "portraitUpsideDown"],
+          description: "Target orientation for action='rotate'",
+        },
+        posture: {
+          type: "string",
+          enum: ["closed", "half", "open"],
+          description: "iPhone Duo posture preset for action='hinge'",
+        },
+        degrees: { type: "number", description: "iPhone Duo hinge angle 0..180 for action='hinge'" },
+        muted: { type: "boolean", description: "Target mute state for action='mute'" },
+      },
+      required: ["action"],
+    },
+  },
+  {
+    name: "tedcub_ios_sim_screenshot",
+    description:
+      "Capture a PNG screenshot of the currently booted iOS Simulator and return its saved file path so you can inspect the UI directly.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        outputPath: {
+          type: "string",
+          description: "Optional destination PNG file path (defaults to plugin screenshots folder)",
+        },
+        openPane: {
+          type: "boolean",
+          description: "Optionally reveal the right-pane simulator tab",
+        },
+      },
     },
   },
 ];
@@ -574,4 +672,75 @@ export function handleTedcubMcpRequest(
   }
 
   return jsonRpcError(req.id, -32601, `Method not found: ${method}`);
+}
+
+/**
+ * Async MCP handler extending `handleTedcubMcpRequest` with conditionally mounted external plugins
+ * (e.g., `ios-simulator`: 0 tools exposed when disabled, 3 compact tools when enabled).
+ */
+export async function handleTedcubMcpRequestAsync(
+  kernel: SopKernel,
+  payload: unknown,
+  context?: {
+    defaultRoomId?: string;
+    defaultPersonaId?: string;
+    iosSimulatorPlugin?: IosSimulatorPluginManager | null;
+  },
+): Promise<McpHttpResult> {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return jsonRpcError(null, -32600, "Invalid JSON-RPC request object");
+  }
+
+  const req = payload as McpJsonRpcRequest;
+  const method = String(req.method || "").trim();
+  const simPlugin = context?.iosSimulatorPlugin ?? null;
+  const simEnabled = Boolean(simPlugin?.isEnabled());
+
+  if (method === "tools/list") {
+    const tools = simEnabled
+      ? [...TEDCUB_MCP_TOOLS, ...IOS_SIMULATOR_MCP_TOOLS]
+      : TEDCUB_MCP_TOOLS;
+    return jsonRpcResult(req.id, { tools });
+  }
+
+  if (method === "tools/call") {
+    const params = (req.params || {}) as {
+      name?: string;
+      arguments?: Record<string, unknown>;
+    };
+    const toolName = String(params.name || "").trim();
+    if (
+      toolName === "tedcub_ios_sim_device" ||
+      toolName === "tedcub_ios_sim_control" ||
+      toolName === "tedcub_ios_sim_screenshot"
+    ) {
+      if (!simPlugin || !simEnabled) {
+        return jsonRpcResult(
+          req.id,
+          toolErr("iOS 模拟器插件当前未安装或未启用，请先在「设置 → 插件」中安装并开启。"),
+        );
+      }
+      const args = (params.arguments && typeof params.arguments === "object"
+        ? params.arguments
+        : {}) as Record<string, unknown>;
+      try {
+        if (toolName === "tedcub_ios_sim_device") {
+          const res = await simPlugin.executeDeviceTool(args as unknown as IosSimDeviceToolParams);
+          return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+        }
+        if (toolName === "tedcub_ios_sim_control") {
+          const res = await simPlugin.executeControlTool(args as unknown as IosSimControlToolParams);
+          return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+        }
+        const res = await simPlugin.executeScreenshotTool(
+          args as unknown as IosSimScreenshotToolParams,
+        );
+        return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+      } catch (err) {
+        return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      }
+    }
+  }
+
+  return handleTedcubMcpRequest(kernel, payload, context);
 }

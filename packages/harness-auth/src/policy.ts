@@ -440,34 +440,26 @@ export function evaluatePolicy(
     }
   }
 
-  // 3. Sandbox hard constraint for edit in read-only mode
-  if (policy.sandboxMode === "read-only" && capability === "edit") {
+  // 3. Explicit capability-level deny (always honored even before external-directory or session grants)
+  if (policy.capabilities[capability] === "deny") {
     return {
       action: "deny",
       capability,
-      reason: "当前处于「安全只读」沙箱模式，已禁止写入或修改文件",
+      reason:
+        capability === "edit" && policy.preset === "readonly"
+          ? "当前处于「只读观察」策略，已禁止写入或修改文件"
+          : `策略已禁止「${capability}」类操作`,
       grantKey,
       targetPaths,
     };
   }
 
-  // 4. Session-level grant (user already clicked "本会话始终允许")
+  // 4. Session-level grant (user already clicked "本会话同类放行")
   if (sessionGrants?.has(grantKey) || sessionGrants?.has(`capability:${capability}`)) {
     return {
       action: "allow",
       capability,
       reason: "命中本会话已授权放行规则",
-      grantKey,
-      targetPaths,
-    };
-  }
-
-  // 5. Full-auto / never-ask policy
-  if (policy.approvalPolicy === "never" && policy.sandboxMode === "full-access") {
-    return {
-      action: "allow",
-      capability,
-      reason: "当前为全自动授权模式（非高危操作自动放行）",
       grantKey,
       targetPaths,
     };
@@ -500,7 +492,7 @@ export function evaluatePolicy(
       return {
         action: "deny",
         capability: "external_directory",
-        reason: "目标路径超出已授权工作区白名单（external_directory = deny）",
+        reason: "目标路径不在已授权目录白名单内（external_directory = deny）",
         grantKey: `${input.source}:external_directory`,
         targetPaths,
       };
@@ -552,22 +544,13 @@ export function evaluatePolicy(
     }
   }
 
-  // 8. Capability-level fallback rule (OpenCode allow / ask / deny)
+  // 7. Capability-level fallback rule (deny already handled at step 3)
   const capAction = policy.capabilities[capability] || "ask";
   if (capAction === "allow") {
     return {
       action: "allow",
       capability,
       reason: `策略允许「${capability}」类操作`,
-      grantKey,
-      targetPaths,
-    };
-  }
-  if (capAction === "deny") {
-    return {
-      action: "deny",
-      capability,
-      reason: `策略禁止「${capability}」类操作`,
       grantKey,
       targetPaths,
     };

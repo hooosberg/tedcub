@@ -284,6 +284,7 @@ export class SquadPipelineRunner {
   private readonly liveSnapshotsByGroup = new Map<string, SquadLiveFlowSnapshot>();
   private readonly pendingFollowUpsByGroup = new Map<string, string[]>();
   private readonly subscribers = new Set<SquadStreamSubscriber>();
+  private readonly runningStateSubscribers = new Set<() => void>();
 
   constructor(
     private readonly deps: {
@@ -804,6 +805,23 @@ export class SquadPipelineRunner {
     };
   }
 
+  subscribeRunningState(fn: () => void): () => void {
+    this.runningStateSubscribers.add(fn);
+    return () => {
+      this.runningStateSubscribers.delete(fn);
+    };
+  }
+
+  private notifyRunningStateChanged(): void {
+    for (const fn of this.runningStateSubscribers) {
+      try {
+        fn();
+      } catch {
+        // ignore subscriber errors
+      }
+    }
+  }
+
   private broadcast(ev: SquadStreamEvent): void {
     for (const fn of this.subscribers) {
       try {
@@ -954,6 +972,7 @@ export class SquadPipelineRunner {
     for (const subId of ctrl.subRoomIds) {
       this.activeControllersBySubRoom.set(subId, ctrl);
     }
+    this.notifyRunningStateChanged();
   }
 
   private bindSubRoom(ctrl: ServerSquadController, subRoomId: string): void {
@@ -973,6 +992,7 @@ export class SquadPipelineRunner {
         this.activeControllersBySubRoom.delete(subId);
       }
     }
+    this.notifyRunningStateChanged();
   }
 
   recordFollowUp(groupRoomId: string, followUpText: string): VirtualRoom | null {
@@ -1442,7 +1462,15 @@ export class SquadPipelineRunner {
       groupRoom = this.deps.kernel.updateRoom(groupRoom.id, {
         sharedBrief: plan.mainBrief,
         primaryPersonaId: leadPersona?.id,
+        ...(sourceRoom.preventSleep ? { preventSleep: true } : {}),
       });
+      if (sourceRoom.preventSleep) {
+        try {
+          this.deps.kernel.updateRoom(sourceRoom.id, { preventSleep: false });
+        } catch {
+          // ignore if source room was concurrently removed
+        }
+      }
     }
 
     // Step 2.5: Seed origin card + user request + Lead kickoff announcement
