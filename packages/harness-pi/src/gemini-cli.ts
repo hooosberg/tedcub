@@ -56,6 +56,7 @@ export interface AgyPermissionPrompt {
   detail?: string;
   command?: string;
   targetPaths?: string[];
+  rawInput?: Record<string, unknown>;
   rawOptions: PermissionOptionMeta[];
   /** Invoked only when the permission check actually pauses for interactive user approval. */
   onPending?: () => void;
@@ -88,7 +89,7 @@ export interface AgyCliRunOptions {
   onStatus?: (status: string) => void;
   onStep?: (step: ExecutionStep) => void;
   /** Invoked on raw ACP tool_call / tool_call_update BEFORE display truncation (for full asset capture & [x] guard). */
-  onRawToolCall?: (ev: RawAgyToolCallEvent) => { blocked?: boolean; reason?: string } | void;
+  onRawToolCall?: (ev: RawAgyToolCallEvent) => { blocked?: boolean; reason?: string; abortTurn?: boolean } | void;
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
   onPermissionRequest?: (req: AgyPermissionPrompt) => Promise<AuthorizationResult>;
@@ -98,8 +99,11 @@ export interface AgyCliRunResult {
   ok: boolean;
   aborted?: boolean;
   timedOut?: boolean;
-  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock";
+  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected";
   permissionDenied?: boolean;
+  /** True when ACP aborted the sub-turn solely due to a SOP `[x]` guardrail rejection (safe to auto-continue). */
+  sopGuardBlocked?: boolean;
+  sopGuardReason?: string;
   text: string;
   sessionId: string;
   resumed: boolean;
@@ -121,9 +125,9 @@ function parsePositiveEnvMs(name: string, fallbackMs: number): number {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallbackMs;
 }
 
-export const DEFAULT_TURN_IDLE_TIMEOUT_MS = parsePositiveEnvMs("AGY_IDLE_TIMEOUT_MS", 180_000);
+export const DEFAULT_TURN_IDLE_TIMEOUT_MS = parsePositiveEnvMs("AGY_IDLE_TIMEOUT_MS", 300_000);
 export const DEFAULT_TOOL_IDLE_TIMEOUT_MS = parsePositiveEnvMs("AGY_TOOL_IDLE_TIMEOUT_MS", 600_000);
-export const DEFAULT_TURN_MAX_TIMEOUT_MS = parsePositiveEnvMs("AGY_MAX_TURN_TIMEOUT_MS", 1_800_000);
+export const DEFAULT_TURN_MAX_TIMEOUT_MS = parsePositiveEnvMs("AGY_MAX_TURN_TIMEOUT_MS", 2_700_000);
 
 export function resolveTurnTimeouts(opts: {
   timeoutMs?: number;
@@ -277,7 +281,12 @@ export function formatToolTitle(toolName: string, detail?: string): string {
     }
   }
 
+  if (/tedcub_schedule/.test(normalized.toLowerCase()) && /self_check|后台复查/.test(detailLower)) {
+    return "自定后台复查";
+  }
+
   if (normalized === "call_mcp_tool" && detailLower) {
+    if (/self_check|后台复查/.test(detailLower)) return "自定后台复查";
     if (/tedcub_schedule|\bschedule\b/.test(detailLower)) return "定时提醒与执行";
     if (/tedcub_search_chat|tedcub_query_chat|tedcub_get_hot/.test(detailLower)) return "检索本地记忆";
     if (/tedcub_update_sop|tedcub_register_asset|tedcub_append_trail|tedcub_sop_|sop_/.test(detailLower)) {
@@ -370,12 +379,24 @@ export function isBenignToolProbeMiss(toolName: string, outputPreview?: string):
   if (!outputPreview) return false;
   const normalizedTool = toolName.toLowerCase();
   if (/^(?:read_file|view_file|read|list_dir)$/.test(normalizedTool)) {
-    return /(?:file does not exist|no such file|enoent|does not exist|not found|is a directory)/i.test(
+    return /(?:file does not exist|no such file|enoent|does not exist|not found|is a directory|must be an absolute path)/i.test(
       outputPreview,
     );
   }
+  if (/^(?:edit_file|replace_file_content|multi_replace_file_content)$/.test(normalizedTool)) {
+    // Recoverable edit target mismatch where the agent immediately re-reads and reapplies cleanly
+    return /(?:target content not found|no edits were applied)/i.test(outputPreview);
+  }
   if (/^(?:find_by_name|grep_search|find|rg|grep)$/.test(normalizedTool)) {
     return /(?:no matches|0 matches|no files found|not found)/i.test(outputPreview);
+  }
+  if (
+    /^(?:call_mcp_tool|tabs_context|ping|computer)$/.test(normalizedTool) ||
+    normalizedTool.includes("tabs_context") ||
+    normalizedTool.includes("agentlimb")
+  ) {
+    // Browser profile discovery miss that immediately returns the list of connected authorized browsers
+    return /connected authorized browsers:/i.test(outputPreview);
   }
   return false;
 }

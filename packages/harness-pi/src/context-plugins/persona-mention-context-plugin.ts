@@ -98,7 +98,9 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
     const { kernel, summaryService, roomId, activePersona, userText } = input;
     if (!userText.includes("@")) return null;
 
-    const allRooms = kernel.listRooms().filter((r) => isPrimaryVisibleRoom(r));
+    const allRooms = kernel
+      .listRooms()
+      .filter((r) => !r.deletedAt && !r.archived && (r.pinned || isPrimaryVisibleRoom(r)));
     const sources: IndexedMentionSource[] = [];
 
     for (const r of allRooms) {

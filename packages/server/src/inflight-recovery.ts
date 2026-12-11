@@ -144,46 +144,40 @@ export function reconcileInterruptedTurns(kernel: SopKernel): number {
     const partial = row.partialText.trim();
     const doneSteps = finishedSteps.filter((s) => s.state === "done").length;
     const content = partial
-      ? `${partial}\n\n---\n⏸️ ${
-          isEn
-            ? "App restarted mid-response. Use the option below to resume from this checkpoint."
-            : "应用重启，本轮输出在此中断。可通过下方卡片从断点继续完成。"
-        }`
-      : `⏸️ ${
-          isEn
-            ? `App restarted while processing (${doneSteps} step(s) completed). Use the option below to resume.`
-            : `应用重启，本轮在前置步骤中中断（已完成 ${doneSteps} 步）。可通过下方卡片从断点继续。`
-        }`;
+      ? partial
+      : doneSteps > 0
+        ? isEn
+          ? `App restarted (${doneSteps} step(s) completed).`
+          : `任务因软件重启中断（已完成 ${doneSteps} 步）。`
+        : isEn
+          ? "App restarted while processing."
+          : "任务因软件重启中断。";
 
     const interactivePrompt: InteractivePromptPayload = {
       id: `inflight_resume:${row.runId}`,
       source: "harness-pi",
-      title: isEn ? "Interrupted by Restart" : "检测到上次运行中断",
+      title: isEn ? "Task interrupted by restart" : "任务因软件重启中断",
       questions: [
         {
           id: "resume_choice",
           kind: "confirm",
           question: isEn
-            ? "The app restarted while this task was running. Resume from the checkpoint?"
-            : "上次应用重启导致本轮任务中断，是否从断点继续完成？",
+            ? "Task interrupted by restart. Continue?"
+            : "任务因软件重启中断，是否继续？",
           options: [
             {
               id: "continue",
-              label: isEn ? "Continue from checkpoint" : "继续完成剩余部分",
-              description: isEn
-                ? "Continues right after the saved progress without repeating finished work"
-                : "基于已保存的半截产出与步骤接力完成，不重复已做部分",
+              label: isEn ? "Continue" : "继续执行",
+              confirmValue: "yes",
               recommended: true,
             },
             {
               id: "dismiss",
-              label: isEn ? "Dismiss for now" : "暂不继续",
-              description: isEn
-                ? "Keep the saved partial output and return to normal chat"
-                : "保留当前半截记录，留在普通聊天中",
+              label: isEn ? "Not now" : "暂不继续",
+              confirmValue: "no",
             },
           ],
-          allowCustom: true,
+          allowCustom: false,
         },
       ],
     };

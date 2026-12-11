@@ -22,7 +22,10 @@ import type {
   GroupOriginExcerpt,
   LogicalAsset,
   Persona,
+  RewindFileActionResult,
+  RewindFilePreviewItem,
   RewindMode,
+  RewindPreviewResult,
   RewindResult,
   RolloverEvent,
   RoomAuthAction,
@@ -33,6 +36,8 @@ import type {
   ScheduledTask,
   ScheduledTaskKind,
   ScheduledTaskMode,
+  ScheduledTaskPurpose,
+  ScheduledTaskSelfCheckMeta,
   ScheduledTaskStatus,
   SegmentBookmark,
   SopActivationSummary,
@@ -99,7 +104,10 @@ export type {
   GroupOriginExcerpt,
   LogicalAsset,
   Persona,
+  RewindFileActionResult,
+  RewindFilePreviewItem,
   RewindMode,
+  RewindPreviewResult,
   RewindResult,
   RolloverEvent,
   RoomAuthAction,
@@ -110,6 +118,8 @@ export type {
   ScheduledTask,
   ScheduledTaskKind,
   ScheduledTaskMode,
+  ScheduledTaskPurpose,
+  ScheduledTaskSelfCheckMeta,
   ScheduledTaskStatus,
   SegmentBookmark,
   SopActivationSummary,
@@ -236,6 +246,7 @@ export interface ChannelHealthStatus {
     httpStatus?: number;
     reachable?: boolean;
     retryable?: boolean;
+    standby?: boolean;
     targetUrl?: string;
   } | null;
   statusLabelZh: string;
@@ -594,6 +605,8 @@ export interface SchedulerTriggeredEvent {
   type: "scheduler_triggered";
   taskId: string;
   mode: ScheduledTaskMode;
+  purpose?: ScheduledTaskPurpose;
+  selfCheckMeta?: ScheduledTaskSelfCheckMeta;
   title: string;
   prompt: string;
   preview?: string;
@@ -1639,12 +1652,28 @@ export const api = {
       },
     ),
 
-  rewindToMessage: (roomId: string, messageId: string, mode: RewindMode = "after") =>
+  previewRewind: (roomId: string, messageId: string, mode: RewindMode = "before") => {
+    const qs = new URLSearchParams({ messageId, mode });
+    return jsonFetch<{ preview: RewindPreviewResult }>(
+      `/api/rooms/${roomId}/rewind/preview?${qs.toString()}`,
+    );
+  },
+
+  rewindToMessage: (
+    roomId: string,
+    messageId: string,
+    mode: RewindMode = "after",
+    revertPaths?: string[],
+  ) =>
     jsonFetch<{ rewind: RewindResult; segment: SegmentResponse; rooms: VirtualRoom[] }>(
       `/api/rooms/${roomId}/rewind`,
       {
         method: "POST",
-        body: JSON.stringify({ messageId, mode }),
+        body: JSON.stringify({
+          messageId,
+          mode,
+          ...(revertPaths && revertPaths.length > 0 ? { revertPaths } : {}),
+        }),
       },
     ),
 

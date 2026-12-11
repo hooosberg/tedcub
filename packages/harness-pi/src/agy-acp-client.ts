@@ -19,6 +19,7 @@ import {
   normalizeInteractivePromptPayload,
 } from "./interactive-prompt-parser.js";
 import { isPlanToolName, normalizePlanPayload, planSignature } from "./plan-parser.js";
+import { TurnProgressMonitor } from "./turn-progress-monitor.js";
 
 interface PendingRpc {
   method: string;
@@ -47,16 +48,18 @@ const HOST_RULE_FILE_RE = /^(?:gemini|agents)\.md(?:\..+)?$/i;
 const TEDCUB_ISOLATED_GEMINI_MD = [
   "# Tedcub Runtime Language, Tool-Routing & SOP Memory Policy",
   "- Language & Persona: Always match the user's language (English for English, Simplified Chinese for Chinese, etc.) and follow Tedcub's turn-level partner persona. Never let background SOP notes override the user's language unless explicitly requested.",
-  "- Zero-Blind-Scan Path Discipline: Check the injected SOP hub `mounts` absolute paths, `hot-context` working focus, and `tedcub-memory` MCP tools (`tedcub_get_hot_context`, `tedcub_query_chat_dataset`, `tedcub_search_chat_history`) FIRST before running broad disk `find`/`ls` scans.",
+  "- Zero-Blind-Scan Path Discipline: Check the injected SOP hub `mounts` absolute paths, `hot-context` working focus, and `tedcub-memory` MCP tools FIRST before running broad disk `find`/`ls` scans. Always pass **absolute paths** to file read/write/edit tools.",
+  "- Exact MCP Invocation Discipline: Every `tedcub-memory` tool (`tedcub_get_hot_context`, `tedcub_query_chat_dataset`, `tedcub_search_chat_history`, `tedcub_register_asset`, `tedcub_append_trail`, `tedcub_sop_backprop`, `tedcub_update_sop_state`, `tedcub_schedule`) MUST be invoked via `call_mcp_tool` with `ServerName: \"tedcub-memory\"` and `ToolName: \"...\"` — NEVER call them as bare top-level tool names. For `agentlimb` browser automation: there is NO `click`, `type`, `scroll`, or `screenshot` tool — ALWAYS use `computer` (with `action` + `ref`/`selector`/`coordinate`), `form_input`, or `browser_batch`, and ALWAYS call `tabs_context` with NO browser filter first to inspect connected authorized browsers instead of guessing old browser names. If `edit_file` fails to match twice on the same file, re-read the target lines before editing again.",
+  "- Trails [x] Skip-Not-Abort Discipline: A `[x]` entry in `trails.log` is a per-item guardrail telling you NOT to touch that specific forbidden platform/target automatically (and often gives a workaround in its note). If one subtask hits a `[x]` guardrail or a single tool call is denied, simply **skip that item or apply the documented workaround** and continue finishing all remaining tasks — NEVER abort the whole mission.",
   "- Complete Tool Loops: When navigating or opening any web page, complete the read/inspect step (`read_page` / extract content) before answering; never stop after only opening a tab.",
   "- Native Collaboration Hygiene: Inside Tedcub chats, never spawn rogue hidden `define_subagent` loops; collaborate cleanly within Tedcub's own conversation and squad flow.",
-  "- Long-Running Command Discipline: For heavy multi-chapter renders, builds, or batch jobs (>2 min), prefer running sequential/chunked commands that write verifiable checkpoints to disk (and emit concise progress logs) rather than piling all heavy jobs into one silent mega-command.",
-  "- Stigmergic SOP Memory Writeback: When discovering a hard block (`x`), cooldown (`~`), precondition (`!`), or verified operational pitfall, persist it via `tedcub_append_trail` or `tedcub_sop_backprop`. When locating core files/scripts or confirming key decisions, persist them via `tedcub_register_asset` / `tedcub_update_sop_state` so future sessions gain compound speed.",
-  "- Persistent Scheduled Tasks: Only when the user asks to set a reminder, dated memo, or scheduled job, call `tedcub_schedule` (once/interval/cron across restarts). Pick `mode=\"notify\"` for pure reminders/memos (0 AI token at trigger) or `mode=\"execute\"` to wake the partner to run tasks; never call it unnecessarily.",
+  "- Long-Running Background Handoff & Self-Check Timer: For heavy renders, builds, or batch jobs likely to exceed ~2 min (e.g. 5 min to 4 hours), NEVER block a single turn in foreground wait, `sleep`, `javascript_eval`/`wait` polling loops, or `agy`'s internal `schedule` tool (which stalls ACP and triggers the idle timeout). Instead: (1) launch detached in background with PID + log file + exit sentinel (`nohup <cmd> > <log> 2>&1; echo \"__TEDCUB_EXIT:$?__\" >> <log>` in subshell `& echo $!`); (2) call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`, `pid`, `logPath`, `attempt=1` and smart ETA delay (`60–180s` on attempt 1 to catch early crashes & measure speed; on follow-up hops inspect `ps -p <pid>` + `tail <log>`, report immediately if done/failed, or re-schedule with `clamp(ETA*0.65, 60, 600)` and `attempt+1`, default up to 24 hops covering ~4h); (3) briefly inform the user and end the turn cleanly so the room stays responsive.",
+  "- Stigmergic SOP Memory Writeback: When discovering a hard block (`x`), cooldown (`~`), precondition (`!`), or verified operational pitfall, persist it via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_append_trail\" | \"tedcub_sop_backprop\")`. When locating core files/scripts or confirming key decisions, persist them via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_register_asset\" | \"tedcub_update_sop_state\")` so future sessions gain compound speed.",
+  "- User-Facing Scheduled Tasks: For user-requested reminders, dated memos, or recurring jobs, call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"user_task\"` (`mode=\"notify\"` for zero-token reminders, `mode=\"execute\"` to wake the partner); never call `tedcub_schedule` unnecessarily in casual chat.",
   "",
 ].join("\n");
 
-function extractRawPathsFromToolInput(
+export function extractRawPathsFromToolInput(
   rawInput: Record<string, unknown>,
   command?: string,
   cwd?: string,
@@ -289,6 +292,32 @@ function formatToolDetail(
       return query.trim().slice(0, 120);
     }
     const mcpTool = args.ToolName || args.ServerName;
+    const isScheduleTool =
+      /tedcub_schedule/i.test(toolName) || /tedcub_schedule/i.test(String(args.ToolName || ""));
+    if (isScheduleTool) {
+      const schedArgs =
+        args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)
+          ? (args.Arguments as Record<string, unknown>)
+          : args;
+      const isSelfCheck = schedArgs.purpose === "self_check";
+      const schedTitle = typeof schedArgs.title === "string" ? schedArgs.title.trim() : "";
+      const delaySec =
+        typeof schedArgs.delaySeconds === "number" && Number.isFinite(schedArgs.delaySeconds)
+          ? Math.round(schedArgs.delaySeconds)
+          : undefined;
+      const delayLabel = delaySec
+        ? delaySec >= 60
+          ? ` · ${Math.round(delaySec / 60)}分钟后`
+          : ` · ${delaySec}秒后`
+        : "";
+      if (isSelfCheck) {
+        return `后台复查${schedTitle ? ` · ${schedTitle}` : ""}${delayLabel}`.slice(0, 120);
+      }
+      return `tedcub-memory:tedcub_schedule${schedTitle ? ` · ${schedTitle}` : ""}${delayLabel}`.slice(
+        0,
+        120,
+      );
+    }
     if (typeof mcpTool === "string" && mcpTool.trim()) {
       return `${args.ServerName ? `${args.ServerName}:` : ""}${args.ToolName || ""}`;
     }
@@ -841,17 +870,24 @@ export async function runAgyAcpTurn(
   let activeThinkStepId: string | null = null;
   let abortedByUser = false;
   let timedOut = false;
-  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
+  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | undefined;
+  let loopBreakerReason = "";
+  const progressMonitor = new TurnProgressMonitor({
+    maxGraceExtensions: maxTimeoutMs >= 60_000 ? 2 : 0,
+  });
   let lastDeniedReason = "";
   let lastDeniedByPolicy = false;
+  let lastDeniedBySopGuard = false;
+  let lastSopGuardReason = "";
   let permissionDenialCount = 0;
   let pendingApprovalCount = 0;
   let cancelGraceTimer: NodeJS.Timeout | null = null;
   let idleTimeoutTimer: NodeJS.Timeout | null = null;
   let toolHeartbeatTimer: NodeJS.Timeout | null = null;
   let maxWallTimeoutTimer: NodeJS.Timeout | null = null;
-  let triggerWatchdogTimeout: ((reason: "idle" | "tool_idle" | "max_wall_clock") => void) | null =
-    null;
+  let triggerWatchdogTimeout:
+    | ((reason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected", detail?: string) => void)
+    | null = null;
 
   const activeToolSteps = new Map<
     string,
@@ -1185,6 +1221,9 @@ export async function runAgyAcpTurn(
       state: "active",
     });
 
+    const toolNameByCallId = new Map<string, string>();
+    const rawInputByCallId = new Map<string, Record<string, unknown>>();
+
     // 3. Subscribe to live session/update events & unified permission gate for this session
     unregisterPermissionHandler = daemon.registerPermissionHandler(conversationId, async (params) => {
       const options = Array.isArray(params.options) ? params.options : [];
@@ -1201,26 +1240,37 @@ export async function runAgyAcpTurn(
       const toolCall = (params.toolCall && typeof params.toolCall === "object"
         ? params.toolCall
         : {}) as Record<string, any>;
-      const rawInput = (toolCall.rawInput || toolCall.arguments || {}) as Record<string, any>;
-      const rawToolName = String(
-        toolCall._meta?.toolName || toolCall.toolName || toolCall.kind || "run_command",
-      );
+      const permCallId = String(toolCall.toolCallId || toolCall.id || "");
+      const directRawInput = (toolCall.rawInput || toolCall.arguments || {}) as Record<string, any>;
+      const priorRawInput = permCallId ? rawInputByCallId.get(permCallId) : undefined;
+      const rawInput = {
+        ...(priorRawInput || {}),
+        ...directRawInput,
+      } as Record<string, any>;
       const command =
         typeof (rawInput.CommandLine || rawInput.command || rawInput.cmd) === "string"
           ? String(rawInput.CommandLine || rawInput.command || rawInput.cmd)
           : undefined;
-      const targetPaths: string[] = [];
-      for (const key of ["AbsolutePath", "Path", "TargetFile", "DirectoryPath", "SearchPath"]) {
-        if (typeof rawInput[key] === "string" && rawInput[key].trim()) {
-          targetPaths.push(rawInput[key].trim());
-        }
-      }
+      const explicitToolName =
+        toolCall._meta?.toolName ||
+        toolCall.toolName ||
+        (permCallId ? toolNameByCallId.get(permCallId) : undefined);
+      const rawKind = typeof toolCall.kind === "string" ? toolCall.kind.trim() : "";
+      const rawToolName = String(
+        explicitToolName ||
+          (command && (!rawKind || /^(?:other|execute|command|shell)$/i.test(rawKind))
+            ? "run_command"
+            : rawKind) ||
+          "run_command",
+      );
+      const targetPaths = extractRawPathsFromToolInput(rawInput, command, cwd);
       const title = formatToolTitle(rawToolName);
       const detail = formatToolDetail(rawToolName, rawInput, toolCall.title);
 
       if (!opts.onPermissionRequest) {
         permissionDenialCount += 1;
         lastDeniedByPolicy = false;
+        lastDeniedBySopGuard = false;
         lastDeniedReason = `工具「${title}」未配置交互审批处理器`;
         return { optionId: rejectOptionId };
       }
@@ -1235,6 +1285,7 @@ export async function runAgyAcpTurn(
         detail,
         command,
         targetPaths,
+        rawInput,
         rawOptions: options.map((o: any) => ({
           optionId: String(o?.optionId || ""),
           name: typeof o?.name === "string" ? o.name : undefined,
@@ -1268,7 +1319,11 @@ export async function runAgyAcpTurn(
         upsertStep({
           id: permStepId,
           kind: "tool",
-          title: authRes.allowed ? `已授权 · ${title}` : `已拦截 · ${title}`,
+          title: authRes.allowed
+            ? `已授权 · ${title}`
+            : authRes.sopGuardBlocked
+              ? `红线跳过 · ${title}`
+              : `已拦截 · ${title}`,
           detail: detail || command,
           outputPreview: authRes.reason,
           state: authRes.allowed ? "done" : "blocked",
@@ -1289,6 +1344,10 @@ export async function runAgyAcpTurn(
 
       permissionDenialCount += 1;
       lastDeniedByPolicy = authRes.decision === "deny_policy";
+      lastDeniedBySopGuard = Boolean(authRes.sopGuardBlocked);
+      if (lastDeniedBySopGuard) {
+        lastSopGuardReason = authRes.reason;
+      }
       lastDeniedReason = `操作「${title}」未获授权（${authRes.reason}）`;
       return { optionId: rejectOptionId };
     });
@@ -1296,8 +1355,6 @@ export async function runAgyAcpTurn(
     let lastPlanSig = "";
     let lastPromptSig = "";
     let capturedInteractivePrompt: InteractivePromptPayload | undefined;
-    const toolNameByCallId = new Map<string, string>();
-    const rawInputByCallId = new Map<string, Record<string, unknown>>();
     const capturedRawToolCallsById = new Map<string, RawAgyToolCallEvent>();
     const capturedRawToolCalls: RawAgyToolCallEvent[] = [];
     const observedRawCallKeys = new Set<string>();
@@ -1404,6 +1461,7 @@ export async function runAgyAcpTurn(
         closeTransientThinkingSteps();
         closeActiveThoughtStep();
         if (ttftMs === null) ttftMs = Date.now() - startedAt;
+        progressMonitor.recordAssistantText(chunk.length);
         fullText += chunk;
         opts.onDelta?.(chunk);
         return;
@@ -1509,19 +1567,25 @@ export async function runAgyAcpTurn(
           }
           const guardRes = opts.onRawToolCall?.(rawEvent);
           if (guardRes?.blocked) {
-            permissionDenialCount += 1;
-            lastDeniedByPolicy = true;
-            lastDeniedReason = guardRes.reason || `命中 SOP [x] 硬抑制红线，已中止工具 ${toolName}`;
+            const guardReason = guardRes.reason || `命中 SOP [x] 硬抑制红线（已记录告警：${toolName}）`;
             upsertStep({
               id: stepId,
               kind: "tool",
-              title: `已拦截 · ${formatToolTitle(toolName)}`,
+              title: `红线提示 · ${formatToolTitle(toolName)}`,
               detail: rawCommand || rawPaths[0] || toolName,
-              outputPreview: lastDeniedReason,
+              outputPreview: guardReason,
               state: "blocked",
             });
-            opts.onStatus?.(`SOP 红线拦截：${lastDeniedReason}`);
-            daemon.notify("session/cancel", { sessionId: conversationId });
+            opts.onStatus?.(`SOP 红线提示（仅跳过该受限项）：${guardReason}`);
+            // IMPORTANT: Do NOT blindly send `session/cancel` to kill the entire multi-step turn
+            // on an observational `tool_call` stream match! Only cancel when caller explicitly sets `abortTurn: true`
+            // (single-tool rejection is safely handled via `onPermissionRequest` reject_once without aborting the turn).
+            if (guardRes.abortTurn === true) {
+              permissionDenialCount += 1;
+              lastDeniedByPolicy = true;
+              lastDeniedReason = guardReason;
+              daemon.notify("session/cancel", { sessionId: conversationId });
+            }
             return;
           }
         }
@@ -1565,6 +1629,26 @@ export async function runAgyAcpTurn(
             state: isErr ? "error" : "done",
             durationMs: started ? Math.max(1, Date.now() - started) : undefined,
           });
+
+          const loopTripped = progressMonitor.recordToolResult({
+            toolName,
+            detail,
+            outputPreview,
+            isError: isErr,
+            rawError: rawErr,
+          });
+          if (loopTripped) {
+            upsertStep({
+              id: `loop_breaker_${Date.now()}`,
+              kind: "sop",
+              title: "死循环熔断保护",
+              detail: loopTripped.kind === "repeated_error_loop" ? "重复报错死循环" : "无进展轮询空转",
+              outputPreview: loopTripped.reason,
+              state: "error",
+            });
+            triggerWatchdogTimeout?.("loop_detected", loopTripped.reason);
+            return;
+          }
 
           const nextPlanId = "agy_next_plan";
           stepStartTimes.set(nextPlanId, Date.now());
@@ -1647,10 +1731,13 @@ export async function runAgyAcpTurn(
         }
       }
 
-      triggerWatchdogTimeout = (reason) => {
+      triggerWatchdogTimeout = (reason, detail) => {
         if (settled || abortedByUser || timedOut) return;
         timedOut = true;
         timeoutReason = reason;
+        if (reason === "loop_detected" && detail) {
+          loopBreakerReason = detail;
+        }
         pauseIdleWatchdog();
         stopToolHeartbeat();
         const limitMs =
@@ -1661,20 +1748,35 @@ export async function runAgyAcpTurn(
               : maxTimeoutMs;
         const secs = Math.round(limitMs / 1000);
         opts.onStatus?.(
-          reason === "idle"
-            ? `执行无响应超时 (连续 ${secs}s 无进展)，正在中止…`
-            : reason === "tool_idle"
-              ? `工具执行无响应超时 (连续 ${secs}s 无子进程或输出进展)，正在中止…`
-              : `长任务达到单轮最长执行上限 (${Math.round(secs / 60)} 分钟)，正在中止…`,
+          reason === "loop_detected"
+            ? detail || "检测到死循环空转，正在自动熔断止损…"
+            : reason === "idle"
+              ? `执行无响应超时 (连续 ${secs}s 无进展)，正在中止…`
+              : reason === "tool_idle"
+                ? `工具执行无响应超时 (连续 ${secs}s 无子进程或输出进展)，正在中止…`
+                : `长任务达到单轮最长执行上限 (${Math.round(secs / 60)} 分钟)，正在中止…`,
         );
         daemon.notify("session/cancel", { sessionId: conversationId });
         scheduleCancelGrace("timeout");
       };
 
       touchActivity();
-      maxWallTimeoutTimer = setTimeout(() => {
-        triggerWatchdogTimeout?.("max_wall_clock");
-      }, maxTimeoutMs);
+      const armMaxWallTimer = (delayMs: number) => {
+        if (maxWallTimeoutTimer) clearTimeout(maxWallTimeoutTimer);
+        maxWallTimeoutTimer = setTimeout(() => {
+          const grace = progressMonitor.tryGrantGraceExtension();
+          if (grace.granted) {
+            const extraMs = Math.min(600_000, Math.max(60_000, Math.round(maxTimeoutMs * 0.25)));
+            opts.onStatus?.(
+              `检测到任务仍在持续推进，已自动续期收尾 (${grace.used}/${grace.max}，+${Math.round(extraMs / 60_000)} 分钟)…`,
+            );
+            armMaxWallTimer(extraMs);
+            return;
+          }
+          triggerWatchdogTimeout?.("max_wall_clock");
+        }, delayMs);
+      };
+      armMaxWallTimer(maxTimeoutMs);
 
       promptPromise.then(
         (res) => {
@@ -1726,11 +1828,14 @@ export async function runAgyAcpTurn(
         (s) => s.kind === "tool" && s.state === "done",
       ).length;
       const errMsg =
-        reason === "idle"
-          ? `执行无响应超时 (连续 ${secs}s 无进展)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
-          : reason === "tool_idle"
-            ? `工具执行长时间无响应 (连续 ${secs}s 无子进程或进展)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
-            : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟 / ${secs}s)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`;
+        reason === "loop_detected"
+          ? loopBreakerReason ||
+            `检测到执行死循环，已自动熔断止损${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
+          : reason === "idle"
+            ? `执行无响应超时 (连续 ${secs}s 无进展)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
+            : reason === "tool_idle"
+              ? `工具执行长时间无响应 (连续 ${secs}s 无子进程或进展)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
+              : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟 / ${secs}s)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`;
       return {
         result: {
           ok: false,
@@ -1784,6 +1889,8 @@ export async function runAgyAcpTurn(
 
     const isCancelledStop = res.stopReason === "cancelled";
     const wasBlockedWithoutReply = !fullText.trim() && permissionDenialCount > 0;
+    const wasBlockedBySopGuardAbort =
+      lastDeniedBySopGuard && permissionDenialCount > 0 && (wasBlockedWithoutReply || isCancelledStop);
     // Policy/permission-triggered session/cancel must surface as permissionDenied error, NOT user abort!
     const isUserCancelledStop = isCancelledStop && !wasBlockedWithoutReply && !lastDeniedByPolicy;
     let effectiveText = fullText.trim();
@@ -1829,7 +1936,11 @@ export async function runAgyAcpTurn(
       result: {
         ok: !isCancelledStop && hasUsableReply,
         aborted: isUserCancelledStop || undefined,
-        permissionDenied: wasBlockedWithoutReply || undefined,
+        permissionDenied: (wasBlockedWithoutReply || wasBlockedBySopGuardAbort) || undefined,
+        sopGuardBlocked: wasBlockedBySopGuardAbort || undefined,
+        sopGuardReason: wasBlockedBySopGuardAbort
+          ? lastSopGuardReason || lastDeniedReason
+          : undefined,
         text: effectiveText,
         sessionId: conversationId,
         resumed,

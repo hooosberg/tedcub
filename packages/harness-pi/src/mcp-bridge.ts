@@ -185,7 +185,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_schedule",
     description:
-      "On-demand persistent local scheduler (one-shot, interval, or 5-field local cron; survives restarts). Choose `mode` deliberately: use `mode=\"notify\"` for reminders/memos/notifications (zero LLM cost at trigger time), or `mode=\"execute\"` to wake up the assigned AI partner to perform work.",
+      "On-demand persistent local scheduler (survives restarts). Supports two purposes: (1) user-requested reminders/schedules (`purpose=\"user_task\"`, with `mode=\"notify\"` for 0-token alerts or `mode=\"execute\"` to run work); (2) AI autonomous background-job check-ins (`purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`) when launching >2 min detached scripts/renders/builds so the current turn exits cleanly without timing out and wakes up at an adaptive ETA to inspect PID/log.",
     inputSchema: {
       type: "object",
       properties: {
@@ -200,11 +200,17 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
           type: "string",
           enum: ["notify", "execute"],
           description:
-            "notify = lightweight reminder/memo notification only (no AI wake-up, 0 token cost); execute = wake up the assigned AI partner to execute the task",
+            "notify = lightweight reminder/memo notification only (no AI wake-up, 0 token cost); execute = wake up the assigned AI partner to execute/check the task",
+        },
+        purpose: {
+          type: "string",
+          enum: ["user_task", "self_check"],
+          description:
+            "user_task = user-requested reminder/cron (default); self_check = AI self-scheduled one-shot follow-up to inspect a detached long-running background job (forces execute + once)",
         },
         prompt: {
           type: "string",
-          description: "Reminder text (for notify) or instruction sent to AI when triggered (for execute). Required for create.",
+          description: "Reminder text (for notify) or check-in/execution instruction sent to AI when triggered (for execute). Required for create.",
         },
         kind: {
           type: "string",
@@ -213,7 +219,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
         },
         delaySeconds: {
           type: "number",
-          description: "For once: seconds from now (e.g. 300 for 5 minutes later; preferred for relative delays)",
+          description: "For once: seconds from now (e.g. 120 for 2 minutes later). For self_check: use 60-180s first check to catch early crashes & measure speed, then ETA*0.65 clamped to 60-600s.",
         },
         runAt: {
           type: "string",
@@ -228,6 +234,11 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
           description: "For cron: 5-field local-time cron expression (e.g. '0 9 * * *' for daily 09:00)",
         },
         maxRuns: { type: "number", description: "Optional max executions before auto-completing" },
+        pid: { type: "number", description: "For self_check: detached background process PID" },
+        logPath: { type: "string", description: "For self_check: background log/status file path for tail inspection" },
+        attempt: { type: "number", description: "For self_check: current check-in hop number (default 1)" },
+        maxAttempts: { type: "number", description: "For self_check: max consecutive auto check-ins before reporting to user (default 8)" },
+        estimatedSeconds: { type: "number", description: "For self_check: estimated total remaining seconds" },
         roomId: { type: "string", description: "Optional target room ID (defaults to active room)" },
         personaId: { type: "string", description: "Optional assigned persona ID (defaults to active speaking partner)" },
         allRooms: { type: "boolean", description: "For list: set true to list tasks across all rooms" },

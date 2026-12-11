@@ -2,6 +2,7 @@ import type {
   ScheduledTask,
   ScheduledTaskKind,
   ScheduledTaskMode,
+  ScheduledTaskPurpose,
   SopKernel,
 } from "@chat-sop/sop-kernel";
 
@@ -10,6 +11,7 @@ export interface TedcubScheduleParams {
   taskId?: string;
   title?: string;
   mode?: string;
+  purpose?: string;
   prompt?: string;
   kind?: string;
   delaySeconds?: number;
@@ -20,10 +22,21 @@ export interface TedcubScheduleParams {
   roomId?: string;
   personaId?: string;
   allRooms?: boolean;
+  pid?: number;
+  logPath?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  estimatedSeconds?: number;
+  jobStartedAt?: string;
 }
 
 function formatTaskLine(task: ScheduledTask): string {
-  const modeLabel = task.mode === "notify" ? "notify/提醒" : "execute/执行";
+  const modeLabel =
+    task.purpose === "self_check"
+      ? `self_check/后台复查 #${task.selfCheckMeta?.attempt ?? 1}/${task.selfCheckMeta?.maxAttempts ?? 24}`
+      : task.mode === "notify"
+        ? "notify/提醒"
+        : "execute/执行";
   const ownerLabel = task.personaName ? `@${task.personaName}` : task.personaId || "-";
   const kindLabel =
     task.kind === "once"
@@ -32,7 +45,11 @@ function formatTaskLine(task: ScheduledTask): string {
         ? `every ${task.intervalSeconds ?? 0}s`
         : `cron "${task.cronExpr || ""}"`;
   const nextLabel = task.nextRunAt ? `next=${task.nextRunAt}` : "next=none";
-  return `- [${task.status} | ${modeLabel}] ${task.id} | "${task.title}" | owner=${ownerLabel} | room=${task.roomName} (${task.roomId}) | ${kindLabel} | ${nextLabel} | runs=${task.runCount}`;
+  const metaParts: string[] = [];
+  if (task.selfCheckMeta?.pid) metaParts.push(`pid=${task.selfCheckMeta.pid}`);
+  if (task.selfCheckMeta?.logPath) metaParts.push(`log=${task.selfCheckMeta.logPath}`);
+  const metaSuffix = metaParts.length > 0 ? ` | ${metaParts.join(" | ")}` : "";
+  return `- [${task.status} | ${modeLabel}] ${task.id} | "${task.title}" | owner=${ownerLabel} | room=${task.roomName} (${task.roomId}) | ${kindLabel} | ${nextLabel} | runs=${task.runCount}${metaSuffix}`;
 }
 
 export function executeTedcubScheduleTool(
@@ -78,29 +95,77 @@ export function executeTedcubScheduleTool(
     if (!prompt) {
       return { ok: false, text: "create 需要提供 prompt（提醒内容或到点执行的指令）。" };
     }
+    const purpose: ScheduledTaskPurpose =
+      params.purpose === "self_check" ? "self_check" : "user_task";
     const inferredKind: ScheduledTaskKind =
-      params.kind === "cron" || params.kind === "interval" || params.kind === "once"
-        ? params.kind
-        : params.cronExpr?.trim()
-          ? "cron"
-          : typeof params.intervalSeconds === "number"
-            ? "interval"
-            : "once";
+      purpose === "self_check"
+        ? "once"
+        : params.kind === "cron" || params.kind === "interval" || params.kind === "once"
+          ? params.kind
+          : params.cronExpr?.trim()
+            ? "cron"
+            : typeof params.intervalSeconds === "number"
+              ? "interval"
+              : "once";
     const resolvedMode: ScheduledTaskMode =
-      params.mode === "notify" ? "notify" : "execute";
+      purpose === "self_check" ? "execute" : params.mode === "notify" ? "notify" : "execute";
+
+    const attempt =
+      typeof params.attempt === "number" && Number.isFinite(params.attempt) && params.attempt >= 1
+        ? Math.round(params.attempt)
+        : 1;
+    const maxAttempts =
+      typeof params.maxAttempts === "number" &&
+      Number.isFinite(params.maxAttempts) &&
+      params.maxAttempts >= 1
+        ? Math.min(48, Math.round(params.maxAttempts))
+        : 24;
+
+    if (purpose === "self_check" && attempt > maxAttempts) {
+      return {
+        ok: false,
+        text: `已达到连续自动复查上限（${attempt}/${maxAttempts} 次），请停止继续自动定时，直接向用户汇报当前后台任务状态与日志路径。`,
+      };
+    }
+
+    const rawDelay =
+      typeof params.delaySeconds === "number" && Number.isFinite(params.delaySeconds)
+        ? params.delaySeconds
+        : undefined;
+    const delaySeconds =
+      purpose === "self_check" && rawDelay !== undefined
+        ? Math.min(3600, Math.max(15, Math.round(rawDelay)))
+        : rawDelay;
 
     const task = kernel.createScheduledTask({
       title: typeof params.title === "string" ? params.title : undefined,
       mode: resolvedMode,
+      purpose,
+      selfCheckMeta:
+        purpose === "self_check"
+          ? {
+              pid:
+                typeof params.pid === "number" && Number.isInteger(params.pid) && params.pid > 0
+                  ? params.pid
+                  : undefined,
+              logPath: typeof params.logPath === "string" ? params.logPath : undefined,
+              attempt,
+              maxAttempts,
+              estimatedSeconds:
+                typeof params.estimatedSeconds === "number" &&
+                Number.isFinite(params.estimatedSeconds) &&
+                params.estimatedSeconds > 0
+                  ? Math.round(params.estimatedSeconds)
+                  : undefined,
+              jobStartedAt: typeof params.jobStartedAt === "string" ? params.jobStartedAt : undefined,
+            }
+          : undefined,
       roomId: targetRoomId,
       personaId: targetPersonaId,
       prompt,
       kind: inferredKind,
       runAt: typeof params.runAt === "string" ? params.runAt : undefined,
-      delaySeconds:
-        typeof params.delaySeconds === "number" && Number.isFinite(params.delaySeconds)
-          ? params.delaySeconds
-          : undefined,
+      delaySeconds,
       intervalSeconds:
         typeof params.intervalSeconds === "number" && Number.isFinite(params.intervalSeconds)
           ? params.intervalSeconds
@@ -114,7 +179,10 @@ export function executeTedcubScheduleTool(
     });
     return {
       ok: true,
-      text: `已创建定时任务：\n${formatTaskLine(task)}`,
+      text:
+        purpose === "self_check"
+          ? `已设置后台任务复查定时（请简洁告知用户后立即结束本轮等待唤醒）：\n${formatTaskLine(task)}`
+          : `已创建定时任务：\n${formatTaskLine(task)}`,
       data: { task },
     };
   }

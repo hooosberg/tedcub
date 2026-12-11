@@ -318,10 +318,18 @@ function matchesCommandRule(command: string, rulePattern: string): boolean {
   return wildcardToRegex(rulePattern).test(command);
 }
 
+const SAFE_ENV_TEMPLATE_BASENAME_RE =
+  /^\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template|dist|schema|defaults?)$/i;
+
 function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
   const normTarget = normalizeDirPath(targetPath);
   const trimmed = pattern.trim();
   if (!trimmed) return false;
+
+  // Never treat non-secret template files (.env.example, .env.sample, .env.template, etc.) as secrets
+  if (trimmed === "**/.env.*" && SAFE_ENV_TEMPLATE_BASENAME_RE.test(path.basename(normTarget))) {
+    return false;
+  }
 
   if (trimmed.includes("*")) {
     const normalizedPattern = trimmed.startsWith("~")

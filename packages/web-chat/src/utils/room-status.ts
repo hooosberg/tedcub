@@ -7,9 +7,9 @@
  *     ──(turn starts)──▶ typing (green "正在打字...")
  *     ──(background approval needed)──▶ waiting_approval (orange "等待确认" + pulsing dot)
  *     ──(approval resolved)──▶ typing
- *     ──(turn completes while user is away)──▶ awaiting_reply (orange "等待回复" + orange dot)
- *     ──(turn fails while user is away)──▶ error (rose "回复异常" + dot)
- *     ──(user clicks into room / views live completion)──▶ idle
+ *     ──(turn completes, whether viewing or away)──▶ awaiting_reply (orange "有新回复" + orange dot)
+ *     ──(turn fails, whether viewing or away)──▶ error (rose "回复异常" + dot)
+ *     ──(user clicks room, interacts in chat/composer, or sends follow-up)──▶ idle
  */
 
 export type RoomActivityStatus =
@@ -21,6 +21,28 @@ export type RoomActivityStatus =
 
 export type LiveRoomTurnStatus = "typing" | "waiting_approval";
 export type UnreadRoomStatus = "awaiting_reply" | "error";
+export type TerminalTurnStatus = "completed" | "aborted" | "error";
+
+/**
+ * Resolves the sidebar unread badge status when a turn ends.
+ * - `completed` always surfaces `"awaiting_reply"` (including for the currently open room)
+ *   until the user clicks the room, clicks/types in the chat/composer, or sends the next turn.
+ * - `error` always surfaces `"error"` until acknowledged.
+ * - `aborted` only surfaces `"awaiting_reply"` when user is away and partial output was saved
+ *   so manual Stop in the foreground does not trigger a "New reply" badge.
+ */
+export function resolveTerminalUnreadStatus(params: {
+  status: TerminalTurnStatus;
+  isViewingNow: boolean;
+  partialSaved?: boolean;
+}): UnreadRoomStatus | null {
+  if (params.status === "completed") return "awaiting_reply";
+  if (params.status === "error") return "error";
+  if (params.status === "aborted" && !params.isViewingNow && params.partialSaved) {
+    return "awaiting_reply";
+  }
+  return null;
+}
 
 const UNREAD_STATUS_STORAGE_KEY = "tedcub_sidebar_unread_room_status_v1";
 

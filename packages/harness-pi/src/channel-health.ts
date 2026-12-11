@@ -38,6 +38,7 @@ export interface ChannelProbeResult {
   httpStatus?: number;
   reachable?: boolean;
   retryable?: boolean;
+  standby?: boolean;
   targetUrl?: string;
 }
 
@@ -71,6 +72,10 @@ export interface ChannelProbeTarget {
   apiKey?: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** True when an on-demand local service (e.g. Ollama) is intentionally asleep with models ready. */
+  dormantStandby?: boolean;
+  /** True when an on-demand local service is installed/idle but has no models pulled yet. */
+  dormantNoModels?: boolean;
 }
 
 export interface ChannelFailureClassificationInput {
@@ -822,6 +827,33 @@ export class ChannelHealthMonitor {
         probedAt,
       });
     } catch (err) {
+      const formattedErr = formatProbeError(err);
+      const isConnRefused = /ECONNREFUSED/i.test(formattedErr);
+      if (target.mode === "ollama" && isConnRefused && target.dormantStandby) {
+        return finish({
+          ok: true,
+          reachable: true,
+          retryable: false,
+          standby: true,
+          stage: "local",
+          targetUrl: probeUrl,
+          latencyMs: 1,
+          detail: "按需休眠待命 · 0功耗（发消息自动拉起）",
+          probedAt,
+        });
+      }
+      if (target.mode === "ollama" && isConnRefused && target.dormantNoModels) {
+        return finish({
+          ok: false,
+          reachable: false,
+          retryable: false,
+          stage: "local",
+          targetUrl: probeUrl,
+          latencyMs: 1,
+          error: "本地尚无已拉取模型，请先展开拉取模型",
+          probedAt,
+        });
+      }
       return finish({
         ok: false,
         reachable: false,
@@ -829,7 +861,7 @@ export class ChannelHealthMonitor {
         stage: "dns_tcp_tls",
         targetUrl: probeUrl,
         latencyMs: Math.max(1, this.now() - start),
-        error: formatProbeError(err),
+        error: formattedErr,
         probedAt,
       });
     } finally {
@@ -1048,7 +1080,9 @@ export class ChannelHealthMonitor {
           : circuitState === "flaky"
             ? `偶发波动 · ${fluencyScore}分`
             : rec.lastProbe?.ok
-              ? `通畅 · ${fluencyScore}分 (${rec.lastProbe.latencyMs}ms)`
+              ? rec.lastProbe.standby
+                ? "休眠待命 · 0功耗"
+                : `通畅 · ${fluencyScore}分 (${rec.lastProbe.latencyMs}ms)`
               : sampleCount > 0
                 ? `通畅 · ${fluencyScore}分`
                 : "通畅 · 待命";
@@ -1061,7 +1095,9 @@ export class ChannelHealthMonitor {
           : circuitState === "flaky"
             ? `Flaky · ${fluencyScore}`
             : rec.lastProbe?.ok
-              ? `Healthy · ${fluencyScore} (${rec.lastProbe.latencyMs}ms)`
+              ? rec.lastProbe.standby
+                ? "Standby · 0W"
+                : `Healthy · ${fluencyScore} (${rec.lastProbe.latencyMs}ms)`
               : sampleCount > 0
                 ? `Healthy · ${fluencyScore}`
                 : "Healthy · Ready";

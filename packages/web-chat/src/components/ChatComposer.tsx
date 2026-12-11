@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Popover from "@radix-ui/react-popover";
 import {
   ArrowUp,
@@ -262,8 +262,13 @@ export function ChatComposer({
   const { language } = useAppPreferences();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRefExternal ?? internalRef;
+  const composerRootRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
+  const [mentionPopoverLayout, setMentionPopoverLayout] = useState<{
+    placement: "above" | "below";
+    maxHeightPx: number;
+  }>({ placement: "above", maxHeightPx: 320 });
 
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -700,6 +705,47 @@ export function ChatComposer({
     (!disabled || (streaming && allowSendWhileStreaming));
   const hasTopAttachmentsZone = attachments.length > 0 || dragActive;
 
+  useLayoutEffect(() => {
+    if (!activeTrigger) return;
+    const updateLayout = () => {
+      const root = composerRootRef.current;
+      if (!root || typeof window === "undefined") return;
+      const rect = root.getBoundingClientRect();
+      let scrollParent: HTMLElement | null = root.parentElement;
+      while (scrollParent) {
+        const overflowY = window.getComputedStyle(scrollParent).overflowY;
+        if (overflowY === "auto" || overflowY === "scroll" || overflowY === "hidden") {
+          break;
+        }
+        scrollParent = scrollParent.parentElement;
+      }
+      const parentRect = scrollParent?.getBoundingClientRect();
+      const topBoundary = Math.max(56, (parentRect?.top ?? 52) + 8);
+      const bottomBoundary = Math.min(
+        window.innerHeight - 12,
+        (parentRect?.bottom ?? window.innerHeight) - 8,
+      );
+      const spaceAbove = Math.floor(rect.top - topBoundary - 8);
+      const spaceBelow = Math.floor(bottomBoundary - rect.bottom - 8);
+      const cap = Math.min(352, Math.floor(window.innerHeight * 0.52));
+
+      if (spaceAbove < 190 && spaceBelow > spaceAbove + 36) {
+        setMentionPopoverLayout({
+          placement: "below",
+          maxHeightPx: Math.max(140, Math.min(cap, spaceBelow)),
+        });
+      } else {
+        setMentionPopoverLayout({
+          placement: "above",
+          maxHeightPx: Math.max(140, Math.min(cap, spaceAbove)),
+        });
+      }
+    };
+    updateLayout();
+    window.addEventListener("resize", updateLayout);
+    return () => window.removeEventListener("resize", updateLayout);
+  }, [activeTrigger, value, attachments.length]);
+
   useEffect(() => {
     if (!activeTrigger || suggestions.length === 0) return;
     const container = mentionListRef.current;
@@ -712,6 +758,7 @@ export function ChatComposer({
 
   return (
     <div
+      ref={composerRootRef}
       onDragOver={(e) => {
         e.preventDefault();
         setDragActive(true);
@@ -726,7 +773,12 @@ export function ChatComposer({
     >
       {/* Modular Context Editor Trigger Popover (`@` Persona Mention with Default Multi-Select) */}
       {activeTrigger && (
-        <div className="absolute bottom-full left-0 right-0 z-30 mb-2 flex max-h-[min(22rem,52vh)] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xl">
+        <div
+          style={{ maxHeight: `${mentionPopoverLayout.maxHeightPx}px` }}
+          className={`absolute left-0 right-0 z-30 flex flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xl ${
+            mentionPopoverLayout.placement === "below" ? "top-full mt-2" : "bottom-full mb-2"
+          }`}
+        >
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-1.5">
             <span className="text-[10.5px] font-medium text-slate-500">
               {activeTrigger.plugin.headerText}

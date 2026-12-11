@@ -344,10 +344,14 @@ function terminateRoomBackgroundWork(
   } else {
     void squadRunner.stopFlowByRoom(roomId, "group", { reason }).catch(() => {});
   }
-  if (reason === "room_deleted") {
+  if (shouldAbandonSquad || reason === "room_deleted") {
     for (const st of kernel.listScheduledTasks({ roomId, status: "active" })) {
       try {
-        kernel.updateScheduledTask(st.id, { status: "paused" });
+        if (st.purpose === "self_check" && shouldAbandonSquad) {
+          kernel.deleteScheduledTask(st.id);
+        } else if (reason === "room_deleted") {
+          kernel.updateScheduledTask(st.id, { status: "paused" });
+        }
       } catch {
         // ignore
       }
@@ -2585,11 +2589,29 @@ app.post("/api/rooms/:id/abort", async (c) => {
   return c.json({ ok: true, aborted, settled, roomId });
 });
 
+app.get("/api/rooms/:id/rewind/preview", (c) => {
+  const roomId = c.req.param("id");
+  const messageId = String(c.req.query("messageId") || "").trim();
+  const mode = c.req.query("mode") === "before" ? "before" : "after";
+  if (!messageId) {
+    return c.json({ error: "messageId is required" }, 400);
+  }
+  try {
+    const preview = kernel.previewRewindToMessage(roomId, messageId, mode);
+    return c.json({ preview });
+  } catch (err) {
+    return c.json({ error: (err as Error).message }, 400);
+  }
+});
+
 app.post("/api/rooms/:id/rewind", async (c) => {
   const roomId = c.req.param("id");
   const body = await c.req.json();
   const messageId = String(body.messageId || "").trim();
   const mode = body.mode === "before" ? "before" : "after";
+  const revertPaths = Array.isArray(body.revertPaths)
+    ? body.revertPaths.filter((p: unknown): p is string => typeof p === "string" && p.trim().length > 0)
+    : undefined;
   if (!messageId) {
     return c.json({ error: "messageId is required" }, 400);
   }
@@ -2599,7 +2621,12 @@ app.post("/api/rooms/:id/rewind", async (c) => {
   engine.abortRoomTurn(roomId, "room_rewound");
   activeTurnHub.forceAbortRoom(roomId);
   try {
-    const rewind = kernel.rewindRoomToMessage(roomId, messageId, mode);
+    const rewind = kernel.rewindRoomToMessage(
+      roomId,
+      messageId,
+      mode,
+      revertPaths && revertPaths.length > 0 ? { revertPaths } : undefined,
+    );
     // Always return the continuous multi-segment window (omitting segmentId) so rewinding
     // the first message(s) after a segment rollover never wipes earlier history off screen.
     const segment = kernel.getSegmentMessages(roomId);

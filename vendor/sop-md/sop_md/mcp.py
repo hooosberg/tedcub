@@ -29,7 +29,7 @@ MCP_SERVER_INSTRUCTIONS = (
     "SOP.md v0.3 plain-text workflow contract & routing MCP server. "
     "Before scanning project folders for multi-step workflows, releases, or external channels: "
     "1) Call `sop_activate(workspace=<project_abs_path>, query=<intent>)` to load matched Master/Sub-SOPs, active `run.yaml` resume state, Field Notes, and relevant routing guardrails (pass `query=\"*\"` or omit `query` for a workspace startup catalog & health summary). "
-    "2) Call `sop_smell(workspace=<project_abs_path>)` when planning external channel/target selection. "
+    "2) Call `sop_smell(workspace=<project_abs_path>)` when planning external channel/target selection; treat `[x]` hard-inhibited targets as per-item skip-not-abort guardrails (skip only the restricted target or apply its documented workaround; never abort remaining tasks). "
     "3) Record 1-line channel outcomes via `sop_trail` and durable structural lessons via `sop_backprop`."
 )
 

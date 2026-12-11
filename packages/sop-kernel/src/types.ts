@@ -256,6 +256,7 @@ export interface ChatMessage {
     reviewStatus?: "done" | "error";
     originContext?: GroupOriginContext;
     toolCalls?: Array<{ name: string; status: "allowed" | "blocked"; summary: string }>;
+    fileMutations?: FileMutationRecord[];
     steps?: ExecutionStep[];
     plan?: TaskPlanStep[];
     interactivePrompt?: InteractivePromptPayload;
@@ -607,6 +608,47 @@ export interface ConversationSummaryBaton {
 
 export type RewindMode = "after" | "before";
 
+export type FileMutationAction = "created" | "modified" | "touched";
+export type FileMutationSource = "builtin" | "agy-acp" | "external-cli";
+
+export interface FileMutationRecord {
+  path: string;
+  action: FileMutationAction;
+  /** Path to pre-edit snapshot inside `<dataDir>/rewind-backups/<roomId>/` when safely captured */
+  backupPath?: string;
+  /** SHA-256 hex digest of file bytes before mutation (when modified & captured) */
+  preHash?: string;
+  /** SHA-256 hex digest of file bytes at end of turn (used to warn on manual post-turn edits) */
+  postHash?: string;
+  source: FileMutationSource;
+  toolName?: string;
+}
+
+export interface RewindFilePreviewItem {
+  path: string;
+  action: FileMutationAction;
+  reversible: boolean;
+  conflict?: boolean;
+  conflictKind?: "modified" | "deleted";
+  source: FileMutationSource;
+  toolName?: string;
+  existsNow: boolean;
+}
+
+export interface RewindPreviewResult {
+  roomId: string;
+  targetMessageId: string;
+  mode: RewindMode;
+  removedCount: number;
+  files: RewindFilePreviewItem[];
+}
+
+export interface RewindFileActionResult {
+  path: string;
+  status: "trashed" | "restored" | "skipped" | "error";
+  reason?: string;
+}
+
 export interface RewindResult {
   rewindId: string;
   roomId: string;
@@ -616,6 +658,13 @@ export interface RewindResult {
   activeSegmentId: string;
   restoredInputText?: string;
   restoredAttachments?: ChatAttachment[];
+  fileRewind?: {
+    revertedCount: number;
+    trashedCount: number;
+    restoredCount: number;
+    skippedCount: number;
+    results: RewindFileActionResult[];
+  };
   room: VirtualRoom;
 }
 
@@ -744,11 +793,29 @@ export interface SquadLiveFlowSnapshot {
 export type ScheduledTaskMode = "notify" | "execute";
 export type ScheduledTaskKind = "once" | "interval" | "cron";
 export type ScheduledTaskStatus = "active" | "paused" | "completed" | "error";
+export type ScheduledTaskPurpose = "user_task" | "self_check";
+
+export interface ScheduledTaskSelfCheckMeta {
+  /** Optional OS PID of the detached background job being monitored */
+  pid?: number;
+  /** Optional log or status file path for 1-command inspection */
+  logPath?: string;
+  /** Current self-check hop index (1-based) */
+  attempt?: number;
+  /** Maximum consecutive self-check hops before forcing a human-facing status wrap-up */
+  maxAttempts?: number;
+  /** ISO timestamp when the underlying background job originally started */
+  jobStartedAt?: string;
+  /** AI's estimated total remaining seconds when creating this check-in */
+  estimatedSeconds?: number;
+}
 
 export interface ScheduledTask {
   id: string;
   title: string;
   mode: ScheduledTaskMode;
+  purpose?: ScheduledTaskPurpose;
+  selfCheckMeta?: ScheduledTaskSelfCheckMeta;
   roomId: string;
   roomName: string;
   personaId?: string;
@@ -775,6 +842,8 @@ export interface ScheduledTask {
 export interface CreateScheduledTaskInput {
   title?: string;
   mode?: ScheduledTaskMode;
+  purpose?: ScheduledTaskPurpose;
+  selfCheckMeta?: ScheduledTaskSelfCheckMeta;
   roomId: string;
   personaId?: string;
   personaName?: string;
@@ -792,6 +861,8 @@ export interface CreateScheduledTaskInput {
 export interface UpdateScheduledTaskPatch {
   title?: string;
   mode?: ScheduledTaskMode;
+  purpose?: ScheduledTaskPurpose;
+  selfCheckMeta?: ScheduledTaskSelfCheckMeta;
   roomId?: string;
   personaId?: string;
   personaName?: string;

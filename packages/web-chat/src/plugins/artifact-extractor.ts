@@ -77,6 +77,32 @@ export function normalizeArtifactPath(raw: string): string {
   return s.trim();
 }
 
+function isInternalNoisyArtifactPath(norm: string, source: ExtractedArtifact["source"]): boolean {
+  const lower = norm.toLowerCase();
+  if (
+    lower.includes("/.gemini/antigravity/brain/") ||
+    lower.includes("/.system_generated/") ||
+    lower.includes("/.tedcub/") ||
+    lower.includes("/node_modules/")
+  ) {
+    return true;
+  }
+  if (source === "tool-step") {
+    if (
+      norm.startsWith("/tmp/") ||
+      norm.startsWith("/private/tmp/") ||
+      norm.startsWith("/var/folders/")
+    ) {
+      return true;
+    }
+    const base = getBaseName(norm).toLowerCase();
+    if (base === "output.txt" || base === "transcript.jsonl" || base === "transcript_full.jsonl") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact[] {
   const found: ExtractedArtifact[] = [];
   const seen = new Set<string>();
@@ -84,6 +110,7 @@ export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact
   const push = (rawPath: string, source: ExtractedArtifact["source"], labelOverride?: string) => {
     const norm = normalizeArtifactPath(rawPath);
     if (!norm) return;
+    if (source !== "attachment" && isInternalNoisyArtifactPath(norm, source)) return;
     const key = norm.toLowerCase();
     if (seen.has(key)) return;
     seen.add(key);

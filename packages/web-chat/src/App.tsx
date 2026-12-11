@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { AlertTriangle, RotateCcw, Users } from "lucide-react";
+import { AlertTriangle, FolderOpen, RotateCcw, Users } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import {
   api,
@@ -17,6 +17,7 @@ import {
   type PendingApprovalRequest,
   type PermissionProfilePreset,
   type Persona,
+  type RewindFilePreviewItem,
   type SegmentResponse,
   type SopHubSnapshot,
   type TaskPlanStep,
@@ -119,6 +120,7 @@ import { playNotificationSlotSound } from "./audio";
 import {
   buildRoomActivityStatusMap,
   loadUnreadRoomStatuses,
+  resolveTerminalUnreadStatus,
   saveUnreadRoomStatuses,
   type LiveRoomTurnStatus,
   type UnreadRoomStatus,
@@ -421,6 +423,9 @@ export default function App() {
     room: VirtualRoom;
     msg: ChatMessage;
     mode: "after" | "before";
+    loadingPreview?: boolean;
+    files?: RewindFilePreviewItem[];
+    selectedPaths?: Record<string, boolean>;
   } | null>(null);
   const [rewinding, setRewinding] = useState<boolean>(false);
   const [confirmDissolveGroup, setConfirmDissolveGroup] = useState<VirtualRoom | null>(null);
@@ -938,6 +943,19 @@ export default function App() {
   };
   const liveRoomRunIdsRef = useRef<Record<string, string>>({});
   const notifiedNoticeKeysRef = useRef<Set<string>>(new Set());
+  const unreadRoomStatusesRef = useRef<Record<string, UnreadRoomStatus>>(unreadRoomStatuses);
+  unreadRoomStatusesRef.current = unreadRoomStatuses;
+  const markedTerminalRunIdsRef = useRef<Set<string>>(new Set());
+
+  const recordMarkedRunId = useCallback((runId?: string) => {
+    if (!runId) return;
+    const set = markedTerminalRunIdsRef.current;
+    set.add(runId);
+    if (set.size > 200) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }, []);
 
   const createClientRunId = useCallback(
     () => `run_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
@@ -946,6 +964,11 @@ export default function App() {
 
   const clearUnreadRoomStatus = useCallback((roomId: string) => {
     if (!roomId) return;
+    if (unreadRoomStatusesRef.current[roomId]) {
+      const nextRef = { ...unreadRoomStatusesRef.current };
+      delete nextRef[roomId];
+      unreadRoomStatusesRef.current = nextRef;
+    }
     setUnreadRoomStatuses((prev) => {
       if (!(roomId in prev)) return prev;
       const next = { ...prev };
@@ -957,6 +980,10 @@ export default function App() {
 
   const markUnreadRoomStatus = useCallback((roomId: string, status: UnreadRoomStatus) => {
     if (!roomId) return;
+    unreadRoomStatusesRef.current = {
+      ...unreadRoomStatusesRef.current,
+      [roomId]: status,
+    };
     setUnreadRoomStatuses((prev) => {
       if (prev[roomId] === status) return prev;
       const next = { ...prev, [roomId]: status };
@@ -964,6 +991,14 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const acknowledgeRoomUnread = useCallback(
+    (roomId: string) => {
+      if (!roomId || !unreadRoomStatusesRef.current[roomId]) return;
+      clearUnreadRoomStatus(roomId);
+    },
+    [clearUnreadRoomStatus],
+  );
 
   const markLiveRoomTurnStarted = useCallback(
     (roomId: string, startedAt?: number) => {
@@ -1652,9 +1687,8 @@ export default function App() {
         if (ev.mode === "notify") {
           if (isViewingNow && !nextSegIdRef.current) {
             void loadRoomMessages(ev.roomId).catch(() => {});
-          } else {
-            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
           }
+          markUnreadRoomStatus(ev.roomId, "awaiting_reply");
           const ownerPrefix = ev.personaName ? `${ev.personaName} · ` : "";
           const toastTitle = `⏰ ${ownerPrefix}${ev.title}`;
           const toastDesc = ev.preview || ev.prompt;
@@ -1712,7 +1746,7 @@ export default function App() {
         // Reconcile any room that finished while SSE was temporarily disconnected
         // or right during page refresh before SSE/REST completed.
         const prev = liveRoomTurnStatusesRef.current;
-        const finishedWhileAway: string[] = [];
+        const finishedRoomsToMark: string[] = [];
         const finishedViewingRooms: string[] = [];
         const candidateFinished = new Set<string>(Object.keys(prev));
         if (Array.isArray(recentlyFinishedRoomIds)) {
@@ -1726,11 +1760,11 @@ export default function App() {
               activeRailRef.current === "chats" &&
               !draftModeRef.current &&
               activeRoomIdRef.current === prevRoomId;
-            if (!isViewing) {
-              if (prevRoomId in prev) {
-                finishedWhileAway.push(prevRoomId);
-              }
-            } else if (
+            if (prevRoomId in prev) {
+              finishedRoomsToMark.push(prevRoomId);
+            }
+            if (
+              isViewing &&
               !nextSegIdRef.current &&
               (activeTurnRoomIdRef.current !== prevRoomId ||
                 !activeStreamAbortRef.current ||
@@ -1744,8 +1778,8 @@ export default function App() {
         liveRoomRunIdsRef.current = nextRunIds;
         setLiveRoomTurnStatuses(next);
         setLiveRoomStartedAt(nextStartedAt);
-        if (finishedWhileAway.length > 0 || finishedViewingRooms.length > 0) {
-          for (const rid of finishedWhileAway) {
+        if (finishedRoomsToMark.length > 0 || finishedViewingRooms.length > 0) {
+          for (const rid of finishedRoomsToMark) {
             markUnreadRoomStatus(rid, "awaiting_reply");
           }
           for (const rid of finishedViewingRooms) {
@@ -1836,13 +1870,16 @@ export default function App() {
           if (ev.source !== "schedule" && !completedRoom?.parentGroupId) {
             playNotificationSlotSound("chatDone", soundPrefsRef.current);
           }
-          if (isViewingNow) {
-            clearUnreadRoomStatus(ev.roomId);
-            if (!hasForegroundStreamForRoom && !nextSegIdRef.current) {
-              void loadRoomMessages(ev.roomId).catch(() => {});
-            }
-          } else {
-            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
+          if (isViewingNow && !hasForegroundStreamForRoom && !nextSegIdRef.current) {
+            void loadRoomMessages(ev.roomId).catch(() => {});
+          }
+          if (!ev.runId || !markedTerminalRunIdsRef.current.has(ev.runId)) {
+            recordMarkedRunId(ev.runId);
+            const nextUnread = resolveTerminalUnreadStatus({
+              status: "completed",
+              isViewingNow,
+            });
+            if (nextUnread) markUnreadRoomStatus(ev.roomId, nextUnread);
           }
         } else if (ev.status === "aborted") {
           if (
@@ -1853,8 +1890,14 @@ export default function App() {
             !nextSegIdRef.current
           ) {
             void loadRoomMessages(ev.roomId).catch(() => {});
-          } else if (!isViewingNow && ev.partialSaved) {
-            markUnreadRoomStatus(ev.roomId, "awaiting_reply");
+          }
+          const nextUnread = resolveTerminalUnreadStatus({
+            status: "aborted",
+            isViewingNow,
+            partialSaved: ev.partialSaved,
+          });
+          if (nextUnread) {
+            markUnreadRoomStatus(ev.roomId, nextUnread);
           }
         } else if (ev.status === "error") {
           if (ev.error && !hasForegroundStreamForRoom) {
@@ -1864,8 +1907,13 @@ export default function App() {
               ev.runId ? `run_err:${ev.runId}` : undefined,
             );
           }
-          if (!isViewingNow) {
-            markUnreadRoomStatus(ev.roomId, "error");
+          if (!ev.runId || !markedTerminalRunIdsRef.current.has(ev.runId)) {
+            recordMarkedRunId(ev.runId);
+            const nextUnread = resolveTerminalUnreadStatus({
+              status: "error",
+              isViewingNow,
+            });
+            if (nextUnread) markUnreadRoomStatus(ev.roomId, nextUnread);
           }
         }
       },
@@ -1874,6 +1922,7 @@ export default function App() {
     clearLiveRoomTurnStatus,
     clearUnreadRoomStatus,
     markUnreadRoomStatus,
+    recordMarkedRunId,
     appendSystemNotice,
     loadRoomMessages,
   ]);
@@ -2093,19 +2142,25 @@ export default function App() {
   );
   const handleInputChange = useCallback(
     (val: string) => {
+      if (!draftModeRef.current && activeRoomIdRef.current) {
+        acknowledgeRoomUnread(activeRoomIdRef.current);
+      }
       setInputText(val);
       writeDraftText(activeDraftKey, val, draftTextMemoryRef.current);
     },
-    [activeDraftKey],
+    [activeDraftKey, acknowledgeRoomUnread],
   );
   const handleAttachmentsChange = useCallback(
     (
       nextOrUpdater: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
       targetKey?: string,
     ) => {
+      if (!draftModeRef.current && activeRoomIdRef.current) {
+        acknowledgeRoomUnread(activeRoomIdRef.current);
+      }
       setDraftAttachmentsForKey(targetKey || activeDraftKey, nextOrUpdater);
     },
-    [activeDraftKey, setDraftAttachmentsForKey],
+    [activeDraftKey, setDraftAttachmentsForKey, acknowledgeRoomUnread],
   );
 
   const finalizeLiveTaskPlan = useCallback(
@@ -4047,6 +4102,15 @@ export default function App() {
             }
           }
         }
+        const hasImmediateAutoFollowup = Boolean(
+          pendingAutoExecuteSquadRef.current || pendingAutoReviewRef.current,
+        );
+        if (!isSupersededOnDone) {
+          recordMarkedRunId(currentRunId);
+          if (!hasImmediateAutoFollowup) {
+            markUnreadRoomStatus(res.room.id, "awaiting_reply");
+          }
+        }
       },
       onError: async (msg: string) => {
         handledTerminalEvent = true;
@@ -4056,6 +4120,10 @@ export default function App() {
             liveRoomRunIdsRef.current[targetRoomId] !== currentRunId;
           if (!isSuperseded) {
             clearLiveRoomTurnStatus(targetRoomId);
+            if (!currentRunId || !markedTerminalRunIdsRef.current.has(currentRunId)) {
+              recordMarkedRunId(currentRunId);
+              markUnreadRoomStatus(targetRoomId, "error");
+            }
           }
           invalidateRoomMessagesCache(targetRoomId);
         }
@@ -4250,17 +4318,54 @@ export default function App() {
 
   const handleRequestRewindToMessage = (msg: ChatMessage, mode: "after" | "before") => {
     if (!selectedRoom || sending || reviewRunning || Boolean(activeSquadLiveFlow)) return;
-    setConfirmRewind({ room: selectedRoom, msg, mode });
+    const targetRoom = selectedRoom;
+    setConfirmRewind({
+      room: targetRoom,
+      msg,
+      mode,
+      loadingPreview: true,
+      files: [],
+      selectedPaths: {},
+    });
+    void api
+      .previewRewind(targetRoom.id, msg.id, mode)
+      .then((res) => {
+        const files = res.preview?.files || [];
+        const initialSelected: Record<string, boolean> = {};
+        for (const f of files) {
+          if (f.reversible && !f.conflict) {
+            initialSelected[f.path] = true;
+          }
+        }
+        setConfirmRewind((cur) => {
+          if (!cur || cur.room.id !== targetRoom.id || cur.msg.id !== msg.id) return cur;
+          return {
+            ...cur,
+            loadingPreview: false,
+            files,
+            selectedPaths: initialSelected,
+          };
+        });
+      })
+      .catch(() => {
+        setConfirmRewind((cur) => {
+          if (!cur || cur.room.id !== targetRoom.id || cur.msg.id !== msg.id) return cur;
+          return { ...cur, loadingPreview: false, files: [] };
+        });
+      });
   };
 
   const handleConfirmRewind = async () => {
     if (!confirmRewind || rewinding) return;
     if (sending || reviewRunning || Boolean(activeSquadLiveFlow)) return;
-    const { room, msg, mode } = confirmRewind;
+    const { room, msg, mode, files, selectedPaths } = confirmRewind;
     const roomId = room.id;
+    const revertPaths = (files || [])
+      .filter((f) => f.reversible && Boolean(selectedPaths?.[f.path]))
+      .map((f) => f.path);
     setRewinding(true);
     try {
-      const res = await api.rewindToMessage(roomId, msg.id, mode);
+      const res = await api.rewindToMessage(roomId, msg.id, mode, revertPaths);
       invalidateRoomMessagesCache(roomId);
       cacheRoomSegmentWindow(roomId, res.segment);
       setRooms(res.rooms);
@@ -4276,13 +4381,43 @@ export default function App() {
         setDraftTextForKey(roomId, res.rewind.restoredInputText);
         setDraftAttachmentsForKey(roomId, res.rewind.restoredAttachments || []);
       }
+      const fileRewind = res.rewind.fileRewind;
+      if (fileRewind && fileRewind.revertedCount > 0) {
+        const parts: string[] = [];
+        if (fileRewind.restoredCount > 0) {
+          parts.push(
+            language === "en"
+              ? `${fileRewind.restoredCount} restored`
+              : `已还原 ${fileRewind.restoredCount} 个修改文件`,
+          );
+        }
+        if (fileRewind.trashedCount > 0) {
+          parts.push(
+            language === "en"
+              ? `${fileRewind.trashedCount} moved to Trash`
+              : `已将 ${fileRewind.trashedCount} 个新建文件移入废纸篓`,
+          );
+        }
+        toast.success(parts.join(" · "));
+      }
       setConfirmRewind(null);
       requestAnimationFrame(() => composerRef.current?.focus());
     } catch (err) {
       setConfirmRewind(null);
-      appendSystemNotice(`恢复历史节点失败：${(err as Error).message}`, roomId);
+      appendSystemNotice(`撤回失败：${(err as Error).message}`, roomId);
     } finally {
       setRewinding(false);
+    }
+  };
+
+  const handleRevealRewindFile = async (filePath: string) => {
+    try {
+      const okNative = await shellBridge.revealInFileManager(filePath).catch(() => false);
+      if (!okNative) {
+        await api.revealArtifact(filePath);
+      }
+    } catch {
+      // ignore if path no longer exists
     }
   };
 
@@ -6578,6 +6713,7 @@ export default function App() {
                     onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
                     leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
                     onExpandLeftSidebar={handleCollapseRightPane}
+                    onAcknowledgeUnread={acknowledgeRoomUnread}
                     onNotice={(msg) => appendSystemNotice(msg, selectedRoom.id)}
                   />
                 )}
@@ -6821,6 +6957,8 @@ export default function App() {
           roomMessagesCacheRef.current.clear();
           setRooms(updatedRooms);
           setPersonas(updatedPersonas);
+          unreadRoomStatusesRef.current = {};
+          saveUnreadRoomStatuses({});
           setUnreadRoomStatuses({});
           setMessages([]);
           for (const r of rooms) {
@@ -6928,35 +7066,195 @@ export default function App() {
       >
         <Dialog.Portal>
           <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
-          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[92vw] max-w-md -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
             <div className="mb-3 flex items-center gap-2.5 text-slate-800">
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100 text-slate-700">
                 <RotateCcw className="h-4 w-4" />
               </span>
               <Dialog.Title className="text-base font-semibold text-slate-900">
-                {confirmRewind?.mode === "before"
-                  ? language === "en"
-                    ? "Rewind & re-edit this message?"
-                    : "确认撤回并重新编辑？"
-                  : language === "en"
-                    ? "Restore conversation to this point?"
-                    : "确认恢复到此历史节点？"}
+                {language === "en"
+                  ? "Rewind from this message?"
+                  : "确认撤回此消息及后续对话？"}
               </Dialog.Title>
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-600">
-              {confirmRewind?.mode === "before"
+              {confirmRewind?.msg.role === "user"
                 ? language === "en"
-                  ? "This message and all later replies will be withdrawn, its content will be placed back into the input box, and AI context will sync to this point."
-                  : "该消息及之后的回复将被撤回，原内容会退回底部输入框方便重新修改，AI 上下文也会同步回退到此节点。"
+                  ? "This message and all later replies will be withdrawn, its content will return to the input box for editing, and AI context will sync to this point."
+                  : "该消息及之后的对话将被撤回，原内容会退回底部输入框方便修改重发，AI 上下文也会同步回退到此处。"
                 : language === "en"
-                  ? "All messages after this reply will be withdrawn, and AI context will sync to this checkpoint so you can continue from here."
-                  : "此条回复之后的对话内容将被撤回，AI 上下文会同步回退到这一步，方便你从这里重新往下聊。"}
+                  ? "This reply and all later messages will be withdrawn, and AI context will sync back before this reply."
+                  : "此条回复及之后的对话将被撤回，AI 上下文也会同步回退到此节点之前。"}
             </p>
             {confirmRewind?.msg.content && (
-              <div className="mb-4 max-h-20 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
+              <div className="mb-3 max-h-20 overflow-hidden rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
                 <span className="line-clamp-3 break-words">{confirmRewind.msg.content}</span>
               </div>
             )}
+
+            {confirmRewind?.loadingPreview && (
+              <div className="mb-3 rounded-xl border border-slate-200/70 bg-slate-50/70 px-3 py-2 text-[11.5px] text-slate-500">
+                {language === "en" ? "Checking affected local files…" : "正在检查受影响的本地文件…"}
+              </div>
+            )}
+
+            {!confirmRewind?.loadingPreview &&
+              confirmRewind?.files &&
+              confirmRewind.files.length > 0 && (() => {
+                const files = confirmRewind.files || [];
+                const reversibleFiles = files.filter((f) => f.reversible);
+                const selectedMap = confirmRewind.selectedPaths || {};
+                const allReversibleSelected =
+                  reversibleFiles.length > 0 &&
+                  reversibleFiles.every((f) => Boolean(selectedMap[f.path]));
+                return (
+                  <div className="mb-4 rounded-xl border border-slate-200/90 bg-slate-50/60 p-2.5">
+                    <div className="mb-2 flex items-center justify-between px-0.5 text-[11.5px] font-medium text-slate-700">
+                      <span>
+                        {language === "en"
+                          ? `Affected files (${files.length})`
+                          : `涉及文件改动（${files.length} 个）`}
+                      </span>
+                      {reversibleFiles.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextVal = !allReversibleSelected;
+                            const nextMap: Record<string, boolean> = { ...selectedMap };
+                            for (const rf of reversibleFiles) {
+                              nextMap[rf.path] = nextVal;
+                            }
+                            setConfirmRewind((cur) =>
+                              cur ? { ...cur, selectedPaths: nextMap } : cur,
+                            );
+                          }}
+                          className="text-[11px] font-normal text-blue-600 hover:text-blue-700"
+                        >
+                          {allReversibleSelected
+                            ? language === "en"
+                              ? "Unselect all"
+                              : "全不选"
+                            : language === "en"
+                              ? "Select all reversible"
+                              : "全选可还原"}
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-48 space-y-1.5 overflow-y-auto pr-0.5">
+                      {files.map((f) => {
+                        const checked = Boolean(selectedMap[f.path]);
+                        const parts = f.path.split(/[\\/]/).filter(Boolean);
+                        const fileName = parts[parts.length - 1] || f.path;
+                        const parentHint =
+                          parts.length > 1
+                            ? `${parts.length > 3 ? "…/" : ""}${parts.slice(-3, -1).join("/")}`
+                            : "";
+                        const badgeText =
+                          f.action === "created"
+                            ? f.reversible
+                              ? language === "en"
+                                ? "Created · Trash"
+                                : "新建 · 移入废纸篓"
+                              : language === "en"
+                                ? "Created · Missing"
+                                : "新建 · 已不存在"
+                            : f.action === "modified" && f.reversible
+                              ? language === "en"
+                                ? "Modified · Restore"
+                                : "修改 · 可还原"
+                              : language === "en"
+                                ? "External · No backup"
+                                : "外部/脚本 · 未留原件";
+                        const badgeCls = f.reversible
+                          ? f.action === "created"
+                            ? "bg-rose-50 text-rose-700 ring-rose-200/80"
+                            : "bg-blue-50 text-blue-700 ring-blue-200/80"
+                          : "bg-slate-100 text-slate-600 ring-slate-200/80";
+
+                        return (
+                          <div
+                            key={f.path}
+                            className="flex items-start gap-2 rounded-lg border border-slate-200/80 bg-white px-2.5 py-2"
+                          >
+                            {f.reversible ? (
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  const isChecked = e.target.checked;
+                                  setConfirmRewind((cur) =>
+                                    cur
+                                      ? {
+                                          ...cur,
+                                          selectedPaths: {
+                                            ...(cur.selectedPaths || {}),
+                                            [f.path]: isChecked,
+                                          },
+                                        }
+                                      : cur,
+                                  );
+                                }}
+                                className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-slate-900 focus:ring-slate-400"
+                              />
+                            ) : (
+                              <span
+                                className="mt-1 h-2 w-2 shrink-0 rounded-full bg-slate-300"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className="truncate text-[12px] font-medium text-slate-800"
+                                  title={f.path}
+                                >
+                                  {fileName}
+                                </span>
+                                <span
+                                  className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[10px] font-medium ring-1 ${badgeCls}`}
+                                >
+                                  {badgeText}
+                                </span>
+                              </div>
+                              {parentHint && (
+                                <div
+                                  className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400"
+                                  title={f.path}
+                                >
+                                  {parentHint}
+                                </div>
+                              )}
+                              {f.conflict && (
+                                <div className="mt-1 flex items-center gap-1 text-[10.5px] text-amber-700">
+                                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                                  <span>
+                                    {language === "en"
+                                      ? "Changed manually after AI edit (unchecked by default)"
+                                      : "AI 改动后文件又被变动过（默认不勾选以防覆盖）"}
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+                            {f.existsNow && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRevealRewindFile(f.path)}
+                                title={
+                                  language === "en" ? "Reveal in Finder" : "在访达中显示以核对"
+                                }
+                                className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+                              >
+                                <FolderOpen className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+
             <div className="flex justify-end gap-2">
               <Dialog.Close asChild>
                 <button
@@ -6976,14 +7274,10 @@ export default function App() {
                 {rewinding
                   ? language === "en"
                     ? "Rewinding…"
-                    : "正在回退…"
-                  : confirmRewind?.mode === "before"
-                    ? language === "en"
-                      ? "Rewind & Edit"
-                      : "确认撤回"
-                    : language === "en"
-                      ? "Restore Here"
-                      : "确认恢复"}
+                    : "正在撤回…"
+                  : language === "en"
+                    ? "Confirm Rewind"
+                    : "确认撤回"}
               </button>
             </div>
           </Dialog.Content>

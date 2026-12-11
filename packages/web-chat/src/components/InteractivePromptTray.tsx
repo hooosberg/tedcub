@@ -295,6 +295,78 @@ export function InteractivePromptTray({
     return null;
   }
 
+  const isRestartResume = prompt.id.startsWith("inflight_resume:");
+
+  const handleDirectRestartAction = async (choice: "continue" | "dismiss") => {
+    if (!prompt || disabled || submitting) return;
+    if (choice === "dismiss") {
+      onDismiss();
+      return;
+    }
+    setSubmitting(true);
+    try {
+      await onSubmit("", {
+        promptId: prompt.id,
+        selectedOptionIds: ["continue"],
+      });
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  if (isRestartResume) {
+    return (
+      <div
+        role="region"
+        aria-label={isEn ? "Restart resume prompt" : "重启续做确认"}
+        data-testid="interactive-prompt-tray"
+        className={`relative z-0 mx-[22px] -mb-px grid transition-[grid-template-rows,opacity] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          isOpen ? "grid-rows-[1fr] opacity-100" : "pointer-events-none grid-rows-[0fr] opacity-0"
+        }`}
+      >
+        <div className="overflow-hidden">
+          <div
+            className={`tedcub-prompt-card rounded-t-[15px] transition-transform duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              isOpen ? "translate-y-0" : "translate-y-2.5"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5">
+              <span className="min-w-0 text-[12.5px] font-medium text-slate-800">
+                {isEn
+                  ? "Task interrupted by restart. Continue?"
+                  : "任务因软件重启中断，是否继续？"}
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  disabled={disabled || submitting}
+                  onClick={() => void handleDirectRestartAction("dismiss")}
+                  className="tedcub-prompt-secondary inline-flex h-7 items-center rounded-lg px-3 text-[11.5px] font-medium leading-none transition-colors"
+                >
+                  {isEn ? "Not now" : "暂不继续"}
+                </button>
+                <button
+                  type="button"
+                  disabled={disabled || submitting}
+                  onClick={() => void handleDirectRestartAction("continue")}
+                  className="tedcub-prompt-primary inline-flex h-7 items-center rounded-lg px-3 text-[11.5px] font-medium leading-none transition-colors"
+                >
+                  {submitting
+                    ? isEn
+                      ? "Resuming…"
+                      : "继续中…"
+                    : isEn
+                      ? "Continue"
+                      : "继续执行"}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   const kindTag = (q: InteractiveQuestion) => {
     if (q.kind === "confirm") return isEn ? "Confirm" : "是否确认";
     if (q.kind === "multi") return isEn ? "Multi-select" : "可多选";

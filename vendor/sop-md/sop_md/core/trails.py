@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import math
 import os
 import re
@@ -497,4 +498,299 @@ def cmd_smell(
         for h in hints:
             print(f"   - {h}")
     return 0
+
+
+_LOCAL_ONLY_FILE_TOOL_RE = re.compile(
+    r"^(?:read|view|write|edit|create|replace|multi_replace|patch|save|read_file|view_file|"
+    r"write_file|write_to_file|edit_file|list_dir|find_by_name|grep_search|grep|glob|ls|"
+    r"notebookedit|multiedit)$",
+    re.IGNORECASE,
+)
+_INTERNAL_SAFE_MCP_SERVER_RE = re.compile(
+    r"^(?:sop-md|sop_md|[a-z0-9_-]*memory[a-z0-9_-]*)$",
+    re.IGNORECASE,
+)
+_ADVISORY_SAFE_TOOL_RE = re.compile(
+    r"^(?:form_input|read_page|find|tabs_context|computer|wait|say|ping|get_hot_context|"
+    r"search_chat_history|query_chat_dataset|register_asset|update_sop_state|schedule|"
+    r"sop_activate|sop_smell|sop_trail|sop_backprop|sop_validate_graph|sop_init_run|sop_update_run)$",
+    re.IGNORECASE,
+)
+_BROWSER_NAV_TOOL_RE = re.compile(
+    r"^(?:navigate|tab_new|open_url|browser_navigate|webfetch|web_fetch)$",
+    re.IGNORECASE,
+)
+_BROWSER_SCRIPT_TOOL_RE = re.compile(
+    r"^(?:javascript_eval|browser_batch|execute_browser_javascript)$",
+    re.IGNORECASE,
+)
+_SHELL_TOOL_RE = re.compile(
+    r"^(?:run_command|bash|shell|execute|terminal|exec)$",
+    re.IGNORECASE,
+)
+_GENERIC_TOOL_NAME_RE = re.compile(
+    r"^(?:|other|unknown|tool|action|operation)$",
+    re.IGNORECASE,
+)
+_SHELL_NETWORK_CMD_RE = re.compile(
+    r"^(?:(?:[a-z_][a-z0-9_]*=(?:\"[^\"]*\"|'[^']*'|\S*)\s+)*"
+    r"(?:env|nohup|time|timeout\s+\S+|nice\s+\S+|command|exec)\s+)*"
+    r"(?:curl|wget|http|xh|fetch|open|xdg-open|lynx|w3m|ab|wrk|hey|playwright|puppeteer|gh)\b",
+    re.IGNORECASE,
+)
+_INLINE_SCRIPT_RUNNER_RE = re.compile(
+    r"\b(?:node|tsx|python|python3|ruby|perl|php|deno|bun)\b[^\n]*?(?:\s-[a-z]*[ec]\b|\s--eval\b|<<)",
+    re.IGNORECASE,
+)
+_INLINE_HTTP_CLIENT_RE = re.compile(
+    r"\b(?:fetch\s*\(|axios\b|got\s*\(|undici\b|superagent\b|https?\.request\s*\(|"
+    r"https?\.get\s*\(|urllib\.request\b|requests\.(?:get|post|put|patch|delete|head|request)\s*\(|"
+    r"httpx\.|aiohttp\.|net::http\b|faraday\.|playwright\b|puppeteer\b)",
+    re.IGNORECASE,
+)
+
+
+def _split_shell_segments(cmd: str) -> List[str]:
+    segments: List[str] = []
+    cur: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        nxt = cmd[i + 1] if i + 1 < n else ""
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            cur.append(ch)
+            i += 1
+            continue
+        if (ch == "&" and nxt == "&") or (ch == "|" and nxt == "|"):
+            seg = "".join(cur).strip()
+            if seg:
+                segments.append(seg)
+            cur = []
+            i += 2
+            continue
+        if ch in (";", "|", "\n"):
+            seg = "".join(cur).strip()
+            if seg:
+                segments.append(seg)
+            cur = []
+            i += 1
+            continue
+        cur.append(ch)
+        i += 1
+    seg = "".join(cur).strip()
+    if seg:
+        segments.append(seg)
+    return segments
+
+
+def _strip_quoted_shell_strings(segment: str) -> str:
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(segment)
+    while i < n:
+        ch = segment[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(" ")
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(" ")
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _matches_domain_or_url_target(text_lower: str, slug_lower: str) -> bool:
+    escaped = re.escape(slug_lower)
+    return bool(
+        re.search(
+            rf"https?://(?:[a-z0-9-]+\.)*{escaped}(?:\.[a-z0-9-]+|/|:|\s|[\"'\)]|$)",
+            text_lower,
+            re.IGNORECASE,
+        )
+    )
+
+
+def _shell_targets_inhibited_slug(cmd_text: str, slug_lower: str) -> bool:
+    escaped = re.escape(slug_lower)
+    flag_re = re.compile(
+        rf"(?:--(?:target|channel|platform|endpoint|site|host|provider|dest)|"
+        rf"\b(?:target|channel|platform|endpoint)\s*=)\s*=*\s*[\"']?{escaped}(?![a-z0-9_-])",
+        re.IGNORECASE,
+    )
+    segments = _split_shell_segments(cmd_text) or [cmd_text]
+    for seg in segments:
+        seg_lower = seg.lower()
+        if _SHELL_NETWORK_CMD_RE.match(seg) and _matches_domain_or_url_target(seg_lower, slug_lower):
+            return True
+        is_inline = bool(_INLINE_SCRIPT_RUNNER_RE.search(seg))
+        flag_surface = _strip_quoted_shell_strings(seg).lower() if is_inline else seg_lower
+        if flag_re.search(flag_surface):
+            return True
+        if is_inline and _INLINE_HTTP_CLIENT_RE.search(seg) and _matches_domain_or_url_target(seg_lower, slug_lower):
+            return True
+    return False
+
+
+def _unwrap_tool_context(tool_name: str, tool_input: object) -> Tuple[str, str, Dict[str, object], str]:
+    eff_tool = (tool_name or "").strip()
+    eff_server = ""
+    eff_args: object = tool_input if isinstance(tool_input, dict) else {}
+
+    if eff_tool.lower() == "call_mcp_tool" and isinstance(eff_args, dict):
+        raw_server = eff_args.get("ServerName") or eff_args.get("serverName") or eff_args.get("server_name") or eff_args.get("server")
+        if isinstance(raw_server, str) and raw_server.strip():
+            eff_server = raw_server.strip()
+        raw_tool = eff_args.get("ToolName") or eff_args.get("toolName") or eff_args.get("tool_name") or eff_args.get("name")
+        if isinstance(raw_tool, str) and raw_tool.strip():
+            eff_tool = raw_tool.strip()
+        nested = eff_args.get("Arguments") if "Arguments" in eff_args else eff_args.get("arguments", eff_args.get("args"))
+        if nested is not None:
+            eff_args = nested
+    elif eff_tool.startswith("mcp__"):
+        parts = eff_tool.split("__")
+        if len(parts) >= 3:
+            eff_server = parts[1]
+            eff_tool = "__".join(parts[2:])
+    elif ":" in eff_tool:
+        idx = eff_tool.index(":")
+        eff_server = eff_tool[:idx].strip()
+        eff_tool = eff_tool[idx + 1:].strip()
+
+    args_dict: Dict[str, object] = eff_args if isinstance(eff_args, dict) else {}
+    raw_cmd = args_dict.get("CommandLine") or args_dict.get("command") or args_dict.get("cmd")
+    if _GENERIC_TOOL_NAME_RE.match(eff_tool) and isinstance(raw_cmd, str) and raw_cmd.strip():
+        eff_tool = "run_command"
+
+    serialized_lower = json.dumps(eff_args if eff_args is not None else {}, ensure_ascii=False).lower()
+    return eff_tool, eff_server, args_dict, serialized_lower
+
+
+def evaluate_tool_guard(
+    tool_name: str,
+    tool_input: object,
+    inhibited_items: List[Dict[str, object]],
+) -> Dict[str, object]:
+    """Evaluate a proposed tool call against active `[x]` hard-inhibited routing targets.
+
+    Enforces action-intent boundaries so read-only local inspection, memory/SOP queries,
+    and local unit-test fixture strings never false-block, while genuine outbound calls,
+    explicit CLI publishing flags, browser navigations, external channel actions, and
+    path-like `[x]` targets are cleanly blocked under per-item skip-not-abort semantics.
+    """
+    eff_tool, eff_server, eff_args, serialized_lower = _unwrap_tool_context(tool_name, tool_input)
+
+    for item in inhibited_items:
+        target = str(item.get("target", "")).strip()
+        status = str(item.get("status", ""))
+        latest = str(item.get("latest", ""))
+        if not target:
+            continue
+        if status and ("HARD INHIBITED" not in status and "OLD INHIBIT" not in status):
+            continue
+
+        tgt = target.lower()
+        is_path_target = ("/" in tgt) or tgt.startswith("~") or tgt.startswith(".")
+        matched = False
+
+        if not is_path_target and eff_server and _INTERNAL_SAFE_MCP_SERVER_RE.match(eff_server):
+            matched = False
+        elif not is_path_target and (_LOCAL_ONLY_FILE_TOOL_RE.match(eff_tool) or _ADVISORY_SAFE_TOOL_RE.match(eff_tool)):
+            matched = False
+        elif not is_path_target and eff_tool.lower() == "call_mcp_tool":
+            matched = False
+        elif not is_path_target and _BROWSER_NAV_TOOL_RE.match(eff_tool):
+            url_str = str(eff_args.get("url") or eff_args.get("Url") or eff_args.get("uri") or eff_args.get("href") or "").lower()
+            matched = bool(url_str) and _matches_domain_or_url_target(url_str, tgt)
+        elif not is_path_target and _BROWSER_SCRIPT_TOOL_RE.match(eff_tool):
+            matched = _matches_domain_or_url_target(serialized_lower, tgt)
+        elif not is_path_target and _SHELL_TOOL_RE.match(eff_tool):
+            cmd_text = str(
+                eff_args.get("CommandLine")
+                or eff_args.get("command")
+                or eff_args.get("cmd")
+                or eff_args.get("target")
+                or serialized_lower
+            )
+            matched = _shell_targets_inhibited_slug(cmd_text, tgt)
+        elif re.match(r"^[a-z0-9][a-z0-9._-]*$", tgt):
+            escaped = re.escape(tgt)
+            pattern = (
+                rf"(?<![a-z0-9_-]){escaped}(?![a-z0-9_-])"
+                if len(tgt) <= 3
+                else rf"(?<![a-z0-9_]){escaped}(?![a-z0-9_])"
+            )
+            matched = bool(re.search(pattern, serialized_lower, re.IGNORECASE))
+        else:
+            matched = tgt in serialized_lower
+
+        if matched:
+            return {
+                "allowed": False,
+                "action": "skip_target_only",
+                "abort_run": False,
+                "matched_target": target,
+                "status": status or "HARD INHIBITED",
+                "latest": latest,
+                "effective_tool": eff_tool,
+                "reason": (
+                    f"Blocked tool `{eff_tool}` targeting hard-inhibited `[x]` target `{target}`"
+                    f"{f' ({latest})' if latest else ''}. "
+                    "Skip only this restricted item (or apply the documented workaround in its note) "
+                    "and continue finishing all remaining tasks — do NOT abort the entire run."
+                ),
+            }
+
+    return {
+        "allowed": True,
+        "action": "allow",
+        "abort_run": False,
+        "matched_target": None,
+        "effective_tool": eff_tool,
+    }
+
 

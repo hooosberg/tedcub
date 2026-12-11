@@ -1,5 +1,12 @@
+import fs from "node:fs";
 import type { ChatSopEngine } from "@chat-sop/harness-pi";
-import type { ScheduledTask, ScheduledTaskMode, SopKernel } from "@chat-sop/sop-kernel";
+import type {
+  ScheduledTask,
+  ScheduledTaskMode,
+  ScheduledTaskPurpose,
+  ScheduledTaskSelfCheckMeta,
+  SopKernel,
+} from "@chat-sop/sop-kernel";
 import type { ActiveTurnHub } from "./active-turns.js";
 
 const MAX_TIMER_SLEEP_MS = 30_000;
@@ -9,6 +16,8 @@ export interface SchedulerTriggeredEvent {
   type: "scheduler_triggered";
   taskId: string;
   mode: ScheduledTaskMode;
+  purpose?: ScheduledTaskPurpose;
+  selfCheckMeta?: ScheduledTaskSelfCheckMeta;
   title: string;
   prompt: string;
   preview?: string;
@@ -18,6 +27,124 @@ export interface SchedulerTriggeredEvent {
   personaName?: string;
   personaAvatar?: string;
   triggeredAt: string;
+}
+
+export interface SelfCheckProbeReport {
+  pidAlive: boolean | null;
+  logExists: boolean;
+  logBytes: number | null;
+  logIdleSeconds: number | null;
+  exitCode: number | null;
+  summaryLine: string;
+}
+
+/**
+ * Zero-token local OS health probe before waking the AI for a `self_check` hop.
+ * Distinguishes (a) finished with exit sentinel, (b) actively progressing, (c) silent/stalled process.
+ */
+export function probeSelfCheckTarget(
+  meta: ScheduledTaskSelfCheckMeta | undefined,
+  nowMs = Date.now(),
+): SelfCheckProbeReport | null {
+  if (!meta || (!meta.pid && !meta.logPath)) return null;
+  let pidAlive: boolean | null = null;
+  if (typeof meta.pid === "number" && Number.isInteger(meta.pid) && meta.pid > 0) {
+    try {
+      process.kill(meta.pid, 0);
+      pidAlive = true;
+    } catch (err: any) {
+      // EPERM means process exists (owned by another user); ESRCH means exited
+      pidAlive = err?.code === "EPERM";
+    }
+  }
+
+  let logExists = false;
+  let logBytes: number | null = null;
+  let logIdleSeconds: number | null = null;
+  let exitCode: number | null = null;
+  if (meta.logPath) {
+    try {
+      const st = fs.statSync(meta.logPath);
+      if (st.isFile()) {
+        logExists = true;
+        logBytes = st.size;
+        logIdleSeconds = Math.max(0, Math.round((nowMs - st.mtimeMs) / 1000));
+        const readLen = Math.min(st.size, 4096);
+        if (readLen > 0) {
+          const fd = fs.openSync(meta.logPath, "r");
+          try {
+            const buf = Buffer.alloc(readLen);
+            fs.readSync(fd, buf, 0, readLen, Math.max(0, st.size - readLen));
+            const tail = buf.toString("utf8");
+            const m = tail.match(/__TEDCUB_EXIT:(-?\d+)__/);
+            if (m?.[1] !== undefined) {
+              exitCode = Number(m[1]);
+            }
+          } finally {
+            fs.closeSync(fd);
+          }
+        }
+      }
+    } catch {
+      logExists = false;
+    }
+  }
+
+  const parts: string[] = [];
+  if (pidAlive !== null) parts.push(pidAlive ? "进程存活" : "进程已退出");
+  if (exitCode !== null) parts.push(`退出哨兵=__TEDCUB_EXIT:${exitCode}__`);
+  if (logExists && logBytes !== null && logIdleSeconds !== null) {
+    const sizeLabel =
+      logBytes >= 1024 * 1024
+        ? `${(logBytes / (1024 * 1024)).toFixed(1)}MB`
+        : logBytes >= 1024
+          ? `${(logBytes / 1024).toFixed(1)}KB`
+          : `${logBytes}B`;
+    parts.push(`日志=${sizeLabel}（距上次写入 ${logIdleSeconds}s）`);
+  } else if (meta.logPath) {
+    parts.push("日志文件尚未生成或不可读");
+  }
+
+  let verdict = "";
+  if (exitCode !== null || pidAlive === false) {
+    verdict = "【判定：后台任务已结束，请直接验收日志与产物并汇报，无需再续约】";
+  } else if (pidAlive === true && logIdleSeconds !== null && logIdleSeconds >= 900) {
+    verdict = `【警告：进程虽存活但日志已连续 ${Math.round(logIdleSeconds / 60)} 分钟无任何写入，疑似卡死/挂起，请立即检查原因，切勿盲目死等】`;
+  } else if (pidAlive === true) {
+    verdict = "【判定：后台进程仍在推进中，可按 ETA 继续续约下一次复查】";
+  }
+
+  return {
+    pidAlive,
+    logExists,
+    logBytes,
+    logIdleSeconds,
+    exitCode,
+    summaryLine: `0-Token 本地体检：${parts.join(" | ")}${verdict ? ` ${verdict}` : ""}`,
+  };
+}
+
+export function buildScheduledExecuteTriggerText(task: ScheduledTask, nowMs = Date.now()): string {
+  if (task.purpose !== "self_check") {
+    return `[定时执行 · ${task.title}]\n${task.prompt}`;
+  }
+  const meta = task.selfCheckMeta;
+  const attempt = meta?.attempt ?? 1;
+  const maxAttempts = meta?.maxAttempts ?? 24;
+  const nextAttempt = attempt + 1;
+  const anchors: string[] = [];
+  if (meta?.pid) anchors.push(`PID=${meta.pid}`);
+  if (meta?.logPath) anchors.push(`日志=${meta.logPath}`);
+  if (meta?.jobStartedAt) anchors.push(`发起=${meta.jobStartedAt}`);
+  if (meta?.estimatedSeconds) anchors.push(`上轮预估剩余=${meta.estimatedSeconds}s`);
+  const anchorLine = anchors.length > 0 ? `\n后台锚点：${anchors.join(" | ")}` : "";
+  const probe = probeSelfCheckTarget(meta, nowMs);
+  const probeLine = probe ? `\n${probe.summaryLine}` : "";
+  const guidance =
+    attempt < maxAttempts
+      ? `请用单次命令检查进程与日志（如 \`ps -p <pid>\` + \`tail -n 40 <logPath>\` 及 \`__TEDCUB_EXIT:\` 标记）：若已完成或报错请直接向用户汇报结果/产物路径并结束（不要再设复查）；若仍在正常推进，请根据当前日志进度重算剩余秒数 ETA，调用 \`tedcub_schedule\`（\`purpose="self_check"\`, \`attempt=${nextAttempt}\`, \`maxAttempts=${maxAttempts}\`, \`delaySeconds=clamp(ETA*0.65, 60, 600)\`, 沿用 \`pid\`/\`logPath\`）后简洁告知当前进度并结束本轮。`
+      : `已达第 ${attempt}/${maxAttempts} 次自动复查上限：请检查一次当前进程与日志尾部后停止自动续约，直接向用户汇报最新进展与日志路径并询问是否继续等待。`;
+  return `[后台任务自动复查 #${attempt}/${maxAttempts} · ${task.title}]\n${task.prompt}${anchorLine}${probeLine}\n${guidance}`;
 }
 
 function extractPreview(text?: string, maxLen = 140): string {
@@ -212,6 +339,7 @@ export class SchedulerRunner {
           type: "scheduler_triggered",
           taskId: task.id,
           mode: "notify",
+          purpose: task.purpose,
           title: task.title,
           prompt: task.prompt,
           preview,
@@ -239,7 +367,7 @@ export class SchedulerRunner {
       return;
     }
 
-    const triggerText = `[定时执行 · ${task.title}]\n${task.prompt}`;
+    const triggerText = buildScheduledExecuteTriggerText(task);
     const activeModel = this.deps.engine.getActiveModelInfo().model;
     const run = this.deps.activeTurnHub.createRun(task.roomId, triggerText, undefined, activeModel, {
       source: "schedule",
@@ -266,6 +394,8 @@ export class SchedulerRunner {
         type: "scheduler_triggered",
         taskId: task.id,
         mode: "execute",
+        purpose: task.purpose,
+        ...(task.selfCheckMeta ? { selfCheckMeta: task.selfCheckMeta } : {}),
         title: task.title,
         prompt: task.prompt,
         preview,

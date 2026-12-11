@@ -1409,12 +1409,11 @@ export class LocalSopStorage {
     return Number(res?.changes || 0) > 0;
   }
 
-  rewindMessages(
+  private selectRewindTargets(
     roomId: string,
     targetMessageId: string,
     mode: "after" | "before",
-    prevRoomSnapshot: VirtualRoom,
-  ): { rewindId: string; removedIds: string[]; targetMessage: ChatMessage } | null {
+  ): { targetMessage: ChatMessage; messagesToRemove: ChatMessage[] } | null {
     const targetRow = this.db
       .prepare(
         `SELECT rowid AS _rowid, * FROM messages
@@ -1430,14 +1429,38 @@ export class LocalSopStorage {
     const comparator = mode === "before" ? ">=" : ">";
     const toRemoveRows = this.db
       .prepare(
-        `SELECT id FROM messages
+        `SELECT * FROM messages
          WHERE room_id = ? AND deleted_at IS NULL
            AND (created_ts > ? OR (created_ts = ? AND rowid ${comparator} ?))
          ORDER BY created_ts ASC, rowid ASC`,
       )
-      .all(roomId, targetTs, targetTs, targetRowId) as Array<{ id: string }>;
+      .all(roomId, targetTs, targetTs, targetRowId) as Record<string, any>[];
 
-    const removedIds = toRemoveRows.map((r) => String(r.id));
+    return {
+      targetMessage,
+      messagesToRemove: toRemoveRows.map((r) => this.rowToMessage(r)),
+    };
+  }
+
+  previewRewindMessages(
+    roomId: string,
+    targetMessageId: string,
+    mode: "after" | "before",
+  ): { targetMessage: ChatMessage; messagesToRemove: ChatMessage[] } | null {
+    return this.selectRewindTargets(roomId, targetMessageId, mode);
+  }
+
+  rewindMessages(
+    roomId: string,
+    targetMessageId: string,
+    mode: "after" | "before",
+    prevRoomSnapshot: VirtualRoom,
+  ): { rewindId: string; removedIds: string[]; targetMessage: ChatMessage } | null {
+    const selected = this.selectRewindTargets(roomId, targetMessageId, mode);
+    if (!selected) return null;
+
+    const { targetMessage, messagesToRemove } = selected;
+    const removedIds = messagesToRemove.map((m) => m.id);
     const rewindId = `rwd_${crypto.randomBytes(4).toString("hex")}`;
     const now = new Date().toISOString();
 

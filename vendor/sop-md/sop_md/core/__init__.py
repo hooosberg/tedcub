@@ -66,6 +66,7 @@ from .trails import (
     check_compaction_hints,
     cmd_smell,
     cmd_trail,
+    evaluate_tool_guard,
     evaluate_trails,
     lint_trails_file,
     print_trails_summary,

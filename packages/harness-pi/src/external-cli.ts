@@ -8,8 +8,10 @@ import {
   resolveTurnTimeouts,
   type AgyCliRunOptions,
   type AgyCliRunResult,
+  type RawAgyToolCallEvent,
 } from "./gemini-cli.js";
-import { killProcessTree, processGuard } from "./process-guard.js";
+import { extractRawPathsFromToolInput } from "./agy-acp-client.js";
+import { killProcessTree, probeProcessTreeActivity, processGuard } from "./process-guard.js";
 
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
 
@@ -432,6 +434,38 @@ export async function runExternalCliTurn(
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
   const steps: ExecutionStep[] = [];
   const stepMap = new Map<string, ExecutionStep>();
+  const rawToolCallsById = new Map<string, RawAgyToolCallEvent>();
+  const rawToolCalls: RawAgyToolCallEvent[] = [];
+  const recordRawToolCall = (
+    callId: string,
+    toolName: string,
+    status: string,
+    rawInput: Record<string, unknown>,
+    command?: string,
+    extraPaths?: string[],
+  ) => {
+    const paths = Array.from(
+      new Set([
+        ...extractRawPathsFromToolInput(rawInput, command, cwd),
+        ...(extraPaths || []).map((p) => (path.isAbsolute(p) ? path.resolve(p) : path.resolve(cwd, p))),
+      ]),
+    );
+    const existing = rawToolCallsById.get(callId);
+    if (existing) {
+      existing.status = status;
+      if (Object.keys(rawInput).length > 0) {
+        existing.rawInput = { ...existing.rawInput, ...rawInput };
+      }
+      if (paths.length > 0) {
+        existing.paths = Array.from(new Set([...existing.paths, ...paths]));
+      }
+      if (command) existing.command = command;
+    } else {
+      const ev: RawAgyToolCallEvent = { callId, toolName, status, rawInput, paths, command };
+      rawToolCallsById.set(callId, ev);
+      rawToolCalls.push(ev);
+    }
+  };
   let streamedText = "";
   let finalText = "";
   let capturedSessionId = rawSessionId || "";
@@ -529,6 +563,15 @@ export async function runExternalCliTurn(
             activeTools += 1;
             const callId = String(b.id || `claude_tool_${steps.length + 1}`);
             const name = String(b.name || "tool");
+            const toolInput =
+              b.input && typeof b.input === "object" && !Array.isArray(b.input)
+                ? (b.input as Record<string, unknown>)
+                : {};
+            const cmdStr =
+              typeof (toolInput.command || toolInput.cmd) === "string"
+                ? String(toolInput.command || toolInput.cmd)
+                : undefined;
+            recordRawToolCall(callId, name, "in_progress", toolInput, cmdStr);
             upsertStep({
               id: `cli_${callId}`,
               title: isZh ? `调用工具 · ${name}` : `Tool · ${name}`,
@@ -616,6 +659,29 @@ export async function runExternalCliTurn(
               : typeof item.path === "string"
                 ? item.path
                 : undefined;
+          const changePaths = Array.isArray(item.changes)
+            ? item.changes
+                .map((c) =>
+                  c && typeof c === "object" && typeof (c as Record<string, unknown>).path === "string"
+                    ? String((c as Record<string, unknown>).path)
+                    : "",
+                )
+                .filter(Boolean)
+            : [];
+          const codexToolName =
+            itemType === "command_execution"
+              ? "command_execution"
+              : itemType === "file_change"
+                ? "file_change"
+                : String(item.tool || item.name || "mcp_tool");
+          recordRawToolCall(
+            itemId,
+            codexToolName,
+            done ? (failed ? "error" : "completed") : "in_progress",
+            item,
+            typeof item.command === "string" ? item.command : undefined,
+            changePaths,
+          );
           upsertStep({
             id: `cli_${itemId}`,
             title,
@@ -651,8 +717,22 @@ export async function runExternalCliTurn(
     } else if (evType === "tool_use" || part?.type === "tool") {
       const toolName = String(part?.tool || obj.tool || "tool");
       const callId = String(part?.callID || part?.id || obj.id || `oc_${steps.length + 1}`);
-      const status = String((part?.state as Record<string, unknown> | undefined)?.status || "");
+      const partState = part?.state as Record<string, unknown> | undefined;
+      const status = String(partState?.status || "");
       const isDone = status === "completed" || status === "error";
+      const prevStep = stepMap.get(`cli_${callId}`);
+      if (!prevStep && !isDone) activeTools += 1;
+      if (prevStep?.state === "active" && isDone) activeTools = Math.max(0, activeTools - 1);
+      const inputCandidate = partState?.input ?? part?.input ?? obj.input;
+      const rawInput =
+        inputCandidate && typeof inputCandidate === "object" && !Array.isArray(inputCandidate)
+          ? (inputCandidate as Record<string, unknown>)
+          : {};
+      const cmdStr =
+        typeof (rawInput.command || rawInput.cmd) === "string"
+          ? String(rawInput.command || rawInput.cmd)
+          : undefined;
+      recordRawToolCall(callId, toolName, status || "in_progress", rawInput, cmdStr);
       upsertStep({
         id: `cli_${callId}`,
         title: isZh ? `调用工具 · ${toolName}` : `Tool · ${toolName}`,
@@ -763,6 +843,7 @@ export async function runExternalCliTurn(
         outputTokens,
         cacheReadTokens,
         steps,
+        ...(rawToolCalls.length > 0 ? { rawToolCalls } : {}),
         error: ok
           ? undefined
           : aborted
@@ -791,6 +872,9 @@ export async function runExternalCliTurn(
       }
     }
 
+    let lastProbeAt = 0;
+    let lastProbeCpuSec = -1;
+    let probeInFlight = false;
     const watchdogTimer = setInterval(() => {
       const now = Date.now();
       const elapsed = now - startedAt;
@@ -800,7 +884,34 @@ export async function runExternalCliTurn(
         timedOut = true;
         timeoutReason = "max_wall_clock";
         if (child.pid) void killProcessTree(child.pid, { graceMs: 400 });
-      } else if (idle >= idleCap) {
+        return;
+      }
+
+      if (activeTools > 0 && child.pid && !probeInFlight && now - lastProbeAt >= 8_000) {
+        lastProbeAt = now;
+        probeInFlight = true;
+        void probeProcessTreeActivity(child.pid)
+          .then((act) => {
+            if (settled || aborted || timedOut) return;
+            const cpuMoved = lastProbeCpuSec >= 0 && act.totalCpuSeconds > lastProbeCpuSec + 0.05;
+            if (act.totalCpuSeconds > lastProbeCpuSec) lastProbeCpuSec = act.totalCpuSeconds;
+            if (act.descendantCount > 0 || cpuMoved) {
+              lastActivityAt = Date.now();
+              const names =
+                act.descendantNames.length > 0 ? act.descendantNames.join(", ") : "child";
+              opts.onStatus?.(
+                isZh
+                  ? `${label} 后台执行中 (${names} · CPU ${act.totalCpuPercent}%)…`
+                  : `${label} running subprocess (${names} · CPU ${act.totalCpuPercent}%)…`,
+              );
+            }
+          })
+          .finally(() => {
+            probeInFlight = false;
+          });
+      }
+
+      if (idle >= idleCap) {
         timedOut = true;
         timeoutReason = activeTools > 0 ? "tool_idle" : "idle";
         if (child.pid) void killProcessTree(child.pid, { graceMs: 400 });

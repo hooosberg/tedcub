@@ -263,7 +263,7 @@ export function buildWorkingContext(params: {
   void windowTurns;
 
   const hardInhibited = trails
-    .filter((t) => t.sign === "x" || t.bucket === "inhibited")
+    .filter((t) => t.sign === "x")
     .map((t) => t.target);
 
   const stepsSummary =
@@ -281,13 +281,12 @@ export function buildWorkingContext(params: {
         ? "  - (无物理文件夹绑定，按需登记逻辑资产)"
         : "  - (No physical folder bound; register logical assets on demand)";
 
-  const hardInhibitEntries = trails.filter((t) => t.sign === "x" || t.bucket === "inhibited");
+  const hardInhibitEntries = trails.filter((t) => t.sign === "x");
   const coolingEntries = trails.filter((t) => t.bucket === "cooling" || t.sign === "~");
   const otherRecentEntries = trails
     .filter(
       (t) =>
         t.sign !== "x" &&
-        t.bucket !== "inhibited" &&
         t.bucket !== "cooling" &&
         t.sign !== "~",
     )

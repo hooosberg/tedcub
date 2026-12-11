@@ -127,7 +127,7 @@ export function DraftStage({
         )}
       </div>
 
-      <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 pb-8 sm:px-6">
+      <div className="flex flex-1 flex-col items-center overflow-y-auto px-4 pt-2 pb-8 sm:px-6">
         {needsAiSetup ? (
           <div className="my-auto w-full max-w-2xl min-w-0 py-2">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">

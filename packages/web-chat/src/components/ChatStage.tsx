@@ -170,6 +170,7 @@ interface ChatStageProps {
   onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
   onOpenAuthSettings?: () => void;
   onTogglePreventSleep?: (roomId: string, nextValue: boolean) => Promise<void> | void;
+  onAcknowledgeUnread?: (roomId: string) => void;
   onNotice?: (message: string) => void;
 }
 
@@ -608,6 +609,24 @@ const LiveStreamingReplyBubble = React.memo(function LiveStreamingReplyBubble({
   );
 });
 
+const LEGACY_INFLIGHT_TRAILER_RE =
+  /\n*---\n⏸️\s*(?:App restarted mid-response\. Use the option below to resume from this checkpoint\.|应用重启，本轮输出在此中断。可通过下方卡片从断点继续完成。)\s*$/;
+const INFLIGHT_PRETEXT_ONLY_RE =
+  /^(?:⏸️\s*)?(?:App restarted (?:while processing(?:\s*\(\d+ step\(s\) completed\))?\. Use the option below to resume\.|\(\d+ step\(s\) completed\)\.|while processing\.)|应用重启，本轮在前置步骤中中断（已完成 \d+ 步）。可通过下方卡片从断点继续。|任务因软件重启中断（已完成 \d+ 步）。|任务因软件重启中断。)\s*$/;
+
+function formatRestartRecoveredMarkdown(
+  rawText: string,
+  hasSteps: boolean,
+  language: AppLanguage,
+): string {
+  const strippedTrailer = rawText.replace(LEGACY_INFLIGHT_TRAILER_RE, "").trimEnd();
+  if (INFLIGHT_PRETEXT_ONLY_RE.test(strippedTrailer.trim())) {
+    if (hasSteps) return "";
+    return language === "en" ? "Task interrupted by restart." : "任务因软件重启中断。";
+  }
+  return strippedTrailer;
+}
+
 const ChatMessageList = React.memo(function ChatMessageList({
   messages,
   room,
@@ -717,10 +736,11 @@ const ChatMessageList = React.memo(function ChatMessageList({
         const isUser = msg.role === "user";
         const isReviewTopic = msg.meta?.kind === "group_review_topic";
         const isReviewOpinion = msg.meta?.kind === "group_review_opinion";
-        const isAbortedReply = !isUser && Boolean(msg.meta?.aborted);
+        const isRestartRecovered =
+          !isUser && Boolean(msg.meta?.interactivePrompt?.id?.startsWith("inflight_resume:"));
+        const isAbortedReply = !isUser && Boolean(msg.meta?.aborted) && !isRestartRecovered;
         const isTempMsg =
           msg.id.startsWith("temp_") || msg.id.startsWith("reattach_temp_");
-        const hasLaterMessages = idx < messages.length - 1 || isViewingHistoricalSegment;
         const isLatestMessage = idx === messages.length - 1 && !isViewingHistoricalSegment;
         const msgPersona = !isUser ? resolvePersonaForMessage(msg) : null;
         const isUnknownMsgPersona = !isGroup && msgPersona?.profileInitialized === false;
@@ -809,91 +829,121 @@ const ChatMessageList = React.memo(function ChatMessageList({
                 />
 
                 {/* Message Body: User right-aligned bubble; AI left-aligned article-style prose */}
-                <div
-                  className={`min-w-0 ${
-                    isUser
-                      ? "tedcub-user-bubble max-w-full overflow-hidden rounded-2xl px-3.5 py-2.5"
-                      : isReviewOpinion
-                        ? "w-full overflow-hidden rounded-2xl border border-indigo-200/80 bg-[#f8fafc] px-4 py-3 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
-                        : "w-full py-0.5 text-slate-800"
-                  }`}
-                >
-                  {isReviewTopic && (
-                    <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-white/18 px-2 py-0.5 text-[10.5px] font-medium text-white/95">
-                      <span>📢 @所有人 {t("chat.crossReviewBadge")}</span>
+                {(() => {
+                  if (isUser) {
+                    return (
+                      <div className="tedcub-user-bubble min-w-0 max-w-full overflow-hidden rounded-2xl px-3.5 py-2.5">
+                        {isReviewTopic && (
+                          <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-white/18 px-2 py-0.5 text-[10.5px] font-medium text-white/95">
+                            <span>📢 @所有人 {t("chat.crossReviewBadge")}</span>
+                          </div>
+                        )}
+                        <CollapsibleUserMessage
+                          content={msg.content}
+                          onOpenArtifact={onOpenArtifact}
+                        />
+                      </div>
+                    );
+                  }
+
+                  const squadParsed = enableSquadPlugin
+                    ? extractSquadPlanFromMessage(msg.content, language)
+                    : { displayMarkdown: msg.content, plan: null, streamingDraftPending: false };
+                  const reviewParsed = enableSquadPlugin
+                    ? extractGroupReviewFromMessage(squadParsed.displayMarkdown, language)
+                    : {
+                        displayMarkdown: squadParsed.displayMarkdown,
+                        reviewPlan: null,
+                        streamingDraftPending: false,
+                      };
+                  const displayMarkdown = isRestartRecovered
+                    ? formatRestartRecoveredMarkdown(
+                        reviewParsed.displayMarkdown,
+                        Boolean(msg.meta?.steps && msg.meta.steps.length > 0),
+                        language,
+                      )
+                    : reviewParsed.displayMarkdown;
+                  const hasBodyMarkdown = displayMarkdown.trim().length > 0;
+                  // Only surface tool-step artifacts that weren't already rendered inline in the message text
+                  const stepOnlyArtifacts = onOpenArtifact
+                    ? extractArtifactsFromMessage(msg).filter((a) => a.source === "tool-step")
+                    : [];
+                  const hasSquadCard = Boolean(enableSquadPlugin && squadParsed.plan);
+
+                  if (
+                    !isReviewOpinion &&
+                    !isReviewTopic &&
+                    !hasBodyMarkdown &&
+                    !hasSquadCard &&
+                    stepOnlyArtifacts.length === 0 &&
+                    !isAbortedReply
+                  ) {
+                    return null;
+                  }
+
+                  const recordKey = `${room.id}:${msg.id}`;
+                  return (
+                    <div
+                      className={`min-w-0 ${
+                        isReviewOpinion
+                          ? "w-full overflow-hidden rounded-2xl border border-indigo-200/80 bg-[#f8fafc] px-4 py-3 text-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.04)]"
+                          : "w-full py-0.5 text-slate-800"
+                      }`}
+                    >
+                      {isReviewTopic && (
+                        <div className="mb-1 inline-flex items-center gap-1 rounded-full bg-white/18 px-2 py-0.5 text-[10.5px] font-medium text-white/95">
+                          <span>📢 @所有人 {t("chat.crossReviewBadge")}</span>
+                        </div>
+                      )}
+                      {hasBodyMarkdown && (
+                        <MarkdownRenderer
+                          text={displayMarkdown}
+                          onOpenArtifact={onOpenArtifact}
+                        />
+                      )}
+                      {hasSquadCard && squadParsed.plan && (
+                        <SquadDispatchCard
+                          recordKey={recordKey}
+                          plan={squadParsed.plan}
+                          disabled={sending || reviewRunning}
+                          onExecute={
+                            onExecuteSquadPlan
+                              ? (p, sel, rem) => onExecuteSquadPlan(p, sel, recordKey, rem)
+                              : undefined
+                          }
+                          onOpenBoard={onOpenSquadBoard}
+                        />
+                      )}
+                      {onOpenArtifact && stepOnlyArtifacts.length > 0 && (
+                        <div
+                          className={`flex flex-wrap gap-2 text-[12.5px] ${
+                            hasBodyMarkdown
+                              ? "mt-2.5 border-t border-slate-200/70 pt-2"
+                              : "mt-1"
+                          }`}
+                        >
+                          {stepOnlyArtifacts.slice(0, 6).map((art) => {
+                            const cleanName = getCleanFileName(art.path, art.label);
+                            return (
+                              <InlineFileLink
+                                key={art.path}
+                                targetPath={art.path}
+                                label={cleanName}
+                                onOpenArtifact={onOpenArtifact}
+                              />
+                            );
+                          })}
+                        </div>
+                      )}
+                      {isAbortedReply && (
+                        <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80">
+                          <Square className="h-2.5 w-2.5 fill-current" />
+                          <span>{t("chat.stoppedBadge")}</span>
+                        </div>
+                      )}
                     </div>
-                  )}
-                  {isUser ? (
-                    <CollapsibleUserMessage
-                      content={msg.content}
-                      onOpenArtifact={onOpenArtifact}
-                    />
-                  ) : (
-                    (() => {
-                      const squadParsed = enableSquadPlugin
-                        ? extractSquadPlanFromMessage(msg.content, language)
-                        : { displayMarkdown: msg.content, plan: null, streamingDraftPending: false };
-                      const reviewParsed = enableSquadPlugin
-                        ? extractGroupReviewFromMessage(squadParsed.displayMarkdown, language)
-                        : {
-                            displayMarkdown: squadParsed.displayMarkdown,
-                            reviewPlan: null,
-                            streamingDraftPending: false,
-                          };
-                      const recordKey = `${room.id}:${msg.id}`;
-                      return (
-                        <>
-                          <MarkdownRenderer
-                            text={reviewParsed.displayMarkdown}
-                            onOpenArtifact={onOpenArtifact}
-                          />
-                          {enableSquadPlugin && squadParsed.plan && (
-                            <SquadDispatchCard
-                              recordKey={recordKey}
-                              plan={squadParsed.plan}
-                              disabled={sending || reviewRunning}
-                              onExecute={
-                                onExecuteSquadPlan
-                                  ? (p, sel, rem) => onExecuteSquadPlan(p, sel, recordKey, rem)
-                                  : undefined
-                              }
-                              onOpenBoard={onOpenSquadBoard}
-                            />
-                          )}
-                          {onOpenArtifact &&
-                            (() => {
-                              // Only surface tool-step artifacts that weren't already rendered inline in the message text
-                              const stepOnlyArtifacts = extractArtifactsFromMessage(msg).filter(
-                                (a) => a.source === "tool-step",
-                              );
-                              if (stepOnlyArtifacts.length === 0) return null;
-                              return (
-                                <div className="mt-2.5 flex flex-wrap gap-2 border-t border-slate-200/70 pt-2 text-[12.5px]">
-                                  {stepOnlyArtifacts.slice(0, 6).map((art) => {
-                                    const cleanName = getCleanFileName(art.path, art.label);
-                                    return (
-                                      <InlineFileLink
-                                        key={art.path}
-                                        targetPath={art.path}
-                                        label={cleanName}
-                                        onOpenArtifact={onOpenArtifact}
-                                      />
-                                    );
-                                  })}
-                                </div>
-                              );
-                            })()}
-                          {isAbortedReply && (
-                            <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700 ring-1 ring-amber-200/80">
-                              <Square className="h-2.5 w-2.5 fill-current" />
-                              <span>{t("chat.stoppedBadge")}</span>
-                            </div>
-                          )}
-                        </>
-                      );
-                    })()
-                  )}
-                </div>
+                  );
+                })()}
 
                 {/* Subtle Footer under EVERY bubble: Timestamp + AI Control Actions */}
                 <div
@@ -910,16 +960,16 @@ const ChatMessageList = React.memo(function ChatMessageList({
                   </span>
                   <CopyBubbleButton text={msg.content} alignRight={isUser} />
 
-                  {/* User message control: Rewind to before this turn & restore text to composer */}
-                  {isUser && !isTempMsg && !sending && !reviewRunning && (
+                  {/* Unified Rewind button on both User and AI messages */}
+                  {!isTempMsg && !sending && !reviewRunning && (
                     <button
                       type="button"
                       onClick={() => onRewindToMessage(msg, "before")}
-                      title={t("chat.rewindEditTitle")}
+                      title={t("chat.rewindTitle")}
                       className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 opacity-0 transition hover:bg-slate-200/60 hover:text-slate-700 group-hover/msg:opacity-100"
                     >
                       <RotateCcw className="h-3 w-3" />
-                      <span>{t("chat.rewindEdit")}</span>
+                      <span>{t("chat.rewind")}</span>
                     </button>
                   )}
 
@@ -933,19 +983,6 @@ const ChatMessageList = React.memo(function ChatMessageList({
                     >
                       <Play className="h-2.5 w-2.5 fill-current" />
                       <span>{t("chat.continueGen")}</span>
-                    </button>
-                  )}
-
-                  {/* Rewind / Restore checkpoint to any earlier AI reply */}
-                  {!isUser && hasLaterMessages && !sending && !reviewRunning && (
-                    <button
-                      type="button"
-                      onClick={() => onRewindToMessage(msg, "after")}
-                      title={t("chat.restoreHereTitle")}
-                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-slate-400 opacity-0 transition hover:bg-amber-100/80 hover:text-amber-800 group-hover/msg:opacity-100"
-                    >
-                      <History className="h-3 w-3" />
-                      <span>{t("chat.restoreHere")}</span>
                     </button>
                   )}
                 </div>
@@ -1057,6 +1094,7 @@ export function ChatStage({
   onSelectAuthPreset,
   onOpenAuthSettings,
   onTogglePreventSleep,
+  onAcknowledgeUnread,
   onNotice,
 }: ChatStageProps) {
   const isGroup = room.kind === "group" || room.personas.length > 1;
@@ -1803,7 +1841,10 @@ export function ChatStage({
   }, [room.id, onBackToLatestSegment]);
 
   return (
-    <div className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-white">
+    <div
+      onPointerDownCapture={() => onAcknowledgeUnread?.(room.id)}
+      className="relative flex h-full w-full min-w-0 flex-col overflow-hidden bg-white"
+    >
       {/* Clean 52px Floating Card Header (aligned with Sidebar & RightPaneHost) */}
       <header
         onMouseDown={handleFramelessTopbarMouseDown}

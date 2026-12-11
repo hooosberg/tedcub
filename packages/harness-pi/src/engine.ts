@@ -8,6 +8,8 @@ import {
   classifyBottleneck,
   detectSingleFileFastPath,
   extractAndStripPersonaInit,
+  isDirectFileWriteToolName,
+  isMutatingToolName,
   isScratchScriptPath,
   parsePersonaInitPayload,
   PersonaInitStreamFilter,
@@ -16,6 +18,8 @@ import {
   type ChatAttachment,
   type ChatMessage,
   type ExecutionStep,
+  type FileMutationRecord,
+  type FileMutationSource,
   type InteractivePromptPayload,
   type Persona,
   type RolloverEvent,
@@ -297,7 +301,7 @@ export interface SendMessageResult {
   trace: TurnTrace;
   aborted?: boolean;
   timedOut?: boolean;
-  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock";
+  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected";
   error?: string;
 }
 
@@ -1224,10 +1228,22 @@ export class ChatSopEngine {
 
   private buildChannelProbeTarget(
     mode: EngineMode,
-    options?: { baseUrl?: string; apiKey?: string; timeoutMs?: number; signal?: AbortSignal },
+    options?: {
+      baseUrl?: string;
+      apiKey?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      allowDormantStandby?: boolean;
+    },
   ) {
     const mod = this.getModulesPublicState().find((m) => m.id === mode);
     const cfg = this.buildRuntimeConfigForMode(mode, mod?.defaultModel);
+    const isOllamaIdle = Boolean(
+      options?.allowDormantStandby &&
+        mode === "ollama" &&
+        !this.ollamaState.running &&
+        mod?.available,
+    );
     return {
       mode,
       enabled: Boolean(mod?.enabled),
@@ -1236,6 +1252,8 @@ export class ChatSopEngine {
       apiKey: options?.apiKey || cfg?.apiKey,
       timeoutMs: options?.timeoutMs,
       signal: options?.signal,
+      dormantStandby: isOllamaIdle && this.ollamaState.models.length > 0,
+      dormantNoModels: isOllamaIdle && this.ollamaState.models.length === 0,
     };
   }
 
@@ -1246,7 +1264,10 @@ export class ChatSopEngine {
     await Promise.all(
       modules.map(async (mod) => {
         await this.channelHealth.probeChannel(
-          this.buildChannelProbeTarget(mod.id, { timeoutMs: options?.timeoutMs }),
+          this.buildChannelProbeTarget(mod.id, {
+            timeoutMs: options?.timeoutMs,
+            allowDormantStandby: true,
+          }),
         );
       }),
     );
@@ -3307,7 +3328,7 @@ export class ChatSopEngine {
       const inhibitedTargets = Array.from(
         new Set(
           cachedTrails
-            .filter((t) => t.sign === "x" || t.bucket === "inhibited")
+            .filter((t) => t.sign === "x")
             .map((t) => t.target),
         ),
       );
@@ -3609,6 +3630,35 @@ export class ChatSopEngine {
     const blockedToolCallIds = new Set<string>();
     const harvestedPaths = new Set<string>();
     const harvestedScratchScripts = new Set<string>();
+    const turnFileMutations: FileMutationRecord[] = [];
+    const capturedPreImagePaths = new Set<string>();
+    const recordPreImageMutation = (rec: FileMutationRecord | null | undefined) => {
+      if (!rec?.path) return;
+      const abs = path.resolve(rec.path);
+      if (capturedPreImagePaths.has(abs)) return;
+      capturedPreImagePaths.add(abs);
+      turnFileMutations.push({ ...rec, path: abs });
+    };
+    const collectTurnFileMutations = (cliSource?: FileMutationSource): FileMutationRecord[] => {
+      const merged = [...turnFileMutations];
+      const seen = new Set(capturedPreImagePaths);
+      if (Array.isArray(rawToolCalls) && cliSource) {
+        for (const tc of rawToolCalls) {
+          if (!isMutatingToolName(tc.toolName)) continue;
+          for (const p of tc.paths || []) {
+            if (!p || !path.isAbsolute(p)) continue;
+            const abs = path.resolve(p);
+            if (seen.has(abs)) continue;
+            const touched = this.kernel.createTouchedFileRecord(abs, cliSource, tc.toolName);
+            if (touched) {
+              seen.add(abs);
+              merged.push(touched);
+            }
+          }
+        }
+      }
+      return merged;
+    };
     let rawToolCalls: RawAgyToolCallEvent[] | undefined;
 
     let ttftMs: number | null = null;
@@ -3621,7 +3671,7 @@ export class ChatSopEngine {
     let watermarkOutputTokens = 0;
     let runError: string | undefined;
     let turnTimedOut = false;
-    let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
+    let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | undefined;
     let turnPermissionDenied = false;
     let assistantText = "";
     let streamedRawText = "";
@@ -3994,11 +4044,13 @@ export class ChatSopEngine {
           detail?: string;
           command?: string;
           targetPaths?: string[];
+          rawInput?: Record<string, unknown>;
           rawOptions: Array<{ optionId: string; name?: string; kind?: string }>;
           onPending?: () => void;
         }) => {
           // Enforce SOP [x] hard-inhibition guard on external CLI tool calls as well
           const sopDecision = this.kernel.guardToolCall(roomId, req.toolName, {
+            ...(req.rawInput || {}),
             target: req.command || req.targetPaths?.[0] || req.detail || req.title,
             command: req.command,
             path: req.targetPaths?.[0],
@@ -4009,6 +4061,7 @@ export class ChatSopEngine {
               decision: "deny_policy" as const,
               reason: sopDecision.reason || "命中 SOP [x] 硬抑制护栏拦截",
               capability: "read" as ToolCapability,
+              sopGuardBlocked: true,
             };
           }
           const authResult = await this.authManager.authorize(
@@ -4040,6 +4093,22 @@ export class ChatSopEngine {
               reason: authResult.reason,
             });
           }
+          if (
+            authResult.allowed &&
+            isDirectFileWriteToolName(req.toolName) &&
+            Array.isArray(req.targetPaths)
+          ) {
+            for (const rawP of req.targetPaths) {
+              if (typeof rawP === "string" && path.isAbsolute(rawP)) {
+                const abs = path.resolve(rawP);
+                if (!capturedPreImagePaths.has(abs)) {
+                  recordPreImageMutation(
+                    this.kernel.captureFilePreImage(roomId, abs, "agy-acp", req.toolName),
+                  );
+                }
+              }
+            }
+          }
           return authResult;
         },
       };
@@ -4070,6 +4139,50 @@ export class ChatSopEngine {
               ...cliCallbacks,
             });
       let cliRes = await runSelectedCli(cliPrompt, existingCliSessionId);
+
+      // SOP [x] Skip-and-Continue resilience:
+      // External ACP CLIs (`agy`) abort the current `session/prompt` sub-turn immediately upon receiving `reject_once`.
+      // When that single rejection came strictly from a SOP `[x]` guardrail (the forbidden action was safely prevented),
+      // automatically continue on the SAME CLI session (preserving KV cache & prior work) so the partner skips the
+      // restricted item or applies its documented workaround and finishes the remaining tasks instead of dying mid-mission.
+      let sopGuardContinueCount = 0;
+      const MAX_SOP_GUARD_CONTINUATIONS = 2;
+      while (
+        !cliRes.ok &&
+        cliRes.sopGuardBlocked &&
+        cliRes.sessionId &&
+        !cliRes.aborted &&
+        !cliRes.timedOut &&
+        !turnSignal.aborted &&
+        sopGuardContinueCount < MAX_SOP_GUARD_CONTINUATIONS
+      ) {
+        sopGuardContinueCount += 1;
+        const blockedReason = cliRes.sopGuardReason || cliRes.error || "命中 SOP [x] 硬抑制红线";
+        emitStep({
+          id: `sop_guard_continue_${sopGuardContinueCount}`,
+          kind: "sop",
+          title: isZhUi
+            ? `红线单项已拦截跳过 · 自动续跑 (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`
+            : `SOP [x] item skipped · auto-continuing (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`,
+          detail: blockedReason.slice(0, 140),
+          state: "done",
+        });
+        const continuePrompt = isZhUi
+          ? `[系统护栏自动续跑] 上一步单个工具调用因命中 SOP trails [x] 硬抑制红线已被安全拦截（未执行）。\n拦截原因：${blockedReason}\n请严格遵守红线，不要重试该受限操作；直接跳过该单项或采用备注中的替代方案，继续完成用户本轮剩余的全部任务并给出完整答复。`
+          : `[System Guardrail Auto-Continue] The previous single tool call was safely blocked by a SOP trails [x] guardrail (not executed).\nReason: ${blockedReason}\nDo NOT retry that restricted action. Skip this single restricted item (or apply the documented workaround) and continue finishing all remaining user tasks in this turn.`;
+        const prevRes = cliRes;
+        const nextRes = await runSelectedCli(continuePrompt, prevRes.sessionId);
+        cliRes = {
+          ...nextRes,
+          ttftMs: prevRes.ttftMs ?? nextRes.ttftMs,
+          durationMs: prevRes.durationMs + nextRes.durationMs,
+          inputTokens: prevRes.inputTokens + nextRes.inputTokens,
+          outputTokens: prevRes.outputTokens + nextRes.outputTokens,
+          cacheReadTokens: prevRes.cacheReadTokens + nextRes.cacheReadTokens,
+          steps: [...prevRes.steps, ...nextRes.steps],
+          rawToolCalls: [...(prevRes.rawToolCalls || []), ...(nextRes.rawToolCalls || [])],
+        };
+      }
 
       // Automatic fallback: if `--resume` failed cleanly with zero output (stale/incompatible CLI session),
       // clear cached session id and retry ONCE seamlessly with lossless sliding-window context.
@@ -4188,7 +4301,7 @@ export class ChatSopEngine {
             "【交互确认工具】当需求存在关键分叉需要用户从 2–4 个选项中选择、需要「是/否」执行前确认、或在计划模式下需要分步收集多个确认项时，优先调用 `ask_user_question` 工具，调用后简洁说明即可结束本轮等待用户选择。",
             ...(schedulerEnabled
               ? [
-                  "【定时提醒与执行工具】仅当用户明确提出提醒/备忘或定时自动执行需求时再按需调用 `tedcub_schedule`：纯提醒或记事用 `mode=\"notify\"`（到点直接发通知不耗 AI），需要到点干活检查用 `mode=\"execute\"`；日常对话无需调用。",
+                  '【定时提醒与后台复查工具】1) 用户明确提出提醒/备忘或定时任务时调用 `tedcub_schedule`（`purpose="user_task"`，纯提醒用 `mode="notify"`，要干活用 `mode="execute"`）；2) 若有预计超过 2 分钟的后台渲染/构建/脚本，可将其放后台运行后调用 `tedcub_schedule(purpose="self_check", mode="execute", kind="once", pid=..., logPath=..., delaySeconds=...)` 给自己设复查闹钟（首检 60–180s 抓早崩并测速，后续按进度外推 ETA×0.65 上限 600s）并立即结束本轮；日常对话无需调用。',
                 ]
               : []),
           ].join("\n")
@@ -4196,7 +4309,7 @@ export class ChatSopEngine {
             "[Interactive Prompt Tool] When a task has key ambiguities requiring 2-4 choices, a Yes/No confirmation before execution, or multi-step plan clarifications, prefer calling `ask_user_question`, then conclude concisely and wait for the user's answer.",
             ...(schedulerEnabled
               ? [
-                  "[Scheduled Tasks & Reminders] Call `tedcub_schedule` only when the user actually asks for a reminder, memo, or scheduled job: pick `mode=\"notify\"` for lightweight notifications/memos (0 token cost at trigger) or `mode=\"execute\"` to wake the AI partner to act.",
+                  '[Scheduled Tasks & Self-Check Timers] (1) Call `tedcub_schedule(purpose="user_task")` when the user asks for a reminder, memo, or scheduled job (`mode="notify"` for 0-token alerts, `mode="execute"` to act); (2) For >2 min background renders/builds/scripts, run detached with PID+log and call `tedcub_schedule(purpose="self_check", mode="execute", kind="once")` (60–180s first check, then clamp(ETA*0.65, 60, 600)) and end the turn cleanly; never call in casual chat.',
                 ]
               : []),
           ].join("\n");
@@ -4266,6 +4379,7 @@ export class ChatSopEngine {
           tools: createNativeSopTools(this.kernel, roomId, {
             onPlanUpdate: emitPlan,
             onInteractivePrompt: emitInteractivePrompt,
+            onFileMutation: recordPreImageMutation,
             personaId: context.persona.id,
             profile: resolvedToolProfile,
             enableScheduler: schedulerEnabled,
@@ -5213,10 +5327,18 @@ export class ChatSopEngine {
 
       if (assistantText.length > 0) {
         // Case 1: Model already streamed partial content -> persist cleanly with `aborted: true`
+        const abortedMutations = collectTurnFileMutations(
+          isExternalCliMode(turnModelInfo.provider)
+            ? turnModelInfo.provider === "gemini-cli"
+              ? "agy-acp"
+              : "external-cli"
+            : undefined,
+        );
         const { assistantMessage, rollover, room } = this.kernel.postTurn(roomId, assistantText, {
           persona: context.persona,
           isTaskBoundary: false,
           toolCalls: toolAudit.length > 0 ? toolAudit : undefined,
+          ...(abortedMutations.length > 0 ? { fileMutations: abortedMutations } : {}),
           steps: finalSteps,
           sopActivation,
           durationMs: Date.now() - t0,
@@ -5466,10 +5588,18 @@ export class ChatSopEngine {
       uniqueRawToolCount,
     );
     const usePerStepWatermark = providerUsageSemantics === "per-step";
+    const turnMutationsFinal = collectTurnFileMutations(
+      isExternalCliMode(turnModelInfo.provider)
+        ? turnModelInfo.provider === "gemini-cli"
+          ? "agy-acp"
+          : "external-cli"
+        : undefined,
+    );
     const postRes = this.kernel.postTurn(roomId, assistantText, {
       persona: effectivePersona,
       isTaskBoundary: true,
       toolCalls: toolAudit.length > 0 ? toolAudit : undefined,
+      ...(turnMutationsFinal.length > 0 ? { fileMutations: turnMutationsFinal } : {}),
       steps: finalSteps,
       plan: finalPlan,
       interactivePrompt: latestInteractivePrompt,
@@ -5999,6 +6129,7 @@ export class ChatSopEngine {
               signal: turnSignal,
               onPermissionRequest: async (req) => {
                 const sopDecision = this.kernel.guardToolCall(ctx.room.id, req.toolName, {
+                  ...(req.rawInput || {}),
                   target: req.command || req.targetPaths?.[0] || req.detail || req.title,
                   command: req.command,
                   path: req.targetPaths?.[0],
@@ -6009,6 +6140,7 @@ export class ChatSopEngine {
                     decision: "deny_policy" as const,
                     reason: sopDecision.reason || "命中 SOP [x] 硬抑制护栏拦截",
                     capability: "read" as ToolCapability,
+                    sopGuardBlocked: true,
                   };
                 }
                 return this.authManager.authorize(
@@ -6036,10 +6168,40 @@ export class ChatSopEngine {
               },
             };
 
-            const cliRes =
+            let cliRes =
               reviewCliMode === "gemini-cli"
                 ? await runAgyCliTurn(reviewOpts)
                 : await runExternalCliTurn(reviewCliMode, reviewOpts);
+            if (
+              !cliRes.ok &&
+              cliRes.sopGuardBlocked &&
+              cliRes.sessionId &&
+              !cliRes.aborted &&
+              !cliRes.timedOut &&
+              !turnSignal.aborted
+            ) {
+              const blockedReason = cliRes.sopGuardReason || cliRes.error || "命中 SOP [x] 硬抑制红线";
+              const continueOpts: AgyCliRunOptions = {
+                ...reviewOpts,
+                existingSessionId: cliRes.sessionId,
+                prompt:
+                  turnLocale !== "en"
+                    ? `[系统护栏自动续跑] 上一步单个工具调用因命中 SOP trails [x] 红线已被安全拦截（未执行）。原因：${blockedReason}。请跳过该受限单项，继续完成剩余评审与答复。`
+                    : `[System Guardrail Auto-Continue] Previous tool call blocked by SOP [x] guardrail: ${blockedReason}. Skip that restricted item and finish the review.`,
+              };
+              const nextRes =
+                reviewCliMode === "gemini-cli"
+                  ? await runAgyCliTurn(continueOpts)
+                  : await runExternalCliTurn(reviewCliMode, continueOpts);
+              cliRes = {
+                ...nextRes,
+                inputTokens: cliRes.inputTokens + nextRes.inputTokens,
+                outputTokens: cliRes.outputTokens + nextRes.outputTokens,
+                cacheReadTokens: cliRes.cacheReadTokens + nextRes.cacheReadTokens,
+                durationMs: cliRes.durationMs + nextRes.durationMs,
+                steps: [...cliRes.steps, ...nextRes.steps],
+              };
+            }
 
             if (cliRes.aborted || turnSignal.aborted) {
               memberAborted = true;

@@ -83,6 +83,8 @@ export interface AuthorizationResult {
   reason: string;
   capability: ToolCapability;
   requestId?: string;
+  /** True when denied specifically by a SOP trails `[x]` guardrail (eligible for single-item skip & auto-continue). */
+  sopGuardBlocked?: boolean;
 }
 
 export interface AuthAuditEntry {

@@ -372,6 +372,13 @@ export function SchedulerTab({
                         <span className="truncate text-[12.5px] font-medium text-slate-900">
                           {task.title}
                         </span>
+                        {task.purpose === "self_check" && (
+                          <span className="shrink-0 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700">
+                            {isEn
+                              ? `Self-check #${task.selfCheckMeta?.attempt ?? 1}/${task.selfCheckMeta?.maxAttempts ?? 8}`
+                              : `后台复查 #${task.selfCheckMeta?.attempt ?? 1}/${task.selfCheckMeta?.maxAttempts ?? 8}`}
+                          </span>
+                        )}
                         {task.status === "paused" && (
                           <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
                             {isEn ? "Paused" : "已暂停"}
@@ -461,7 +468,23 @@ export function SchedulerTab({
 
                   {isExpanded && hasPrompt && (
                     <div className="mt-2 min-w-0 overflow-hidden rounded-lg bg-slate-50/90 px-2.5 py-2 text-[11.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-slate-600">
-                      {task.prompt}
+                      <div>{task.prompt}</div>
+                      {task.purpose === "self_check" &&
+                        (task.selfCheckMeta?.pid ||
+                          task.selfCheckMeta?.logPath ||
+                          task.selfCheckMeta?.estimatedSeconds) && (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 border-t border-slate-200/70 pt-1.5 font-mono text-[10.5px] text-slate-500">
+                            {task.selfCheckMeta?.pid && (
+                              <span>PID {task.selfCheckMeta.pid}</span>
+                            )}
+                            {task.selfCheckMeta?.estimatedSeconds && (
+                              <span>~{task.selfCheckMeta.estimatedSeconds}s</span>
+                            )}
+                            {task.selfCheckMeta?.logPath && (
+                              <span className="truncate">{task.selfCheckMeta.logPath}</span>
+                            )}
+                          </div>
+                        )}
                     </div>
                   )}
 

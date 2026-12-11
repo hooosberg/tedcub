@@ -5,6 +5,7 @@ import { Type, type Static } from "@mariozechner/pi-ai";
 import type { AgentTool } from "@mariozechner/pi-agent-core";
 import {
   buildRecentChatsSummary,
+  type FileMutationRecord,
   type InteractivePromptPayload,
   type SopKernel,
   type TaskPlanStep,
@@ -198,14 +199,20 @@ const ScheduleTaskSchema = Type.Object({
         "触发方式：notify（仅定时提醒/备忘通知，到点直接推送提醒消息，不唤醒 AI，零 Token 消耗）；execute（到点唤醒指定角色 AI 实际执行检查或操作任务）",
     }),
   ),
-  prompt: Type.Optional(Type.String({ description: "提醒正文（notify 模式）或到点发给 AI 的执行指令（execute 模式），create 必填" })),
+  purpose: Type.Optional(
+    Type.Union([Type.Literal("user_task"), Type.Literal("self_check")], {
+      description:
+        "用途区分：user_task（用户要求的提醒/日程/定时执行，默认）；self_check（AI 为耗时后台脚本/渲染/构建自建的单次复查小闹钟，强制 execute+once，到点检查 PID/日志后自动汇报或重新估算下一次复查时间）",
+    }),
+  ),
+  prompt: Type.Optional(Type.String({ description: "提醒正文（notify 模式）或到点发给 AI 的执行/复查指令（execute 模式），create 必填" })),
   kind: Type.Optional(
     Type.Union([Type.Literal("once"), Type.Literal("interval"), Type.Literal("cron")], {
       description: "定时类型：once（单次）、interval（每隔N秒）、cron（5段本地时间表达式）",
     }),
   ),
   delaySeconds: Type.Optional(
-    Type.Number({ description: "单次延后秒数（例如 300 表示 5 分钟后，相对延时优先用此参数）" }),
+    Type.Number({ description: "单次延后秒数（例如 120 表示 2 分钟后；self_check 首检推荐 60–180s 抓早崩并测速，后续按 ETA×0.65 自适应退避且上限 600s）" }),
   ),
   runAt: Type.Optional(
     Type.String({ description: "单次绝对触发时间（带时区的 ISO 时间，如 2026-12-12T09:00:00+08:00）" }),
@@ -215,6 +222,11 @@ const ScheduleTaskSchema = Type.Object({
     Type.String({ description: "5段本地时间 Cron（如 '0 9 * * *' 表示每天 09:00）" }),
   ),
   maxRuns: Type.Optional(Type.Number({ description: "可选最大执行次数" })),
+  pid: Type.Optional(Type.Number({ description: "self_check 可选：后台进程 PID，用于到点一行命令探测存活" })),
+  logPath: Type.Optional(Type.String({ description: "self_check 可选：后台日志或状态文件路径，用于快速 tail 查进度与退出码" })),
+  attempt: Type.Optional(Type.Number({ description: "self_check 可选：当前第几轮复查（默认 1，后续递增）" })),
+  maxAttempts: Type.Optional(Type.Number({ description: "self_check 可选：最大连续自动复查上限（默认 8）" })),
+  estimatedSeconds: Type.Optional(Type.Number({ description: "self_check 可选：AI 估算的剩余总耗时（秒）" })),
   roomId: Type.Optional(Type.String({ description: "可选目标会话 ID，默认当前会话" })),
   personaId: Type.Optional(Type.String({ description: "可选负责/执行该定时的角色 ID（不填则自动归属当前对话角色）" })),
   allRooms: Type.Optional(Type.Boolean({ description: "list 时是否列出全部会话的定时任务" })),
@@ -225,6 +237,7 @@ export type ToolProfile = "chat" | "work" | "full";
 export interface NativeSopToolHooks {
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
+  onFileMutation?: (mutation: FileMutationRecord) => void;
   /** Active speaker persona ID for attributing created scheduled tasks/reminders */
   personaId?: string;
   /** Tool loading tier for Tedcub-owned harness runtimes ("chat" = 3 tools, "work" = 12 tools, "full" = 18 tools). Defaults to "full". */
@@ -613,8 +626,12 @@ export function createNativeSopTools(
     parameters: WriteFileSchema,
     execute: async (_id, params: Static<typeof WriteFileSchema>) => {
       const absPath = expandLocalPath(params.path);
+      const preMutation = kernel.captureFilePreImage(roomId, absPath, "builtin", "write_file");
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, params.content, "utf8");
+      if (preMutation) {
+        hooks?.onFileMutation?.(preMutation);
+      }
       const bytes = Buffer.byteLength(params.content, "utf8");
       kernel.registerAsset(roomId, {
         label: path.basename(absPath),
@@ -659,7 +676,11 @@ export function createNativeSopTools(
         };
       }
       const next = original.replace(params.target, params.replacement);
+      const preMutation = kernel.captureFilePreImage(roomId, absPath, "builtin", "edit_file");
       fs.writeFileSync(absPath, next, "utf8");
+      if (preMutation) {
+        hooks?.onFileMutation?.(preMutation);
+      }
       kernel.registerAsset(roomId, {
         label: path.basename(absPath),
         location: absPath,
@@ -710,9 +731,9 @@ export function createNativeSopTools(
 
   const scheduleTool: AgentTool<typeof ScheduleTaskSchema> = {
     name: "tedcub_schedule",
-    label: "定时提醒与定时执行",
+    label: "定时提醒与后台复查",
     description:
-      "按需创建、查看、启停或删除本地持久化定时任务（支持单次/间隔/Cron，重启不丢失）。请按场景区分 mode：纯提醒/备忘/通知用 mode=\"notify\"（零 AI 消耗）；需要到点唤醒角色干活/检查/汇总用 mode=\"execute\"。",
+      '按需创建、查看、启停或删除本地持久化定时任务（重启不丢失）。支持两类用途：1) 用户要求的提醒/日程（purpose="user_task"，纯通知用 mode="notify" 零消耗，要干活用 mode="execute"）；2) 耗时 >2 分钟的后台渲染/构建/脚本，将其放后台运行（记录 PID 与日志路径）后用 purpose="self_check"、mode="execute"、kind="once" 给自己设复查闹钟并立即结束当前轮，避免超时阻塞。',
     parameters: ScheduleTaskSchema,
     execute: async (_id, params: Static<typeof ScheduleTaskSchema>) => {
       const res = executeTedcubScheduleTool(
