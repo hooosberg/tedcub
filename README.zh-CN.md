@@ -44,7 +44,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.16）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.17）</strong></summary>
+
+- **v0.1.17 — 目标感知死循环护栏与多标签浏览器操作防误杀**：重构 `TurnProgressMonitor`，将 `computer`、`browser_batch`、`tab_activate` 及桌面键鼠操作纳入推进信号，把 `javascript_eval` 移出纯等待黑名单并增设输出停滞与目标重复度校验（彻底消除跨多标签正常网页运营时的误熔断，同时仍精准拦截停滞空转）；在 `formatToolDetail` 中保留 MCP 紧凑目标标识（`tabId` / `action` / `ref` / `selector` / `browser`），区分跨目标探测容错与同目标死磕熔断，并降噪 `read_file` 越界只读试探报错。
 
 - **v0.1.16 — 结构化工具报错透传与 AgentLimb 协同升级**：重构 ACP `extractToolOutputPreview` 与 CLI `truncatePreview`，递归保留对象/数组型工具报错（`content[].text`、`error.message`、`_meta.error`、`rawOutput.isError`），消除时间轴与诊断日志空白红错吞字问题；补充折叠时间轴兜底摘要并同步静态规则 `ref` 传参规范（联调适配 AgentLimb `v0.9.1`）。
 

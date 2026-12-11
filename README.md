@@ -43,7 +43,9 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.16)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.17)</strong></summary>
+
+- **v0.1.17 — Target-Aware Loop Guard & Multi-Tab Browser Automation Resilience**: Refined `TurnProgressMonitor` to classify interactive browser/GUI actions (`computer`, `browser_batch`, `tab_activate`, GUI inputs) as forward progress, separated `javascript_eval` from passive waits with output-stagnation & target-repetition checks (eliminating false `polling_spin_loop` aborts during multi-tab workflows while still stopping genuine stagnant loops), preserved compact MCP target hints (`tabId`, `action`, `ref`, `selector`, `browser`) in `formatToolDetail` so cross-tab probing gets wider tolerance than same-target repeats, and silenced benign `read_file` `invalid line range` probe misses.
 
 - **v0.1.16 — Structured Tool-Error Diagnostics & AgentLimb Compatibility Alignment**: Refactored `extractToolOutputPreview` (ACP) and `truncatePreview` (CLI) to recursively preserve structured JSON/array error payloads (`content[].text`, `error.message`, `_meta.error`, `rawOutput.isError`) without blank-red-badge truncation; added fallback summary lines for collapsed timelines; aligned static MCP guidance for numeric `ref` inputs and `tabs_context` pre-flight inspection (tested against AgentLimb `v0.9.1`).
 

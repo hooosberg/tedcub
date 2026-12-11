@@ -319,7 +319,43 @@ function formatToolDetail(
       );
     }
     if (typeof mcpTool === "string" && mcpTool.trim()) {
-      return `${args.ServerName ? `${args.ServerName}:` : ""}${args.ToolName || ""}`;
+      const base = `${args.ServerName ? `${args.ServerName}:` : ""}${args.ToolName || ""}`;
+      let mcpArgs: Record<string, unknown> | undefined;
+      if (args.Arguments && typeof args.Arguments === "object" && !Array.isArray(args.Arguments)) {
+        mcpArgs = args.Arguments as Record<string, unknown>;
+      } else if (typeof args.Arguments === "string" && args.Arguments.trim().startsWith("{")) {
+        try {
+          const parsed = JSON.parse(args.Arguments);
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            mcpArgs = parsed as Record<string, unknown>;
+          }
+        } catch {
+          // ignore malformed JSON string
+        }
+      }
+      if (!mcpArgs) return base;
+      const hints: string[] = [];
+      if (typeof mcpArgs.action === "string" && mcpArgs.action.trim()) {
+        hints.push(mcpArgs.action.trim());
+      }
+      if (typeof mcpArgs.tabId === "number" || typeof mcpArgs.tabId === "string") {
+        const tid = String(mcpArgs.tabId).trim();
+        if (tid) hints.push(`tab ${tid}`);
+      }
+      if (typeof mcpArgs.browser === "string" && mcpArgs.browser.trim()) {
+        hints.push(mcpArgs.browser.trim().slice(0, 28));
+      }
+      if (typeof mcpArgs.ref === "number" || typeof mcpArgs.ref === "string") {
+        const r = String(mcpArgs.ref).trim();
+        if (r) hints.push(r.startsWith("ref=") ? r : `ref=${r}`);
+      } else if (typeof mcpArgs.elementId === "string" && mcpArgs.elementId.trim()) {
+        hints.push(mcpArgs.elementId.trim().slice(0, 24));
+      } else if (typeof mcpArgs.selector === "string" && mcpArgs.selector.trim()) {
+        hints.push(mcpArgs.selector.trim().slice(0, 28));
+      } else if (typeof mcpArgs.app === "string" && mcpArgs.app.trim()) {
+        hints.push(mcpArgs.app.trim().slice(0, 24));
+      }
+      return hints.length > 0 ? `${base} (${hints.join(", ")})`.slice(0, 120) : base;
     }
   }
   if (typeof fallbackTitle === "string" && fallbackTitle.trim()) {

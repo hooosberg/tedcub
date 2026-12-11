@@ -409,7 +409,7 @@ export function isBenignToolProbeMiss(toolName: string, outputPreview?: string):
   if (!outputPreview) return false;
   const normalizedTool = toolName.toLowerCase();
   if (/^(?:read_file|view_file|read|list_dir)$/.test(normalizedTool)) {
-    return /(?:file does not exist|no such file|enoent|does not exist|not found|is a directory|must be an absolute path)/i.test(
+    return /(?:file does not exist|no such file|enoent|does not exist|not found|is a directory|must be an absolute path|invalid line range)/i.test(
       outputPreview,
     );
   }
