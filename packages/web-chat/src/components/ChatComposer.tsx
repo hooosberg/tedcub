@@ -1035,13 +1035,19 @@ export function ChatComposer({
                           <span>
                             {viewingModuleId === "ninerouter" || viewingModuleId === "zengate"
                               ? isZh
-                                ? "免费模型 · 按智商优先"
-                                : "Free models · IQ ranked"
+                                ? "保底模型 · 免费即用"
+                                : "Free fallback · Ready"
                               : viewingModuleId === "ollama"
                                 ? isZh
-                                  ? "本机离线模型 · 最保底"
-                                  : "Local offline · fallback"
-                                : viewingModuleShortLabel}
+                                  ? "离线模型 · 断网可用"
+                                  : "Offline AI · Works offline"
+                                : viewingModuleId === "openai-compatible"
+                                  ? isZh
+                                    ? `${viewingModuleShortLabel} · 独立 API`
+                                    : `${viewingModuleShortLabel} · Custom API`
+                                  : isZh
+                                    ? `${viewingModuleShortLabel} · 外接 CLI`
+                                    : `${viewingModuleShortLabel} · External CLI`}
                           </span>
                           <span>
                             {isZh

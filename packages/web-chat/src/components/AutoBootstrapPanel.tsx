@@ -31,7 +31,7 @@ interface BootstrapSummaryView {
   activeModel: string;
   enabledModules: LlmProviderMode[];
   detectedClis: Array<{ id: LlmProviderMode; label: string; version?: string }>;
-  freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama">;
+  freeFallbackChain: Array<"ninerouter" | "zengate">;
   fallbackModule: LlmProviderMode | null;
   installedNineRouterNow: boolean;
   durationMs: number;
@@ -97,9 +97,9 @@ export function AutoBootstrapPanel({
   const [logs, setLogs] = useState<TerminalLogLine[]>([]);
   const [nodes, setNodes] = useState<Record<NodeId, { status: NodeStatus; detail: string }>>({
     cli: { status: "pending", detail: isZh ? "自动扫描本机 CLI" : "Auto-scan local CLIs" },
-    ninerouter: { status: "pending", detail: isZh ? "#1 免费首选" : "#1 Free Primary" },
+    ninerouter: { status: "pending", detail: isZh ? "#1 免费保底" : "#1 Free Fallback" },
     zengate: { status: "pending", detail: isZh ? "#2 免费保底" : "#2 Free Fallback" },
-    ollama: { status: "pending", detail: isZh ? "#3 本地/云端保底" : "#3 Local/Cloud" },
+    ollama: { status: "pending", detail: isZh ? "离线模型（可选）" : "Offline AI (Optional)" },
   });
   const [summary, setSummary] = useState<BootstrapSummaryView | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -139,9 +139,9 @@ export function AutoBootstrapPanel({
     );
     setNodes({
       cli: { status: "pending", detail: isZh ? "待扫描" : "Queued" },
-      ninerouter: { status: "pending", detail: isZh ? "#1 免费首选" : "#1 Free Primary" },
+      ninerouter: { status: "pending", detail: isZh ? "#1 免费保底" : "#1 Free Fallback" },
       zengate: { status: "pending", detail: isZh ? "#2 免费保底" : "#2 Free Fallback" },
-      ollama: { status: "pending", detail: isZh ? "#3 本地/云端保底" : "#3 Local/Cloud" },
+      ollama: { status: "pending", detail: isZh ? "离线模型（可选）" : "Offline AI (Optional)" },
     });
 
     let finalSummary: BootstrapSummaryView | null = null;
@@ -231,7 +231,7 @@ export function AutoBootstrapPanel({
     { id: "cli", title: isZh ? "本机 CLI" : "Local CLIs" },
     { id: "ninerouter", title: "9Router", rank: "#1" },
     { id: "zengate", title: "ZenGate", rank: "#2" },
-    { id: "ollama", title: "Ollama", rank: "#3" },
+    { id: "ollama", title: isZh ? "Ollama 离线" : "Ollama", rank: isZh ? "离线" : "Offline" },
   ];
 
   // -------------------------------------------------------------------------
@@ -255,20 +255,18 @@ export function AutoBootstrapPanel({
         </h2>
         <p className="mx-auto mt-2 max-w-md text-xs leading-relaxed text-slate-500">
           {isZh
-            ? "无需提前购买 API Key。点击下方按钮后，Tedcub 会自动识别本机已有 AI 工具（Antigravity / Claude / Codex / OpenCode），并自动打通 9Router → ZenGate → Ollama 三层免费互保通道。"
-            : "No paid API key needed. Click once and Tedcub will auto-detect local AI CLIs and wire the 9Router → ZenGate → Ollama 3-tier free fallback chain."}
+            ? "无需提前购买 API Key。点击下方按钮后，Tedcub 会自动识别本机已有 AI 工具（Antigravity / Claude / Codex / OpenCode），并打通 9Router → ZenGate 双路免费保底通道（如有本机 Ollama 则同步挂载为离线模型）。"
+            : "No paid API key needed. Click once and Tedcub will auto-detect local AI CLIs and wire the 9Router → ZenGate 2-tier free fallback chain (and attach Ollama if installed for offline use)."}
         </p>
 
-        {/* Visual 3-tier fallback route preview pill */}
+        {/* Visual 2-tier fallback route preview pill */}
         <div className="mx-auto mt-4 inline-flex flex-wrap items-center justify-center gap-1.5 rounded-xl border border-slate-200/80 bg-slate-50/90 px-3 py-1.5 text-[11px] text-slate-600">
           <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" />
           <span className="font-medium text-slate-800">9Router</span>
           <span className="text-slate-400">→</span>
           <span className="font-medium text-slate-700">ZenGate</span>
-          <span className="text-slate-400">→</span>
-          <span className="font-medium text-slate-700">Ollama</span>
           <span className="ml-1 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-            {isZh ? "循环保底" : "Auto Failover"}
+            {isZh ? "双路免费保底" : "2-Tier Fallback"}
           </span>
         </div>
 

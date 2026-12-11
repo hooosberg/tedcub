@@ -139,8 +139,8 @@ export function DraftStage({
                   </h1>
                   <p className="text-[11.5px] text-slate-500">
                     {language === "en"
-                      ? "One click to auto-detect local AI tools and activate the 3-tier free fallback chain."
-                      : "点一次按钮，自动识别本机 AI 并打通三层免费保底通道，装完即用。"}
+                      ? "One click to auto-detect local AI tools and activate the 2-tier free fallback chain."
+                      : "点一次按钮，自动识别本机 AI 并打通双路免费保底通道，装完即用。"}
                   </p>
                 </div>
               </div>

@@ -129,7 +129,6 @@ export interface FallbackPolicyStatus {
     | "last_working"
     | "free_gateway"
     | "available_module"
-    | "local_ollama"
     | "none";
   lastWorking: { mode: EngineMode; model: string; updatedAt: string } | null;
 }
@@ -903,6 +902,7 @@ export class ChatSopEngine {
     if (
       persistedFallback?.fallbackModule &&
       persistedFallback.fallbackModule !== "demo" &&
+      persistedFallback.fallbackModule !== "ollama" &&
       this.providerRegistry.get(persistedFallback.fallbackModule)
     ) {
       this.fallbackModuleId = persistedFallback.fallbackModule;
@@ -992,7 +992,7 @@ export class ChatSopEngine {
           .then((ok) => {
             const hasDiscoveredModels = this.ollamaState.models.length > 0;
             if (ok || hasDiscoveredModels) {
-              // Auto-enable local Ollama module on first detection as zero-power standby fallback
+              // Auto-enable local Ollama module on first detection as a zero-power offline AI option
               if (!this.moduleConfigs.ollama) {
                 this.moduleConfigs.ollama = {
                   enabled: true,
@@ -1273,12 +1273,12 @@ export class ChatSopEngine {
     const orderedIds: ProviderPluginId[] = [
       "ninerouter",
       "zengate",
-      "ollama",
       "gemini-cli",
       "claude-cli",
       "codex-cli",
       "opencode-cli",
       "openai-compatible",
+      "ollama",
     ];
     const results: ProviderModulePublicState[] = [];
 
@@ -1504,15 +1504,13 @@ export class ChatSopEngine {
       }
     }
 
-    // Compute global minimum-1-active-AI rigid guard projection
+    // Compute global minimum-1-active-AI rigid guard projection (only 9Router & ZenGate are fallback services)
     const activeReady = results.filter((m) => m.enabled && m.available);
     if (activeReady.length === 1) {
       const sole = activeReady[0];
-      const isFallbackSvc =
-        sole.id === "ninerouter" || sole.id === "zengate" || sole.id === "ollama";
+      const isFallbackSvc = sole.id === "ninerouter" || sole.id === "zengate";
       const hasAnyAvailableFallback = results.some(
-        (m) =>
-          (m.id === "ninerouter" || m.id === "zengate" || m.id === "ollama") && m.available,
+        (m) => (m.id === "ninerouter" || m.id === "zengate") && m.available,
       );
       if (isFallbackSvc || !hasAnyAvailableFallback) {
         sole.lockedAsLastActive = true;
@@ -1568,6 +1566,7 @@ export class ChatSopEngine {
         : prev.defaultModel || nextModels?.[0] || this.getDefaultModelForMode(id);
 
     const isResidentService = id === "ninerouter" || id === "zengate" || id === "ollama";
+    const isFallbackService = id === "ninerouter" || id === "zengate";
     let notice: string | undefined;
     let serviceAction: "started" | "stopped_managed" | "already_stopped" | "external_kept" | undefined;
     let autoActivatedFallback: ProviderPluginId | undefined;
@@ -1578,7 +1577,7 @@ export class ChatSopEngine {
       const otherActive = currentModules.filter((m) => m.id !== id && m.enabled && m.available);
 
       if (otherActive.length === 0) {
-        if (isResidentService) {
+        if (isFallbackService) {
           const label = this.getProviderDisplayLabel(id, true);
           return {
             applied: false,
@@ -1587,8 +1586,8 @@ export class ChatSopEngine {
           };
         }
 
-        // Turning off the last external CLI / Custom API -> try to auto-activate highest-priority free fallback
-        for (const fbId of ["ninerouter", "zengate", "ollama"] as const) {
+        // Turning off the last CLI / Custom API / Offline module -> try to auto-activate online free fallback (9Router -> ZenGate)
+        for (const fbId of ["ninerouter", "zengate"] as const) {
           const fbMod = currentModules.find((m) => m.id === fbId);
           if (!fbMod?.available) continue;
           const ok = await this.ensureGatewayModuleReady(fbId, { autoStart: true });
@@ -1609,11 +1608,14 @@ export class ChatSopEngine {
           const label = this.getProviderDisplayLabel(id, true);
           return {
             applied: false,
-            warning: `无法关闭「${label}」：本机暂无可用的免费保底服务（9Router / ZenGate / Ollama），至少需保留 1 个可用 AI 模块。`,
+            warning: `无法关闭「${label}」：本机暂无可用的免费保底服务（9Router / ZenGate），至少需保留 1 个可用 AI 模块。`,
             module: currentModules.find((m) => m.id === id),
           };
         }
 
+        if (isResidentService) {
+          await this.stopResidentServiceModule(id).catch(() => {});
+        }
         const label = this.getProviderDisplayLabel(id, true);
         const fbLabel = this.getProviderDisplayLabel(autoActivatedFallback, true);
         notice = `已关闭 ${label}；因当前无其他外部 AI，系统已自动拉起保底通道「${fbLabel}」接管，确保软件随时可用。`;
@@ -1688,8 +1690,8 @@ export class ChatSopEngine {
           readyNow = true;
           if (!prev.enabled) {
             notice = this.ollamaState.running
-              ? "已开启 Ollama 并连接本地服务。"
-              : "已开启 Ollama 纯 CLI 保底（休眠待命，按需自动启停）。";
+              ? "已开启 Ollama 离线本地模型并连接本地服务。"
+              : "已开启 Ollama 离线本地模型（休眠待命，断网可用 · 按需自动启停）。";
           }
         }
       }
@@ -1846,7 +1848,7 @@ export class ChatSopEngine {
       }
     }
 
-    if (this.lastWorkingRoute) {
+    if (this.lastWorkingRoute && this.lastWorkingRoute.mode !== "ollama") {
       const lwMod = byId.get(this.lastWorkingRoute.mode);
       if (lwMod?.available) {
         return {
@@ -1885,17 +1887,6 @@ export class ChatSopEngine {
       };
     }
 
-    const ollamaMod = byId.get("ollama");
-    if (ollamaMod && (ollamaMod.running || (ollamaMod.enabled && ollamaMod.models.length > 0))) {
-      return {
-        configuredModuleId: this.fallbackModuleId,
-        effectiveModuleId: "ollama",
-        effectiveModel: ollamaMod.defaultModel,
-        effectiveReason: "local_ollama",
-        lastWorking: this.lastWorkingRoute ? { ...this.lastWorkingRoute } : null,
-      };
-    }
-
     return {
       configuredModuleId: this.fallbackModuleId,
       effectiveModuleId: null,
@@ -1916,10 +1907,13 @@ export class ChatSopEngine {
       this.fallbackModuleId = null;
       return { applied: true, fallback: this.getFallbackStatus() };
     }
-    if (id === "demo" || !this.providerRegistry.get(id)) {
+    if (id === "demo" || id === "ollama" || !this.providerRegistry.get(id)) {
       return {
         applied: false,
-        warning: "不能将离线演示或未知模块设为保底通道。",
+        warning:
+          id === "ollama"
+            ? "Ollama 属于离线本地模型选项，不作为在线故障自动保底通道（保底请在 9Router / ZenGate 或其他在线模块中选择）。"
+            : "不能将离线演示或未知模块设为保底通道。",
         fallback: this.getFallbackStatus(),
       };
     }
@@ -2019,10 +2013,12 @@ export class ChatSopEngine {
         this.activateModuleAsDefault(primaryCli, this.moduleConfigs[primaryCli]?.defaultModel);
       } else if (raw.freeFallbackChain.length > 0) {
         const primaryFree = raw.freeFallbackChain[0];
-        if (primaryFree === "ollama" && !this.ollamaState.running) {
+        this.activateModuleAsDefault(primaryFree, this.moduleConfigs[primaryFree]?.defaultModel);
+      } else if (raw.ollama?.detected && raw.ollama.models.length > 0) {
+        if (!this.ollamaState.running) {
           await this.ensureGatewayModuleReady("ollama", { autoStart: true }).catch(() => false);
         }
-        this.activateModuleAsDefault(primaryFree, this.moduleConfigs[primaryFree]?.defaultModel);
+        this.activateModuleAsDefault("ollama", this.moduleConfigs.ollama?.defaultModel);
       }
     } else if (
       this.llmConfig.mode === "ninerouter" ||
@@ -2134,16 +2130,18 @@ export class ChatSopEngine {
       candidates.push({ mode, model, reason });
     };
 
-    // 1) Explicit user-pinned fallback module
-    enqueue(this.fallbackModuleId, "configured");
-    // 2) Last verified working route (preserving its verified model)
-    if (this.lastWorkingRoute) {
+    // 1) Explicit user-pinned fallback module (never auto-fallback to offline Ollama)
+    if (this.fallbackModuleId && this.fallbackModuleId !== "ollama") {
+      enqueue(this.fallbackModuleId, "configured");
+    }
+    // 2) Last verified working online route (preserving its verified model)
+    if (this.lastWorkingRoute && this.lastWorkingRoute.mode !== "ollama") {
       enqueue(this.lastWorkingRoute.mode, "last_working", this.lastWorkingRoute.model);
     }
     // 3) Zero-cost local gateways (#1 9Router -> #2 ZenGate)
     enqueue("ninerouter", "free_gateway");
     enqueue("zengate", "free_gateway");
-    // 4) Other configured/available modules (custom API -> installed external CLIs)
+    // 4) Other configured/available online modules (custom API -> installed external CLIs)
     if (this.moduleConfigs["openai-compatible"]?.enabled) {
       enqueue("openai-compatible", "available_module");
     }
@@ -2155,8 +2153,6 @@ export class ChatSopEngine {
     for (const cliId of ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"] as const) {
       enqueue(cliId, "available_module");
     }
-    // 5) Ultimate offline local fallback (Ollama on 127.0.0.1:11434)
-    enqueue("ollama", "local_ollama");
 
     for (const cand of candidates) {
       if (isExternalCliMode(cand.mode)) {

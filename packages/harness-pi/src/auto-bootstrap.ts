@@ -24,7 +24,7 @@ export interface AutoBootstrapSummary {
     label: string;
     version?: string;
   }>;
-  freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama">;
+  freeFallbackChain: Array<"ninerouter" | "zengate">;
   fallbackModule: ProviderPluginId | null;
   nineRouter: NineRouterRuntimeInfo | null;
   zenGate: ZenGateRuntimeInfo | null;
@@ -175,26 +175,6 @@ async function installNineRouterViaNpm(
   });
 }
 
-async function installOllamaCliViaBrew(
-  emitLog: (level: "cmd" | "info" | "ok" | "warn" | "error", tag: string, text: string) => void,
-  signal?: AbortSignal,
-): Promise<{ ok: boolean; error?: string }> {
-  const brewBin = findExecutableInPath("brew");
-  if (!brewBin) {
-    return { ok: false, error: "brew not found" };
-  }
-  return runStreamingCliInstall({
-    bin: brewBin,
-    args: ["install", "ollama"],
-    displayCmd: "HOMEBREW_NO_AUTO_UPDATE=1 brew install ollama",
-    logTag: "BREW",
-    timeoutMs: 120_000,
-    extraEnv: { HOMEBREW_NO_AUTO_UPDATE: "1", HOMEBREW_NO_ENV_HINTS: "1" },
-    emitLog,
-    signal,
-  });
-}
-
 export interface AutoBootstrapRawResult {
   detectedClis: Array<{
     id: ExternalCliPluginId;
@@ -204,7 +184,7 @@ export interface AutoBootstrapRawResult {
   nineRouter: NineRouterRuntimeInfo | null;
   zenGate: ZenGateRuntimeInfo | null;
   ollama: OllamaRuntimeInfo | null;
-  freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama">;
+  freeFallbackChain: Array<"ninerouter" | "zengate">;
   installedNineRouterNow: boolean;
   durationMs: number;
 }
@@ -213,8 +193,8 @@ export interface AutoBootstrapRawResult {
  * Runs the self-driving zero-friction onboarding & environment probe pipeline:
  * 1) Scans local external CLIs (Antigravity / Claude Code / Codex / OpenCode)
  * 2) Bootstraps #1 9Router (auto-installs via npm if missing and allowed)
- * 3) Bootstraps #2 ZenGate (optional second free gateway)
- * 4) Bootstraps #3 Ollama (local offline models + free `:cloud` models)
+ * 3) Bootstraps #2 ZenGate (optional second free fallback gateway)
+ * 4) Probes local Ollama CLI (zero-power offline model option; never auto-installed or mixed into fallback)
  */
 export async function executeAutoBootstrapProbe(
   options: AutoBootstrapOptions = {},
@@ -252,15 +232,15 @@ export async function executeAutoBootstrapProbe(
     "info",
     "BOOT",
     isZh
-      ? "Tedcub 自驱动初始化启动 · 将自动扫描本机 AI 工具并串联 9Router → ZenGate → Ollama 三层免费保底链"
-      : "Tedcub self-driving bootstrap started · scanning local AI CLIs & 9Router → ZenGate → Ollama free fallback chain",
+      ? "Tedcub 自驱动初始化启动 · 将自动扫描本机 AI 工具并串联 9Router → ZenGate 双路免费保底链（顺手探测本机离线模型）"
+      : "Tedcub self-driving bootstrap started · scanning local AI CLIs & 9Router → ZenGate free fallback chain",
   );
 
   // Initialize node strip
   node("cli", "pending", isZh ? "待扫描" : "Queued");
-  node("ninerouter", "pending", isZh ? "第 1 顺位免费首选" : "#1 Primary Free Router");
-  node("zengate", "pending", isZh ? "第 2 顺位免费保底" : "#2 Secondary Free Router");
-  node("ollama", "pending", isZh ? "第 3 顺位本地/云端保底" : "#3 Local / Cloud Fallback");
+  node("ninerouter", "pending", isZh ? "#1 免费保底" : "#1 Free Fallback");
+  node("zengate", "pending", isZh ? "#2 免费保底" : "#2 Free Fallback");
+  node("ollama", "pending", isZh ? "离线模型（可选）" : "Offline AI (Optional)");
 
   // ---------------------------------------------------------------------------
   // Stage 1: Scan local external AI CLIs
@@ -384,13 +364,13 @@ export async function executeAutoBootstrapProbe(
         "warn",
         "FREE#1",
         isZh
-          ? `自动安装 9Router 未成功（${installRes.error || "未知原因"}），将继续检测第 2/3 保底通道`
-          : `9Router auto-install skipped (${installRes.error || "failed"}); continuing to fallback #2/#3`,
+          ? `自动安装 9Router 未成功（${installRes.error || "未知原因"}），将继续检测第 2 保底通道 ZenGate`
+          : `9Router auto-install skipped (${installRes.error || "failed"}); continuing to #2 fallback ZenGate`,
       );
     }
   }
 
-  const freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama"> = [];
+  const freeFallbackChain: Array<"ninerouter" | "zengate"> = [];
   if (nrInfo && nrInfo.running && nrInfo.apiKey) {
     freeFallbackChain.push("ninerouter");
     log(
@@ -455,24 +435,24 @@ export async function executeAutoBootstrapProbe(
       "info",
       "FREE#2",
       isZh
-        ? "未检测到本机 ZenGate 服务（可选第 2 保底），继续检查第 3 保底 Ollama…"
-        : "ZenGate not detected (optional #2 fallback); continuing to #3 Ollama…",
+        ? "未检测到本机 ZenGate 服务（可选第 2 保底），继续检查本机离线模型选项…"
+        : "ZenGate not detected (optional #2 fallback); checking local offline model option…",
     );
     node("zengate", "skipped", isZh ? "未安装（可选）" : "Not installed");
   }
 
   // ---------------------------------------------------------------------------
-  // Stage 4: #3 Local Offline / Free Cloud Fallback — Pure Ollama CLI (lazy)
+  // Stage 4: Optional Offline Local Models — Pure Ollama CLI (zero auto-install, not a fallback)
   // ---------------------------------------------------------------------------
   progress(
     80,
     "ollama",
     isZh
-      ? "检测第 3 顺位本地/云端兜底：Ollama 纯 CLI…"
-      : "Checking #3 local/cloud fallback: Ollama CLI…",
+      ? "零功耗探测本机离线模型环境：Ollama CLI…"
+      : "Probing optional offline AI: Ollama CLI…",
   );
-  node("ollama", "checking", isZh ? "零功耗探测 Ollama CLI 与模型…" : "Probing Ollama CLI & models…");
-  log("cmd", "FREE#3", "$ probe ollama cli & ~/.ollama/models/manifests (zero-daemon)");
+  node("ollama", "checking", isZh ? "零功耗探测离线模型…" : "Probing offline models…");
+  log("cmd", "OFFLINE", "$ probe ollama cli & ~/.ollama/models/manifests (zero-daemon)");
 
   let ollamaInfo: OllamaRuntimeInfo | null = null;
   try {
@@ -481,104 +461,49 @@ export async function executeAutoBootstrapProbe(
     ollamaInfo = null;
   }
 
-  if (
-    (!ollamaInfo || !ollamaInfo.detected) &&
-    allowAutoInstall &&
-    !options.signal?.aborted &&
-    findExecutableInPath("brew")
-  ) {
-    log(
-      "info",
-      "FREE#3",
-      isZh
-        ? "未检测到本机 Ollama，尝试通过 Homebrew 自动安装纯净 CLI 版（无桌面端壳，按需懒启停）…"
-        : "Ollama not found locally; installing lightweight CLI via Homebrew (no desktop app)…",
-    );
-    progress(
-      85,
-      "ollama_install",
-      isZh ? "正在安装 Ollama 纯净 CLI 版…" : "Installing pure Ollama CLI…",
-    );
-    node("ollama", "installing", isZh ? "正在安装 brew ollama…" : "Installing via brew…");
-    const installRes = await installOllamaCliViaBrew(log, options.signal);
-    if (installRes.ok) {
-      log(
-        "ok",
-        "FREE#3",
-        isZh
-          ? "Ollama 纯净 CLI 安装完成（按需懒启停，闲置零功耗）"
-          : "Ollama pure CLI installed (lazy on-demand start/stop)",
-      );
-      try {
-        ollamaInfo = await ensureOllamaRunning({ autoStart: false });
-      } catch {
-        ollamaInfo = null;
-      }
-    } else {
-      log(
-        "info",
-        "FREE#3",
-        isZh
-          ? `自动安装 Ollama CLI 跳过（${installRes.error || "未知原因"}），可稍后手动执行 brew install ollama`
-          : `Ollama CLI auto-install skipped (${installRes.error || "failed"}); run \`brew install ollama\` anytime`,
-      );
-    }
-  }
-
   if (ollamaInfo && ollamaInfo.detected && ollamaInfo.models.length > 0) {
-    freeFallbackChain.push("ollama");
-    const partsZh: string[] = [];
-    const partsEn: string[] = [];
-    if (ollamaInfo.localModelCount > 0) {
-      partsZh.push(`${ollamaInfo.localModelCount} 个本地离线模型`);
-      partsEn.push(`${ollamaInfo.localModelCount} local`);
-    }
-    if (ollamaInfo.cloudModelCount > 0) {
-      partsZh.push(`${ollamaInfo.cloudModelCount} 个免费云端模型`);
-      partsEn.push(`${ollamaInfo.cloudModelCount} free cloud`);
-    }
     const countDesc = isZh
-      ? partsZh.join(" + ") || `${ollamaInfo.models.length} 个模型`
-      : partsEn.join(" + ") || `${ollamaInfo.models.length} models`;
+      ? `${ollamaInfo.models.length} 个本地离线模型`
+      : `${ollamaInfo.models.length} local offline models`;
     const modeSuffixZh = ollamaInfo.running
       ? "运行中"
-      : "休眠待命 · 按需自动启停（零功耗）";
+      : "休眠待命 · 断网可用";
     const modeSuffixEn = ollamaInfo.running
       ? "running"
-      : "standby · lazy on-demand";
+      : "standby · offline-ready";
     log(
       "ok",
-      "FREE#3",
+      "OFFLINE",
       isZh
-        ? `Ollama 纯 CLI 已就绪 · ${countDesc}（默认 ${ollamaInfo.defaultModel} · ${modeSuffixZh}）`
-        : `Ollama CLI ready · ${countDesc} (default ${ollamaInfo.defaultModel} · ${modeSuffixEn})`,
+        ? `Ollama 离线模型已就绪 · ${countDesc}（默认 ${ollamaInfo.defaultModel} · ${modeSuffixZh}）`
+        : `Ollama offline AI ready · ${countDesc} (default ${ollamaInfo.defaultModel} · ${modeSuffixEn})`,
     );
     node(
       "ollama",
       "ready",
       isZh
-        ? `${ollamaInfo.running ? "运行中" : "休眠待命"} · ${countDesc}`
-        : `${ollamaInfo.running ? "Running" : "Standby"} · ${countDesc}`,
+        ? `离线可用 · ${countDesc}`
+        : `Offline ready · ${countDesc}`,
       ollamaInfo.models.length,
     );
   } else if (ollamaInfo && ollamaInfo.detected) {
     log(
       "info",
-      "FREE#3",
+      "OFFLINE",
       isZh
-        ? "Ollama 纯 CLI 已就绪（按需懒启停，闲置零功耗），暂未拉取模型（可执行 `ollama pull qwen3:8b` 或在设置页拉取）"
-        : "Ollama CLI installed (zero-power standby) with 0 models (run `ollama pull qwen3:8b` or pull in Settings)",
+        ? "检测到 Ollama CLI（离线可用，暂无本地模型；仅在需要断网使用时再拉取即可）"
+        : "Ollama CLI detected (0 local models; pull anytime if you need offline AI)",
     );
     node("ollama", "skipped", isZh ? "CLI 已装 · 暂无模型" : "CLI ready · 0 models", 0);
   } else {
     log(
       "info",
-      "FREE#3",
+      "OFFLINE",
       isZh
-        ? "未检测到本机 Ollama CLI（可选第 3 离线保底；macOS 可执行 `brew install ollama`）"
-        : "Ollama CLI not detected (optional #3 offline fallback; macOS: `brew install ollama`)",
+        ? "未安装 Ollama（仅在需要纯断网离线使用时才需选装，不影响在线保底）"
+        : "Ollama not installed (optional for air-gapped offline use only)",
     );
-    node("ollama", "skipped", isZh ? "未安装（可选）" : "Not installed", 0);
+    node("ollama", "skipped", isZh ? "未安装（离线选装）" : "Not installed (offline only)", 0);
   }
 
   progress(

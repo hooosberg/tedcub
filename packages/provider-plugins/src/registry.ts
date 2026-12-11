@@ -254,15 +254,15 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
   },
   {
     id: "ollama",
-    name: "Local Offline Fallback (Ollama CLI)",
-    nameZh: "本机离线最保底 (Ollama CLI)",
+    name: "Offline Local Models (Ollama CLI)",
+    nameZh: "离线本地模型 (Ollama CLI)",
     shortName: "Ollama",
-    shortNameZh: "Ollama 本地",
+    shortNameZh: "Ollama 离线",
     kind: "model-api",
     description:
-      "Lightweight CLI-first bridge to Ollama (127.0.0.1:11434/v1) with lazy on-demand start/stop for minimal idle power. No desktop tray app required.",
+      "Dedicated offline local AI bridge via pure Ollama CLI (127.0.0.1:11434/v1) with lazy on-demand start/stop for air-gapped use. Not used as an automatic online fallback.",
     descriptionZh:
-      "轻量纯净 CLI 形态桥接本机 Ollama（127.0.0.1:11434/v1）：支持按需懒启停（不用时不驻留、零功耗），无需安装桌面端托盘壳，支持原生 `ollama pull`。",
+      "专为离线/断网场景打造的本地模型通道（127.0.0.1:11434/v1）：按需懒启停、闲置零功耗，支持原生 `ollama pull`，不混入在线保底链路。",
     defaultModel: "",
     presetModels: [],
     capabilities: {
@@ -277,9 +277,9 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
     installCommand: "brew install ollama && ollama pull qwen3:8b",
     loginCommand: "ollama serve",
     setupHint:
-      "Install pure Ollama CLI (`brew install ollama` on macOS, no desktop app needed) and pull a model (`ollama pull qwen3:8b`). Tedcub starts/stops it on demand.",
+      "Optional for offline use: install pure Ollama CLI (`brew install ollama` on macOS) and pull a model (`ollama pull qwen3:8b`). Tedcub starts/stops it on demand.",
     setupHintZh:
-      "推荐安装纯净 CLI 版 Ollama（macOS 执行 `brew install ollama`，无需桌面端），拉取任意模型（如 `ollama pull qwen3:8b`）后由 Tedcub 按需自动启停、闲置零功耗。",
+      "仅在需要完全断网/离线使用 AI 时选装：推荐纯净 CLI 版（macOS 执行 `brew install ollama`）并拉取模型（如 `ollama pull qwen3:8b`），由 Tedcub 按需启停。",
   },
   {
     id: "demo",

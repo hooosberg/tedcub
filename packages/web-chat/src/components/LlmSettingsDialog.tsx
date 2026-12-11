@@ -33,10 +33,10 @@ const MODULE_GROUPS: Array<{
   ids: LlmProviderMode[];
 }> = [
   {
-    key: "free",
-    titleZh: "免费保底服务（常驻后台 · 开关同步启停）",
-    titleEn: "Free Fallback Services (Managed Background Daemons)",
-    ids: ["ninerouter", "zengate", "ollama"],
+    key: "fallback",
+    titleZh: "免费保底模型（开箱即用 · 仅此两路保底）",
+    titleEn: "Free Fallback Models (Ready to Use · 2 Tiers)",
+    ids: ["ninerouter", "zengate"],
   },
   {
     key: "cli",
@@ -49,6 +49,12 @@ const MODULE_GROUPS: Array<{
     titleZh: "独立模型 API（无后台常驻）",
     titleEn: "Custom Model API (Stateless)",
     ids: ["openai-compatible"],
+  },
+  {
+    key: "offline",
+    titleZh: "离线本地模型（断网专用 · 按需懒启停，不计入自动保底）",
+    titleEn: "Offline Local Models (Air-Gapped · Lazy Start/Stop, Not Auto-Fallback)",
+    ids: ["ollama"],
   },
 ];
 
@@ -649,7 +655,7 @@ export function LlmSettingsDialog({
                 )}
                 {id === "ollama" && (
                   <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
-                    {isZh ? "离线最保底" : "Offline Net"}
+                    {isZh ? "离线模型" : "Offline"}
                   </span>
                 )}
               </div>
@@ -975,24 +981,26 @@ export function LlmSettingsDialog({
                         {isZh ? "设为默认" : "Set Default"}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
-                      className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
-                        isFallback
-                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                      }`}
-                    >
-                      {isFallback
-                        ? isZh
-                          ? "取消保底"
-                          : "Unpin Fallback"
-                        : isZh
-                          ? "设为保底"
-                          : "Pin Fallback"}
-                    </button>
+                    {id !== "ollama" && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
+                          isFallback
+                            ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
+                            : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                        }`}
+                      >
+                        {isFallback
+                          ? isZh
+                            ? "取消保底"
+                            : "Unpin Fallback"
+                          : isZh
+                            ? "设为保底"
+                            : "Pin Fallback"}
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -1131,11 +1139,7 @@ export function LlmSettingsDialog({
                       ? isZh
                         ? "自动可用兜底"
                         : "Auto ready"
-                      : fb?.effectiveReason === "local_ollama"
-                        ? isZh
-                          ? "本地离线兜底"
-                          : "Local offline"
-                        : null;
+                      : null;
             return (
               <div className="flex items-start justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
                 <div className="flex min-w-0 items-start gap-2">

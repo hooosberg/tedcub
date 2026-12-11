@@ -214,7 +214,6 @@ export interface FallbackPolicyStatus {
     | "last_working"
     | "free_gateway"
     | "available_module"
-    | "local_ollama"
     | "none";
   lastWorking: { mode: LlmProviderMode; model: string; updatedAt: string } | null;
 }
@@ -1880,7 +1879,7 @@ export const api = {
         activeModel: string;
         enabledModules: LlmProviderMode[];
         detectedClis: Array<{ id: LlmProviderMode; label: string; version?: string }>;
-        freeFallbackChain: Array<"ninerouter" | "zengate" | "ollama">;
+        freeFallbackChain: Array<"ninerouter" | "zengate">;
         fallbackModule: LlmProviderMode | null;
         installedNineRouterNow: boolean;
         durationMs: number;

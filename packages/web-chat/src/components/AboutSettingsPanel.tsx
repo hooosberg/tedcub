@@ -197,8 +197,8 @@ export function AboutSettingsPanel({
         <ol className="mt-2.5 space-y-1.5 text-[11.5px] leading-relaxed text-slate-600">
           <li>
             {language === "en"
-              ? "1. One-click auto setup: Open “Model & Context” and click “One-Click Auto Setup” at the top to detect local AI CLIs (Antigravity / Claude Code / Codex / OpenCode) and wire the 9Router → ZenGate → Ollama free fallback chain."
-              : "1. 一键自动体检：点右上角进入「模型与上下文」，点击顶部「一键自动体检」，自动识别本机已有 AI 工具并打通 9Router → ZenGate → Ollama 免费保底链。"}
+              ? "1. One-click auto setup: Open “Model & Context” and click “One-Click Auto Setup” at the top to detect local AI CLIs (Antigravity / Claude Code / Codex / OpenCode) and wire the 9Router → ZenGate free fallback chain."
+              : "1. 一键自动体检：点右上角进入「模型与上下文」，点击顶部「一键自动体检」，自动识别本机已有 AI 工具并打通 9Router → ZenGate 双路免费保底链。"}
           </li>
           <li>
             {language === "en"
