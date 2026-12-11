@@ -1110,17 +1110,27 @@ function isUnderDir(target: string, dir: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
+function decodeFileUriToLocalPath(raw: string): string {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(raw.replace(/^file:\/\//i, ""));
+  } catch {
+    decoded = raw.replace(/^file:\/\//i, "");
+  }
+  // Windows file:///C:/... URIs have a leading slash before the drive letter
+  if (process.platform === "win32" && /^\/[a-zA-Z]:[\\/]/.test(decoded)) {
+    decoded = decoded.slice(1);
+  }
+  return decoded;
+}
+
 function resolveSafeArtifactPath(rawInput: string): { ok: true; absPath: string } | { ok: false; error: string; status: 400 | 403 | 404 } {
   let trimmed = rawInput.trim();
   if (!trimmed) {
     return { ok: false, error: "path 不能为空", status: 400 };
   }
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      trimmed = decodeURIComponent(trimmed.replace(/^file:\/\//i, ""));
-    } catch {
-      trimmed = trimmed.replace(/^file:\/\//i, "");
-    }
+    trimmed = decodeFileUriToLocalPath(trimmed);
   }
   if (!trimmed.startsWith("/api/uploads/")) {
     trimmed = trimmed.replace(/#L\d+(?:-L?\d+)?$/i, "");
@@ -1385,12 +1395,8 @@ app.post("/api/artifacts/reveal", async (c) => {
   let rawPath = String(body.path || "").trim();
   if (!rawPath) return c.json({ error: "path is required" }, 400);
 
-  if (rawPath.startsWith("file://")) {
-    try {
-      rawPath = decodeURIComponent(rawPath.replace(/^file:\/\//, ""));
-    } catch {
-      rawPath = rawPath.replace(/^file:\/\//, "");
-    }
+  if (/^file:\/\//i.test(rawPath)) {
+    rawPath = decodeFileUriToLocalPath(rawPath);
   }
 
   let target = rawPath;
@@ -1458,10 +1464,15 @@ app.post("/api/artifacts/reveal", async (c) => {
         ? { bin: "explorer", args: isDir ? [revealTarget] : [`/select,${revealTarget}`] }
         : { bin: "xdg-open", args: [isDir ? revealTarget : path.dirname(revealTarget)] };
 
-  const execError = await new Promise<Error | null>((resolve) => {
-    execFile(cmd.bin, cmd.args, (err) => resolve(err || null));
+  const execError = await new Promise<(Error & { code?: string | number }) | null>((resolve) => {
+    execFile(cmd.bin, cmd.args, { windowsHide: false }, (err) => resolve(err || null));
   });
-  if (execError) {
+  // Windows explorer.exe frequently exits with code 1 even after successfully opening the folder/selection
+  const isBenignWinExplorerExit =
+    process.platform === "win32" &&
+    execError &&
+    execError.code === 1;
+  if (execError && !isBenignWinExplorerExit) {
     return c.json({ error: `无法打开文件夹：${execError.message}` }, 500);
   }
   return c.json({ ok: true, revealedPath: revealTarget, openedParentFallback });

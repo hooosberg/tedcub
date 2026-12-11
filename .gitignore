@@ -11,3 +11,6 @@ data/
 __pycache__/
 *.pyc
 .cache/
+shells/windows/.deps/
+shells/windows/.Program.build.cs
+shells/windows/Tedcub.ico

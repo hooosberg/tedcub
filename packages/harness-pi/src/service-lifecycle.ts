@@ -1,3 +1,4 @@
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -101,7 +102,20 @@ export function isManagedServiceRunning(service: ManagedServiceId): boolean {
   return getManagedServicePid(service) !== null;
 }
 
-function sendSignalToManagedProcess(pid: number, signal: NodeJS.Signals): void {
+function sendSignalToManagedProcess(pid: number, signal: NodeJS.Signals, sync = false): void {
+  if (process.platform === "win32") {
+    const args = signal === "SIGKILL" || sync ? ["/PID", String(pid), "/T", "/F"] : ["/PID", String(pid), "/T"];
+    try {
+      if (sync) {
+        execFileSync("taskkill", args, { windowsHide: true, timeout: 3_000, stdio: "ignore" });
+      } else {
+        execFile("taskkill", args, { windowsHide: true, timeout: 5_000 }, () => {});
+      }
+      return;
+    } catch {
+      // Fall through to direct kill
+    }
+  }
   if (process.platform !== "win32") {
     try {
       // Child was spawned with `detached: true`, so `-pid` cleanly stops the whole process group
@@ -177,7 +191,7 @@ export function stopAllManagedServicesSync(
   for (const service of services) {
     const pid = getManagedServicePid(service);
     if (!pid) continue;
-    sendSignalToManagedProcess(pid, "SIGTERM");
+    sendSignalToManagedProcess(pid, "SIGTERM", true);
     clearManagedServicePid(service);
     stoppedIds.push(service);
   }

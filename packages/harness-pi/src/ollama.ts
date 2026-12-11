@@ -91,13 +91,23 @@ export function findOllamaBinary(): string | null {
 
   // Prefer lightweight pure-CLI installations first so Ollama never depends on
   // a resident Desktop GUI shell; keep Ollama.app bundle binary last as fallback.
-  const cliCandidates: string[] = [
-    "/opt/homebrew/bin/ollama",
-    "/opt/homebrew/opt/ollama/bin/ollama",
-    path.join(os.homedir(), ".local", "bin", "ollama"),
-    "/usr/local/bin/ollama",
-    "/usr/bin/ollama",
-  ];
+  const cliCandidates: string[] =
+    process.platform === "win32"
+      ? [
+          process.env.LOCALAPPDATA
+            ? path.join(process.env.LOCALAPPDATA, "Programs", "Ollama", "ollama.exe")
+            : "",
+          process.env.ProgramFiles
+            ? path.join(process.env.ProgramFiles, "Ollama", "ollama.exe")
+            : "",
+        ].filter(Boolean)
+      : [
+          "/opt/homebrew/bin/ollama",
+          "/opt/homebrew/opt/ollama/bin/ollama",
+          path.join(os.homedir(), ".local", "bin", "ollama"),
+          "/usr/local/bin/ollama",
+          "/usr/bin/ollama",
+        ];
 
   const pathDirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
   for (const dir of pathDirs) {
@@ -335,6 +345,7 @@ export async function ensureOllamaRunning(options?: {
       const logFd = fs.openSync(path.join(logDir, "ollama.out.log"), "a");
       const child = spawn(bin, ["serve"], {
         detached: true,
+        windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
       if (child.pid) {
@@ -425,7 +436,9 @@ export async function pullOllamaModelStream(
     throw new Error(
       preCheck.detected
         ? "无法启动本机 Ollama 服务（127.0.0.1:11434），请先确认 Ollama 可正常运行。"
-        : "未检测到本机 Ollama，请先安装 Ollama（brew install ollama 或前往 ollama.com）。",
+        : process.platform === "win32"
+          ? "未检测到本机 Ollama，请先安装 Ollama（winget install Ollama.Ollama 或前往 ollama.com）。"
+          : "未检测到本机 Ollama，请先安装 Ollama（brew install ollama 或前往 ollama.com）。",
     );
   }
 

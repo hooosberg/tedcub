@@ -24,6 +24,9 @@
     "build:macos:app": "bash shells/macos/build-app.sh",
     "desktop:macos": "bash shells/macos/build-app.sh && open dist/macos/Tedcub.app",
     "package:macos:dmg": "bash shells/macos/build-dmg.sh",
+    "build:windows:app": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1",
+    "desktop:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1 -Launch",
+    "package:windows:zip": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-zip.ps1",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

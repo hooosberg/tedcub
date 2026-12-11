@@ -82,7 +82,7 @@ const ZH_CN = {
   "settings.nav.model.label": "模型与上下文",
   "settings.nav.model.subtitle": "接口、默认模型、单段上限与接力摘要",
   "settings.nav.auth.label": "授权与权限",
-  "settings.nav.auth.subtitle": "跨平台工具审批规则与 macOS 系统权限",
+  "settings.nav.auth.subtitle": "跨平台工具审批规则与系统权限",
   "settings.nav.plugins.label": "插件与架构透视",
   "settings.nav.plugins.subtitle": "UI 插件开关与 Pi 内核 / MCP 桥接 / 模型运行器分层透视",
   "settings.nav.archive.label": "回收站",
@@ -92,7 +92,7 @@ const ZH_CN = {
   "settings.nav.trails.label": "痕量避坑记忆",
   "settings.nav.trails.subtitle": "trails.log 通道健康与红线约束",
   "settings.nav.diag.label": "运行诊断与权限体检",
-  "settings.nav.diag.subtitle": "macOS 系统级权限检测、首字延迟与工具调用追踪",
+  "settings.nav.diag.subtitle": "系统环境体检、首字延迟与工具调用追踪",
   "settings.nav.about.label": "关于",
   "settings.nav.about.subtitle": "版本信息、本地隐私原则、开源组件与官网链接",
 
@@ -108,7 +108,7 @@ const ZH_CN = {
   "general.appearance.dark": "深色",
   "general.appearance.darkDesc": "深色皮肤与深色液态玻璃",
   "general.appearance.system": "跟随系统",
-  "general.appearance.systemDesc": "随 macOS 深浅同步切换（默认）",
+  "general.appearance.systemDesc": "随系统深浅同步切换（默认）",
   "general.appearance.activeLabel": "当前生效",
 
   "general.fontSize.title": "文字大小",
@@ -324,7 +324,7 @@ const EN: Record<I18nKey, string> = {
   "settings.nav.model.label": "Models & Context",
   "settings.nav.model.subtitle": "Provider endpoints, default model, segment limits & baton",
   "settings.nav.auth.label": "Permissions",
-  "settings.nav.auth.subtitle": "Tool approval policy and macOS system permissions",
+  "settings.nav.auth.subtitle": "Tool approval policy and system permissions",
   "settings.nav.plugins.label": "Plugins & Architecture",
   "settings.nav.plugins.subtitle": "UI plugin switches & live Pi Kernel / MCP / Provider layer inspector",
   "settings.nav.archive.label": "Trash",
@@ -334,7 +334,7 @@ const EN: Record<I18nKey, string> = {
   "settings.nav.trails.label": "Trails Memory",
   "settings.nav.trails.subtitle": "trails.log channel health and safety constraints",
   "settings.nav.diag.label": "Diagnostics & System",
-  "settings.nav.diag.subtitle": "macOS system permissions, TTFT latency & tool call traces",
+  "settings.nav.diag.subtitle": "System diagnostics, TTFT latency & tool call traces",
   "settings.nav.about.label": "About",
   "settings.nav.about.subtitle": "Version, local-first privacy principles, notices & links",
 
@@ -350,7 +350,7 @@ const EN: Record<I18nKey, string> = {
   "general.appearance.dark": "Dark",
   "general.appearance.darkDesc": "Dark skin & dark Liquid Glass",
   "general.appearance.system": "System",
-  "general.appearance.systemDesc": "Follow macOS appearance (Default)",
+  "general.appearance.systemDesc": "Follow system appearance (Default)",
   "general.appearance.activeLabel": "Active",
 
   "general.fontSize.title": "Text Size",

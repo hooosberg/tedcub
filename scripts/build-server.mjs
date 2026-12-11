@@ -12,7 +12,12 @@ const externalizeThirdPartyPlugin = {
   name: "externalize-third-party",
   setup(pluginBuild) {
     pluginBuild.onResolve({ filter: /^[^./]/ }, (args) => {
-      if (args.path.startsWith("@chat-sop/") || args.path.startsWith("node:")) {
+      if (
+        args.kind === "entry-point" ||
+        path.isAbsolute(args.path) ||
+        args.path.startsWith("@chat-sop/") ||
+        args.path.startsWith("node:")
+      ) {
         return null;
       }
       return { path: args.path, external: true };

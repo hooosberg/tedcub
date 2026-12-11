@@ -120,7 +120,11 @@ export function AboutSettingsPanel({
   const versionText = `v${resolvedVersion} (${resolvedBuild})`;
 
   const runtimeBadge = shellInfo?.isNativeDesktop
-    ? "macOS Native"
+    ? shellInfo.platform === "windows"
+      ? "Windows Native"
+      : shellInfo.platform === "linux"
+        ? "Linux Native"
+        : "macOS Native"
     : shellInfo?.platform
       ? `Web (${shellInfo.platform})`
       : "Web";

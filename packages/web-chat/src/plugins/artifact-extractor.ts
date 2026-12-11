@@ -24,15 +24,15 @@ const KNOWN_FILE_EXTS = new Set([
 
 function getExt(p: string): string {
   const clean = p.split(/[?#]/)[0];
-  const base = clean.split("/").pop() || "";
+  const base = clean.split(/[\\/]/).pop() || "";
   const idx = base.lastIndexOf(".");
   if (idx <= 0 || idx === base.length - 1) return "";
   return base.slice(idx).toLowerCase();
 }
 
 function getBaseName(p: string): string {
-  const clean = p.split(/[?#]/)[0].replace(/\/+$/, "");
-  return clean.split("/").pop() || clean;
+  const clean = p.split(/[?#]/)[0].replace(/[\\/]+$/, "");
+  return clean.split(/[\\/]/).pop() || clean;
 }
 
 export function isLikelyLocalFilePath(raw: string): boolean {
@@ -55,7 +55,8 @@ export function isLikelyLocalFilePath(raw: string): boolean {
     decoded.startsWith("/Users/") ||
     decoded.startsWith("/tmp/") ||
     decoded.startsWith("/private/tmp/") ||
-    decoded.startsWith("/var/")
+    decoded.startsWith("/var/") ||
+    /^[a-zA-Z]:[\\/]/.test(decoded)
   ) {
     const ext = getExt(decoded);
     return Boolean(ext && KNOWN_FILE_EXTS.has(ext));
@@ -71,6 +72,9 @@ export function normalizeArtifactPath(raw: string): string {
     } catch {
       s = s.replace(/^file:\/\//, "");
     }
+    if (/^\/[a-zA-Z]:[\\/]/.test(s)) {
+      s = s.slice(1);
+    }
   }
   // Strip optional :line or #L12 suffix
   s = s.replace(/#L\d+(-L\d+)?$/i, "").replace(/:\d+(:\d+)?$/, "");
@@ -78,7 +82,7 @@ export function normalizeArtifactPath(raw: string): string {
 }
 
 function isInternalNoisyArtifactPath(norm: string, source: ExtractedArtifact["source"]): boolean {
-  const lower = norm.toLowerCase();
+  const lower = norm.replace(/\\/g, "/").toLowerCase();
   if (
     lower.includes("/.gemini/antigravity/brain/") ||
     lower.includes("/.system_generated/") ||
@@ -89,9 +93,10 @@ function isInternalNoisyArtifactPath(norm: string, source: ExtractedArtifact["so
   }
   if (source === "tool-step") {
     if (
-      norm.startsWith("/tmp/") ||
-      norm.startsWith("/private/tmp/") ||
-      norm.startsWith("/var/folders/")
+      lower.startsWith("/tmp/") ||
+      lower.startsWith("/private/tmp/") ||
+      lower.startsWith("/var/folders/") ||
+      lower.includes("/appdata/local/temp/")
     ) {
       return true;
     }
@@ -143,8 +148,8 @@ export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact
     if (norm) push(norm, "markdown-link", m[1] || getBaseName(norm));
   }
 
-  // 3. Inline backtick paths or plain absolute paths (/Users/..., /tmp/..., ~/...)
-  const pathRe = /(?:`([^`\n]+)`|((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/)[^\s`"'()<>，。；：、！？\]】]+))/g;
+  // 3. Inline backtick paths or plain absolute paths (/Users/..., C:\..., ~/...)
+  const pathRe = /(?:`([^`\n]+)`|((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|\/var\/|[A-Za-z]:[\\/])[^\s`"'()<>，。；：、！？\]】]+))/g;
   while ((m = pathRe.exec(text)) !== null) {
     const candidate = (m[1] || m[2] || "").trim();
     const norm = normalizeArtifactPath(candidate);
@@ -154,19 +159,20 @@ export function extractArtifactsFromMessage(msg: ChatMessage): ExtractedArtifact
   }
 
   // 4. Tool step details (e.g. write_file / edit_file / read_file output paths)
-  // Skip ephemeral OS scratch paths (/tmp/, /private/tmp/, /var/folders/) so transient CLI test files
-  // don't pollute the delivered artifact chips below chat bubbles.
+  // Skip ephemeral OS scratch paths so transient CLI test files don't pollute artifact chips.
   if (msg.meta?.steps) {
     for (const step of msg.meta.steps) {
       if (step.kind !== "tool") continue;
       const hay = `${step.detail || ""} ${step.outputPreview || ""}`;
-      const stepPathRe = /((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/)[^\s`"'()<>，。；：、！？\]】]+)/g;
+      const stepPathRe = /((?:~\/|\/Users\/|\/tmp\/|\/private\/tmp\/|[A-Za-z]:[\\/])[^\s`"'()<>，。；：、！？\]】]+)/g;
       while ((m = stepPathRe.exec(hay)) !== null) {
         const norm = normalizeArtifactPath(m[1]);
+        const lowerNorm = norm.replace(/\\/g, "/").toLowerCase();
         if (
-          norm.startsWith("/tmp/") ||
-          norm.startsWith("/private/tmp/") ||
-          norm.startsWith("/var/folders/")
+          lowerNorm.startsWith("/tmp/") ||
+          lowerNorm.startsWith("/private/tmp/") ||
+          lowerNorm.startsWith("/var/folders/") ||
+          lowerNorm.includes("/appdata/local/temp/")
         ) {
           continue;
         }

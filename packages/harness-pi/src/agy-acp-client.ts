@@ -11,7 +11,12 @@ import {
   type AgyCliRunResult,
   type RawAgyToolCallEvent,
 } from "./gemini-cli.js";
-import { killProcessTree, probeProcessTreeActivity, processGuard } from "./process-guard.js";
+import {
+  killProcessTree,
+  needsWindowsShell,
+  probeProcessTreeActivity,
+  processGuard,
+} from "./process-guard.js";
 import {
   formatInteractivePromptFallbackText,
   interactivePromptSignature,
@@ -545,6 +550,8 @@ class WarmAgyAcpDaemon {
     const child = spawn(this.bin, acpArgs, {
       cwd: os.homedir(),
       detached,
+      shell: needsWindowsShell(this.bin),
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...process.env,

@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { NINEROUTER_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
 import { findExecutableInPath } from "./external-cli.js";
+import { needsWindowsShell } from "./process-guard.js";
 import {
   isManagedServiceRunning,
   recordManagedServicePid,
@@ -302,6 +303,8 @@ export async function ensureNineRouterRunning(options?: {
         ["--no-browser", "--skip-update", "--host", "127.0.0.1", "--port", String(port)],
         {
           detached: true,
+          shell: needsWindowsShell(bin),
+          windowsHide: true,
           stdio: ["ignore", logFd, logFd],
         },
       );

@@ -18,7 +18,7 @@ import {
   disposeAgyAcpDaemons,
   runAgyAcpTurn,
 } from "./agy-acp-client.js";
-import { killProcessTree, processGuard } from "./process-guard.js";
+import { killProcessTree, needsWindowsShell, processGuard } from "./process-guard.js";
 import {
   formatInteractivePromptFallbackText,
   interactivePromptSignature,
@@ -176,6 +176,27 @@ export function findAgyCliBinary(): string {
   if (process.env.AGY_CLI_BIN && fs.existsSync(process.env.AGY_CLI_BIN)) {
     return process.env.AGY_CLI_BIN;
   }
+  if (process.platform === "win32") {
+    const pathDirs = [
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "agy", "bin") : "",
+      ...(process.env.PATH || "").split(path.delimiter).filter(Boolean),
+      process.env.APPDATA ? path.join(process.env.APPDATA, "npm") : "",
+      process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "Antigravity") : "",
+      path.join(os.homedir(), ".local", "bin"),
+    ].filter(Boolean);
+    const exts = [".exe", ".cmd", ".bat", ".com"];
+    for (const dir of pathDirs) {
+      for (const ext of exts) {
+        const candidate = path.join(dir, `agy${ext}`);
+        try {
+          if (fs.statSync(candidate).isFile()) return candidate;
+        } catch {
+          // continue
+        }
+      }
+    }
+    return "agy.cmd";
+  }
   const candidates = [
     path.join(os.homedir(), ".local", "bin", "agy"),
     "/opt/homebrew/bin/agy",
@@ -226,6 +247,8 @@ function triggerBackgroundAgyModelsRefresh(): void {
       ["models"],
       {
         timeout: 12_000,
+        shell: needsWindowsShell(bin),
+        windowsHide: true,
         env: { ...process.env, NO_COLOR: "1" },
       },
       (err, stdout) => {
@@ -570,6 +593,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
     const child = spawn(bin, args, {
       cwd: opts.cwd || os.homedir(),
       detached,
+      shell: needsWindowsShell(bin),
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,

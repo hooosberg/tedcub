@@ -5,6 +5,7 @@
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="最新版本" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-下载%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
+    <a href="./shells/windows/README.md"><img src="https://img.shields.io/badge/Windows%2010%2F11-原生%20WebView2-2563eb?logo=windows&logoColor=white" alt="Windows 10/11 原生 WebView2" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/底层协议-SOP.md%20v0.3-10b981" alt="底层协议 SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="MIT 开源协议" /></a>
     <img src="https://img.shields.io/badge/双语界面-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="中英双语" />
@@ -40,7 +41,7 @@
 | **10 秒单按钮自驱动引导 + 单页管控** | 欢迎页点击 **「一键自动配置并启动」** 即可自动扫描本机 CLI、配通 **9Router → ZenGate** 免费保底链并输出实时终端进度；所有模型开关、体检与复制运维提示词收敛于极简单页 **「模型与上下文」**。 |
 | **多角色像素群聊 + 任务脑图 + DAG 并发** | 对话中随时拉起像素头像 AI 搭档群聊分工，右侧任务脑图实时呈现待命 / 运行 / 完成状态；支持无依赖步骤 **DAG 并发波次执行**、中途暂停、插话纠偏与断点续传，绝不推倒重来。 |
 | **省流长记忆引擎 & 零浪费跨聊引用** | **60k/90k U 型切段** + 字节冻结 System 前缀（KV 缓存命中 **87%–88.4%**、未缓存输入直降 **86%**）+ **0ms 交接棒** + **三档工具按需加载**（聊天态 Schema **-71%**）。高置信度话题守卫防止闲聊乱塞上下文，需要时支持 AI **按需查近聊目录**或由你 **`@搭档` / `@群聊`** 秒级带入进度摘要。 |
-| **按房安全授权 · 双模定时 · 单房防休眠** | 首次安装默认收紧为安全**「只读观察」**，聊天框旁直连三档权限胶囊与独立目录授权；内置 SQLite 持久化**双模定时插件**（0 Token 消耗通知 vs 自动唤醒执行 + 禅意提示音）；对话右上角支持**单房防休眠开关**（任务结束自动复位）；外接插件（如 **iOS 模拟器**）按需安装、关闭标签停服归零。 |
+| **按房安全授权 · 双模定时 · 单房防休眠** | 首次安装默认收紧为安全**「只读观察」**，聊天框旁直连三档权限胶囊与独立目录授权；内置 SQLite 持久化**双模定时插件**（0 Token 消耗通知 vs 自动唤醒执行 + 禅意提示音）；对话右上角支持**单房防休眠开关**（macOS `caffeinate -i` / Windows `SetThreadExecutionState`，任务结束自动复位）；外接插件（如 macOS 专属 **iOS 模拟器**）按需安装、关闭标签停服归零。 |
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
@@ -91,14 +92,22 @@
       <sub><strong>4. 单页模块化管控 & 外部 AI 运维</strong> — 四类通道一目了然，随时按房切模型，或复制一行提示词交给外部 AI 安装插件与升级。</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/assets/windows-desktop-preview.png" alt="Tedcub Windows 11 原生 WebView2 桌面端实拍" width="760" /><br />
+      <sub><strong>5. Windows 10/11 原生 WebView2 桌面端</strong> — 轻量原生 <code>Tedcub.exe</code>，支持解压即用便携包，像素搭档与原生标题栏开箱即顺手。</sub>
+    </td>
+  </tr>
 </table>
 
 ---
 
-## 10 秒快速上手（macOS）
+## 10 秒快速上手（macOS & Windows）
 
-1. **前置条件**：电脑已安装 **Node.js 22+**（自动兼容 Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`）。**即使暂时没有购买任何付费 AI 会员也能直接使用**；如果已有 `Antigravity`、`Claude Code`、`Codex`、`OpenCode`、独立 API 或离线 `Ollama CLI`，同样可一键接管。
-2. **安装打开**：下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest)，打开银色 **Tedcub** 安装盘，将 **Tedcub** 拖入 **Applications** 并启动（右上角可一键切换 **EN / 中文**）。
+1. **前置条件**：电脑已安装 **Node.js 22+**（macOS 自动兼容 Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`；Windows 支持官方安装包 / `winget` / `nvm-windows` / `volta`，并复用系统内置 **Microsoft Edge WebView2 Runtime**）。**即使暂时没有购买任何付费 AI 会员也能直接使用**；如果已有 `Antigravity`、`Claude Code`、`Codex`、`OpenCode`、独立 API 或离线 `Ollama CLI`，同样可一键接管。
+2. **安装打开**：
+   - **macOS**：下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest)，打开银色 **Tedcub** 安装盘，将 **Tedcub** 拖入 **Applications** 并启动（右上角可一键切换 **EN / 中文**）。
+   - **Windows 10/11**：克隆仓库后执行 `npm install` 与 `npm run desktop:windows`，即可编译并启动轻量原生 WebView2 桌面端（`dist\windows\Tedcub.exe`，无需安装 Visual Studio / .NET SDK，无 Electron 体积负担）。详见 [shells/windows/README.md](./shells/windows/README.md)。
 3. **一键自动配置并启动**：点击欢迎页的 **「一键自动配置并启动」**，Tedcub 会实时输出终端进度并自动完成：
    - 扫描本机已登录的外接 CLI（`agy` / `claude` / `codex` / `opencode`）免密钥直连；
    - 串联内置 **9Router → ZenGate** 双路免费在线聚合保底链，保证零花费也能稳定开聊；
@@ -217,7 +226,8 @@ packages/
 ├── server/            # 本地 Hono HTTP/SSE 服务、定时执行器、SleepGuard 防休眠与 /api/mcp 桥接
 └── web-chat/          # React + Tailwind + Radix UI 中英双语桌面端、任务脑图与右侧插件宿主
 shells/
-└── macos/             # 原生 Swift WKWebView 轻量壳、自动更新器与银色安装盘 DMG 打包脚本
+├── macos/             # 原生 Swift WKWebView 轻量壳、自动更新器与银色安装盘 DMG 打包脚本
+└── windows/           # 原生 WebView2 轻量桌面壳（Tedcub.exe）与 PowerShell 一键构建脚本
 skills/
 └── app-screenshot-studio/ # 内置零隐私 macOS 真机截图与鼠标教程工坊技能
 vendor/
@@ -242,6 +252,11 @@ npm run dev
 # 打包独立 macOS 应用与银色安装盘 DMG
 npm run build:macos:app
 npm run package:macos:dmg
+
+# 构建并启动 Windows 原生 WebView2 桌面端，或打包可分发便携压缩包（Tedcub-Windows-x64.zip）
+npm run build:windows:app
+npm run desktop:windows
+npm run package:windows:zip
 ```
 
 ---

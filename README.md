@@ -5,6 +5,7 @@
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
+    <a href="./shells/windows/README.md"><img src="https://img.shields.io/badge/Windows%2010%2F11-Native%20WebView2-2563eb?logo=windows&logoColor=white" alt="Windows 10/11 Native WebView2" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Powered%20by-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Language-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="Bilingual EN / 中文" />
@@ -39,7 +40,7 @@
 | **1-Click Auto-Bootstrap & Single-Page Controls** | Launch with a single **"Auto-Configure & Launch"** button that scans installed local CLIs, wires the **9Router → ZenGate** free fallback chain with live terminal logs, and checks optional offline Ollama — managed cleanly in a single-page **Models & Context** panel. |
 | **Multi-Agent Group Pipelines & Task Mindmap** | Spin up pixel-avatar AI teammates in a group chat, track real-time execution states on the **Task Mindmap**, run independent steps in **DAG parallel waves** (`dependsOn`), pause or steer mid-flight, and resume cleanly without restarting from scratch. |
 | **Token-Saving Memory & Zero-Waste Cross-Chat** | **60k/90k U-curve rollover** + byte-frozen system prefix (**87%–88.4% KV cache hit rate**, **-86% uncached input**) + **0ms handoff batons** + **3-tier lazy tool schemas** (**-71% chat overhead**). A high-confidence topic guard prevents casual chat bloat while **on-demand cross-chat recall** and **`@partner` / `@group`** pull in neighboring progress instantly. |
-| **Per-Room Security, Scheduler & Sleep Guard** | Tightened fresh-install baseline (**Read-Only** by default) with a 3-tier permission switcher right next to the composer; SQLite-persistent **dual-mode scheduler** (0-token `notify` vs auto-`execute` + CC0 chimes); per-room top-right **Prevent Sleep** toggle (`caffeinate -i` with auto-reset); plus on-demand plugins like **iOS Simulator** (zero idle process on tab close). |
+| **Per-Room Security, Scheduler & Sleep Guard** | Tightened fresh-install baseline (**Read-Only** by default) with a 3-tier permission switcher right next to the composer; SQLite-persistent **dual-mode scheduler** (0-token `notify` vs auto-`execute` + CC0 chimes); per-room top-right **Prevent Sleep** toggle (`caffeinate -i` on macOS / `SetThreadExecutionState` on Windows, with auto-reset); plus on-demand plugins like **iOS Simulator** (macOS only, zero idle process on tab close). |
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
@@ -90,14 +91,22 @@
       <sub><strong>4. Single-Page Modular Control & AI Maintenance</strong> — Toggle channels per category, switch models per room, or copy one prompt for external AI setup/upgrades.</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/assets/windows-desktop-preview.png" alt="Tedcub Native Windows 11 WebView2 Desktop App" width="760" /><br />
+      <sub><strong>5. Native Windows 10/11 WebView2 Desktop Shell</strong> — Lightweight native <code>Tedcub.exe</code> with pixel-art crew, native titlebar, and zero Electron overhead.</sub>
+    </td>
+  </tr>
 </table>
 
 ---
 
-## 10-Second Quick Start (macOS)
+## 10-Second Quick Start (macOS & Windows)
 
-1. **Prerequisite**: **Node.js 22+** (Homebrew, `nvm`, `volta`, `fnm`, `mise`, or `asdf`). Works immediately with built-in free model aggregators — or bring any AI CLI/API you already have (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, OpenAI-compatible API, or offline `Ollama CLI`).
-2. **Install**: Download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
+1. **Prerequisite**: **Node.js 22+** (macOS: Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`; Windows: official installer / `winget` / `nvm-windows` / `volta`, plus built-in **Microsoft Edge WebView2 Runtime** on Windows 10/11). Works immediately with built-in free model aggregators — or bring any AI CLI/API you already have (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, OpenAI-compatible API, or offline `Ollama CLI`).
+2. **Install / Launch**:
+   - **macOS**: Download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
+   - **Windows 10/11**: Clone this repo and run `npm install` followed by `npm run desktop:windows` to build and launch the lightweight native WebView2 app (`dist\windows\Tedcub.exe` — no Electron bloat, no Visual Studio/.NET SDK required). See [shells/windows/README.md](./shells/windows/README.md) for details.
 3. **1-Click Auto-Bootstrap**: Launch Tedcub (one-click **EN / 中文** switching) and click **Auto-Configure & Launch**. Tedcub automatically:
    - Detects signed-in local CLIs (`agy` / `claude` / `codex` / `opencode`) with **zero extra API keys**,
    - Wires the 2-tier free online aggregator fallback (**9Router → ZenGate**) so you can start chatting free right away,
@@ -216,7 +225,8 @@ packages/
 ├── server/            # Local Hono HTTP/SSE server, scheduler runner, SleepGuard & /api/mcp bridge
 └── web-chat/          # React + Tailwind + Radix UI bilingual desktop UI, Task Mindmap & plugin host
 shells/
-└── macos/             # Native Swift WKWebView thin shell, auto-updater & silver-disk DMG packager
+├── macos/             # Native Swift WKWebView thin shell, auto-updater & silver-disk DMG packager
+└── windows/           # Native WebView2 thin desktop shell (Tedcub.exe) & PowerShell build script
 skills/
 └── app-screenshot-studio/ # Built-in zero-PII macOS app screenshot & cursor-tutorial skill
 vendor/
@@ -241,6 +251,11 @@ npm run dev
 # Build standalone macOS app & branded silver-disk DMG installer
 npm run build:macos:app
 npm run package:macos:dmg
+
+# Build & launch native Windows WebView2 desktop app, or package portable zip
+npm run build:windows:app
+npm run desktop:windows
+npm run package:windows:zip
 ```
 
 ---
