@@ -114,6 +114,42 @@ flowchart LR
     PI <--> AI["4-Category AI Engine<br/>9Router · ZenGate · agy/claude/codex/opencode · API · Ollama (Offline)"]
 ```
 
+---
+
+## Engineering Deep Dive: Context U-Curve & KV Cache Optimization
+
+Running long-horizon agent tasks (hundreds of tool calls) creates a sharp tension between cost, latency, and prefix KV Cache reuse. Based on **3,241 real execution steps** across five multi-step workflows (mean growth `g = 2,139 tokens/step`, cold-start base `21,651` tokens), we measured a clear **U-shaped cost curve**:
+
+<p align="center">
+  <img src="./docs/assets/context-kv-u-curve.png" alt="Tedcub U-Curve Context Cost and Cross-Turn KV Cache Benchmark" width="940" />
+</p>
+
+1. **Left wall (rolling over too early)**: Resetting sessions every turn or at low thresholds (`<35k`) forces a full uncached cold-start prompt every turn and drops cross-turn KV Cache reuse to `0%`.
+2. **Right wall (never segmenting)**: Leaving an agent in one growing session pushes the context window to `161k–225k` on average (`277k–364k` peak) on a 550-tool-call workload. In our audit, **32%–60%** of steps crossed the `>=200k` 2x long-context pricing tier, pushing total throughput to **46.77M–57.63M** tokens.
+3. **Sweet spot (`50k–90k`, default `60k soft / 90k hard`)**: Equivalent cost bottoms out between `50k` and `90k` tokens while keeping `>=200k` cliff hits at **0%**. Even before fixing KV Cache reuse, staying inside this band cut total throughput on a 550-tool-call workload to **24.54M tokens (-48% to -57%)**.
+
+### Two Hidden Traps That Kill KV Cache in Multi-CLI Agents
+
+When orchestrating heterogeneous external CLIs (`agy`, `claude`, `codex`, `opencode`) alongside direct APIs, two implementation details silently collapse cross-turn KV Cache hit rates to `0%`:
+
+- **Cumulative turn traffic mistaken for active window size**: External agent CLIs report `inputTokens` summed across all internal tool calls within a turn (e.g. 39 tool calls reported as `171k` cumulative tokens when the actual window only holds `~61.5k`). Comparing cumulative traffic directly against a context limit triggered **98.5% (65/66)** false Turn-1 rollovers in historical replay.
+- **Dynamic state placed at Position 0**: Prefix KV Cache requires byte-for-byte identity from the start of the prompt. Putting per-turn step progress, decisions, unbounded `room.assets` lists (which grew up to 121 paths / 14k tokens), or Turn-1 persona headers inside `systemPrompt` invalidated the entire prefix on every turn.
+
+### How Tedcub Solves Both Without Breaking Black-Box CLIs
+
+Without modifying any external CLI's private local config files, Tedcub keeps changes inside its generic kernel (`sop-kernel`, `provider-plugins`, `harness-pi`):
+
+- **Dual-track watermark normalizer (`usageSemantics`)**: Direct APIs report `per-step` occupancy; black-box CLIs declare `turn-cumulative` and normalize by `toolCount + 1`, paired with `60k / 90k` rollover thresholds and a Turn-1 anti-thrash guard up to a `120k` emergency ceiling.
+- **Byte-frozen prefix + dynamic tail injection**: `systemPrompt` stays 100% byte-identical for the lifetime of a segment. Per-turn state, 12-item LRU-capped assets (filtering temp/frame noise), and dynamic SOP activations move into `dynamicTurnContext`, prepended only to the latest user message.
+- **Zero-blocking `<5ms` structured baton + lazy tool profiles**: At rollover, Tedcub extracts modified paths, decisions, and hard constraints deterministically in `1–5ms` (replacing `2.4–5.3s` blocking LLM summaries), while optional LLM polish runs asynchronously. Self-managed channels load `chat` (3 tools), `work` (11 tools), or `full` (17 tools), cutting casual-chat tool schema overhead by **71.1%**.
+
+| Benchmark (Anonymized Aggregate) | Baseline (Before / Unsegmented) | Tedcub Optimized | Measured Delta |
+| :--- | :--- | :--- | :--- |
+| **550-Tool-Call Throughput** | `46.77M–57.63M` tokens (`32%–60%` >=200k) | `24.54M` tokens (`0%` >=200k) | **-48% to -57%** throughput |
+| **66-Turn Historical Replay** | `98.5%` (65/66) false Turn-1 rollover | `3.0%` (2/66) rollover, `63.6%` reuse | **~1.092M** cold tokens saved |
+| **Live ACP Turn 2 / Turn 3 KV Hit** | `0.0%` (`31,416` uncached input) | **`87.0%` / `88.4%`** (`2,941` / `2,679` uncached) | **-86.4% to -87.6%** uncached input |
+| **Live Steady-State Latency & Handoff** | `8.30s` cold E2E / `2,436–5,280ms` post-turn | **`2.77s`** warm E2E / **`1–3ms`** handoff | **-67%** latency, **>99.8%** faster handoff |
+
 ### Clean Core Trunk
 
 ```
