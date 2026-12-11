@@ -783,11 +783,17 @@ export interface PiToolDescriptor {
   layer: "pi-core";
 }
 
+export type PiSkillSource =
+  | "builtin"
+  | "sop-hub"
+  | "pi"
+  | "local";
+
 export interface PiSkillDescriptor {
   id: string;
   name: string;
   description: string;
-  source: "pi" | "agents" | "gemini" | "sop-hub" | "builtin";
+  source: PiSkillSource;
   path: string;
 }
 
@@ -795,25 +801,59 @@ export interface PiMcpServerDescriptor {
   name: string;
   transport: "stdio" | "http" | "sse" | "unknown";
   commandOrUrl: string;
-  source: "pi" | "gemini";
+  source: "tedcub" | "pi" | "external";
   disabled?: boolean;
   configPath: string;
+  description?: string;
+  toolCount?: number;
+  toolNames?: string[];
+  runtimeInjected?: boolean;
+}
+
+export interface PiContextPluginDescriptor {
+  id: string;
+  name: string;
+  description?: string;
+  linkedUiPluginId?: string;
+}
+
+export interface PiProviderPluginDescriptor {
+  id: string;
+  name: string;
+  nameZh?: string;
+  shortName: string;
+  shortNameZh?: string;
+  kind: "model-api" | "external-agent";
+  active: boolean;
+  description: string;
+  descriptionZh?: string;
+  capabilities: {
+    streamingThought: boolean;
+    permissionBridge: boolean;
+    ownsHarnessTools: boolean;
+    usageSemantics: "per-step" | "turn-cumulative";
+  };
 }
 
 export interface PiCapabilitiesSnapshot {
   scannedAt: string;
   piSdkVersion: string;
   layerBoundary: {
-    piLayer: string;
     uiLayer: string;
+    piLayer: string;
+    providerLayer: string;
   };
   tools: PiToolDescriptor[];
   skills: PiSkillDescriptor[];
   mcpServers: PiMcpServerDescriptor[];
+  contextPlugins?: PiContextPluginDescriptor[];
+  providerPlugins?: PiProviderPluginDescriptor[];
   counts: {
     tools: number;
     skills: number;
     mcpServers: number;
+    contextPlugins?: number;
+    providerPlugins?: number;
   };
 }
 

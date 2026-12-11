@@ -1225,9 +1225,31 @@ function classifyPreviewKind(
   return "unsupported";
 }
 
-app.get("/api/pi/capabilities", (c) => {
+app.get("/api/pi/capabilities", async (c) => {
+  const iosStatus = await iosSimulatorPlugin.getStatus().catch(() => null);
+  const providerPlugins = engine.listProviderPlugins().map((p) => ({
+    id: p.id,
+    name: p.name,
+    nameZh: p.nameZh,
+    shortName: p.shortName,
+    shortNameZh: p.shortNameZh,
+    kind: p.kind,
+    active: p.active,
+    description: p.description,
+    descriptionZh: p.descriptionZh,
+    capabilities: {
+      streamingThought: p.capabilities.streamingThought,
+      permissionBridge: p.capabilities.permissionBridge,
+      ownsHarnessTools: p.capabilities.ownsHarnessTools,
+      usageSemantics: p.capabilities.usageSemantics,
+    },
+  }));
   const snapshot = getPiCapabilitiesSnapshot({
     sopHubDir: kernel.getConfig().sopHubDir || undefined,
+    localMcpUrl: engine.getLocalMcpEndpoint()?.url,
+    iosSimulatorEnabled: Boolean(iosStatus?.installed && iosStatus?.enabled),
+    contextPlugins: engine.listContextPlugins(),
+    providerPlugins,
   });
   const llmPub = engine.getLlmPublicConfig();
   return c.json({

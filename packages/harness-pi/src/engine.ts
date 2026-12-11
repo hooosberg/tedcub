@@ -2308,6 +2308,13 @@ export class ChatSopEngine {
     }));
   }
 
+  listContextPlugins(): Array<{ id: string; name: string }> {
+    return this.contextPlugins.list().map((p) => ({
+      id: p.id,
+      name: p.name,
+    }));
+  }
+
   async connectNineRouter(preferredModel?: string): Promise<boolean> {
     const info = await ensureNineRouterRunning();
     this.syncModuleStateFromNineRouter(info);

@@ -52,15 +52,15 @@ export const BUILTIN_UI_PLUGINS: UiPluginDescriptor[] = [
   },
   {
     id: "pi-capabilities",
-    name: "Pi Runtime Inspector (MCP / Skills / Tools)",
-    nameZh: "Pi 底层能力透视（MCP / Skills / Tools）",
+    name: "Architecture & Runtime Inspector",
+    nameZh: "Tedcub 架构与内核透视",
     version: "1.0.0",
     layer: "ui-layer",
     category: "inspector",
     description:
-      "Read-only view of built-in tools, local Skills, and MCP servers discovered by Layer 2C (harness-pi).",
+      "Read-only live topology across Tedcub's modular layers: Layer 1 UI/Composer plugins, Layer 2C Pi Kernel/MCP/Skills, and Layer 3 Provider plugins.",
     descriptionZh:
-      "只读透传底层 Layer 2C (harness-pi) 扫描到的内置工具、本地 Skills 与 MCP Servers 状态，UI 层零重复实现。",
+      "只读透视 Tedcub 自身各模块层实况：Layer 1 UI/编辑器插件、Layer 2C Pi 内核上下文插件/MCP/Skills 与 Layer 3 模型运行器插件，UI 层零重复实现。",
     defaultEnabled: true,
   },
   {

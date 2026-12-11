@@ -67,18 +67,18 @@ const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     group: "general",
   },
   {
-    id: "plugins",
-    labelKey: "settings.nav.plugins.label",
-    subtitleKey: "settings.nav.plugins.subtitle",
-    icon: Puzzle,
-    group: "general",
-  },
-  {
     id: "archive",
     labelKey: "settings.nav.archive.label",
     subtitleKey: "settings.nav.archive.subtitle",
     icon: Trash2,
     group: "general",
+  },
+  {
+    id: "plugins",
+    labelKey: "settings.nav.plugins.label",
+    subtitleKey: "settings.nav.plugins.subtitle",
+    icon: Puzzle,
+    group: "system",
   },
   {
     id: "sop",

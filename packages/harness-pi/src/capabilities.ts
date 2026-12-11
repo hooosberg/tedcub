@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolCapability } from "@chat-sop/harness-auth";
+import { IOS_SIMULATOR_MCP_TOOLS, TEDCUB_MCP_TOOLS } from "./mcp-bridge.js";
 
 export interface PiToolDescriptor {
   name: string;
@@ -13,11 +14,17 @@ export interface PiToolDescriptor {
   layer: "pi-core";
 }
 
+export type PiSkillSource =
+  | "builtin"
+  | "sop-hub"
+  | "pi"
+  | "local";
+
 export interface PiSkillDescriptor {
   id: string;
   name: string;
   description: string;
-  source: "pi" | "agents" | "gemini" | "sop-hub" | "builtin";
+  source: PiSkillSource;
   path: string;
 }
 
@@ -25,25 +32,59 @@ export interface PiMcpServerDescriptor {
   name: string;
   transport: "stdio" | "http" | "sse" | "unknown";
   commandOrUrl: string;
-  source: "pi" | "gemini";
+  source: "tedcub" | "pi" | "external";
   disabled?: boolean;
   configPath: string;
+  description?: string;
+  toolCount?: number;
+  toolNames?: string[];
+  runtimeInjected?: boolean;
+}
+
+export interface PiContextPluginDescriptor {
+  id: string;
+  name: string;
+  description?: string;
+  linkedUiPluginId?: string;
+}
+
+export interface PiProviderPluginDescriptor {
+  id: string;
+  name: string;
+  nameZh?: string;
+  shortName: string;
+  shortNameZh?: string;
+  kind: "model-api" | "external-agent";
+  active: boolean;
+  description: string;
+  descriptionZh?: string;
+  capabilities: {
+    streamingThought: boolean;
+    permissionBridge: boolean;
+    ownsHarnessTools: boolean;
+    usageSemantics: "per-step" | "turn-cumulative";
+  };
 }
 
 export interface PiCapabilitiesSnapshot {
   scannedAt: string;
   piSdkVersion: string;
   layerBoundary: {
-    piLayer: string;
     uiLayer: string;
+    piLayer: string;
+    providerLayer: string;
   };
   tools: PiToolDescriptor[];
   skills: PiSkillDescriptor[];
   mcpServers: PiMcpServerDescriptor[];
+  contextPlugins: PiContextPluginDescriptor[];
+  providerPlugins: PiProviderPluginDescriptor[];
   counts: {
     tools: number;
     skills: number;
     mcpServers: number;
+    contextPlugins: number;
+    providerPlugins: number;
   };
 }
 
@@ -251,9 +292,30 @@ function scanSkillsInDir(
   }
 }
 
+const CONTEXT_PLUGIN_META: Record<
+  string,
+  { description: string; linkedUiPluginId?: string }
+> = {
+  "persona-mention-summary": {
+    description: "识别消息中的 @搭档 并注入目标搭档的轻量跨会话摘要（关联 UI 插件 @ 搭档摘要接入）",
+    linkedUiPluginId: "persona-mention",
+  },
+  "squad-dispatch": {
+    description: "在协作群自动注入实时任务脑图快照与增量合并派单协议（关联 UI 插件 分线协作看板）",
+    linkedUiPluginId: "squad-board",
+  },
+  "hot-workspace-radar": {
+    description: "零冗余工作区焦点雷达：按 7 天半衰期注入近期活跃项目路径、脚本与决策",
+  },
+  "builtin-skills-catalog": {
+    description: "在静态前缀注入 Tedcub 内置独家技能稀疏目录，日常聊天零 Token 浪费",
+  },
+};
+
 function scanMcpConfigFile(
   filePath: string,
   source: PiMcpServerDescriptor["source"],
+  home: string,
   seenNames: Set<string>,
   out: PiMcpServerDescriptor[],
 ): void {
@@ -293,7 +355,8 @@ function scanMcpConfigFile(
         commandOrUrl: commandOrUrl || "(configured)",
         source,
         disabled: Boolean(cfg.disabled),
-        configPath: filePath.replace(os.homedir(), "~"),
+        configPath: filePath.replace(home, "~"),
+        description: typeof cfg.description === "string" ? cfg.description.slice(0, 160) : undefined,
       });
     }
   } catch {
@@ -334,57 +397,117 @@ export function listBuiltinSkills(): PiSkillDescriptor[] {
 
 export function getPiCapabilitiesSnapshot(opts?: {
   sopHubDir?: string;
+  localMcpUrl?: string;
+  iosSimulatorEnabled?: boolean;
+  contextPlugins?: PiContextPluginDescriptor[];
+  providerPlugins?: PiProviderPluginDescriptor[];
 }): PiCapabilitiesSnapshot {
   const home = os.homedir();
   const skills: PiSkillDescriptor[] = [];
   const seenSkills = new Set<string>();
 
-  // Priority order: user-installed skills override bundled built-in skills of the same name
-  scanSkillsInDir(path.join(home, ".pi", "agent", "skills"), "pi", seenSkills, skills);
-  scanSkillsInDir(path.join(home, ".gemini", "config", "skills"), "gemini", seenSkills, skills);
-  scanSkillsInDir(path.join(home, ".gemini", "skills"), "gemini", seenSkills, skills);
-  scanSkillsInDir(path.join(home, ".agents", "skills"), "agents", seenSkills, skills);
-
-  // Also check SOP hub local skills if present
-  if (opts?.sopHubDir) {
-    scanSkillsInDir(path.join(opts.sopHubDir, "skills"), "sop-hub", seenSkills, skills);
-  }
-
-  // Bundled Tedcub-exclusive skills (fallback if user has not overridden locally)
+  // Priority order: Tedcub built-in skills -> SOP Hub -> Pi agent skills -> generic local skills
   const builtinSkillsDir = resolveBuiltinSkillsDir();
   if (builtinSkillsDir) {
     scanSkillsInDir(builtinSkillsDir, "builtin", seenSkills, skills);
   }
+  if (opts?.sopHubDir) {
+    scanSkillsInDir(path.join(opts.sopHubDir, "skills"), "sop-hub", seenSkills, skills);
+  }
+  scanSkillsInDir(path.join(home, ".pi", "agent", "skills"), "pi", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".agents", "skills"), "local", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".gemini", "config", "skills"), "local", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".gemini", "skills"), "local", seenSkills, skills);
+  scanSkillsInDir(path.join(home, ".claude", "skills"), "local", seenSkills, skills);
 
-  skills.sort((a, b) => a.source.localeCompare(b.source) || a.name.localeCompare(b.name));
+  const sourceOrder: Record<PiSkillSource, number> = {
+    builtin: 0,
+    "sop-hub": 1,
+    pi: 2,
+    local: 3,
+  };
+  skills.sort(
+    (a, b) => sourceOrder[a.source] - sourceOrder[b.source] || a.name.localeCompare(b.name),
+  );
 
-  const mcpServers: PiMcpServerDescriptor[] = [];
-  const seenMcp = new Set<string>();
-  scanMcpConfigFile(path.join(home, ".pi", "agent", "mcp.json"), "pi", seenMcp, mcpServers);
-  scanMcpConfigFile(path.join(home, ".pi", "agent", "settings.json"), "pi", seenMcp, mcpServers);
+  // MCP servers: Tedcub's own runtime bridge first, then passive local MCP configs
+  const tedcubMcpTools = opts?.iosSimulatorEnabled
+    ? [...TEDCUB_MCP_TOOLS, ...IOS_SIMULATOR_MCP_TOOLS]
+    : TEDCUB_MCP_TOOLS;
+  const mcpServers: PiMcpServerDescriptor[] = [
+    {
+      name: "tedcub-memory",
+      transport: "http",
+      commandOrUrl: opts?.localMcpUrl || "http://127.0.0.1:3789/api/mcp",
+      source: "tedcub",
+      disabled: false,
+      runtimeInjected: true,
+      configPath: "Tedcub Runtime (mcp-bridge)",
+      description: opts?.iosSimulatorEnabled
+        ? "Tedcub 自研本地记忆、SOP 中枢、定时调度与 iOS 模拟器 HTTP MCP 桥（动态注入会话）"
+        : "Tedcub 自研本地记忆、SOP 中枢与定时调度 HTTP MCP 桥（动态注入会话）",
+      toolCount: tedcubMcpTools.length,
+      toolNames: tedcubMcpTools.map((t) => t.name),
+    },
+  ];
+  const seenMcp = new Set<string>(["tedcub-memory"]);
+  scanMcpConfigFile(path.join(home, ".pi", "agent", "mcp.json"), "pi", home, seenMcp, mcpServers);
   scanMcpConfigFile(
-    path.join(home, ".gemini", "config", "mcp_config.json"),
-    "gemini",
+    path.join(home, ".pi", "agent", "settings.json"),
+    "pi",
+    home,
     seenMcp,
     mcpServers,
   );
+  scanMcpConfigFile(
+    path.join(home, ".gemini", "config", "mcp_config.json"),
+    "external",
+    home,
+    seenMcp,
+    mcpServers,
+  );
+  scanMcpConfigFile(path.join(home, ".claude.json"), "external", home, seenMcp, mcpServers);
+  scanMcpConfigFile(
+    path.join(home, ".claude", "settings.json"),
+    "external",
+    home,
+    seenMcp,
+    mcpServers,
+  );
+
+  const contextPlugins: PiContextPluginDescriptor[] = (opts?.contextPlugins || []).map((cp) => {
+    const meta = CONTEXT_PLUGIN_META[cp.id];
+    return {
+      ...cp,
+      description: cp.description || meta?.description,
+      linkedUiPluginId: cp.linkedUiPluginId || meta?.linkedUiPluginId,
+    };
+  });
+
+  const providerPlugins = opts?.providerPlugins || [];
 
   return {
     scannedAt: new Date().toISOString(),
     piSdkVersion: "0.73.1",
     layerBoundary: {
-      piLayer:
-        "Layer 2C (harness-pi)：统一承接工具执行、权限门禁、本地文件读写、Skills/MCP 发现与产物登记。",
       uiLayer:
-        "Layer 1 (web-chat)：纯表现层插件宿主，只负责右侧预览侧边栏、插件开关与只读状态展示，不重复实现底层执行逻辑。",
+        "Layer 1 (web-chat)：纯表现层插件宿主（右侧分栏插件、Composer 触发器与只读透视），零底层业务耦合。",
+      piLayer:
+        "Layer 2C (harness-pi)：自研 Pi 引擎、TurnContext 上下文插件管道、Tedcub MCP 桥、Skills 与直连内置工具。",
+      providerLayer:
+        "Layer 3 (provider-plugins)：可插拔模型与外接运行器注册表，严格隔离 external-agent 与 model-api。",
     },
     tools: BUILTIN_PI_TOOLS,
     skills,
     mcpServers,
+    contextPlugins,
+    providerPlugins,
     counts: {
       tools: BUILTIN_PI_TOOLS.length,
       skills: skills.length,
       mcpServers: mcpServers.length,
+      contextPlugins: contextPlugins.length,
+      providerPlugins: providerPlugins.length,
     },
   };
 }
