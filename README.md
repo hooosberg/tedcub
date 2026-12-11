@@ -85,6 +85,12 @@
       <sub><strong>4. Single-Page Modular Control & AI Maintenance</strong> — Toggle channels per category, switch models per room, or copy one prompt for external AI setup/upgrades.</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/assets/windows-desktop-preview.png" alt="Tedcub Native Windows 11 WebView2 Desktop App" width="760" /><br />
+      <sub><strong>5. Native Windows 10/11 WebView2 Desktop Shell</strong> — Lightweight native <code>Tedcub.exe</code> with pixel-art crew, native titlebar, and zero Electron overhead.</sub>
+    </td>
+  </tr>
 </table>
 
 ---
@@ -151,9 +157,10 @@ npm run dev
 npm run build:macos:app
 npm run package:macos:dmg
 
-# Build & launch native Windows WebView2 desktop app (dist/windows/Tedcub.exe)
+# Build & launch native Windows WebView2 desktop app, or package portable zip
 npm run build:windows:app
 npm run desktop:windows
+npm run package:windows:zip
 ```
 
 ---

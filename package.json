@@ -26,6 +26,7 @@
     "package:macos:dmg": "bash shells/macos/build-dmg.sh",
     "build:windows:app": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1",
     "desktop:windows": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-app.ps1 -Launch",
+    "package:windows:zip": "powershell -NoProfile -ExecutionPolicy Bypass -File shells/windows/build-zip.ps1",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

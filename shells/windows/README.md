@@ -2,6 +2,10 @@
 
 [English](#english) · [简体中文](#简体中文)
 
+<p align="center">
+  <img src="../../docs/assets/windows-desktop-preview.png" alt="Tedcub Windows 11 Native WebView2 Desktop App" width="840" />
+</p>
+
 ---
 
 <a id="简体中文"></a>
@@ -28,6 +32,9 @@ npm run build:windows:app
 
 # 或一键构建并立即启动 Tedcub.exe
 npm run desktop:windows
+
+# 3. 打包可分发的绿色便携压缩包（dist\windows\Tedcub-Windows-x64.zip，解压后一级目录即 Tedcub.exe）
+npm run package:windows:zip
 ```
 
 构建完成后会在 `dist\windows\` 生成：
@@ -94,6 +101,9 @@ npm run build:windows:app
 
 # Or build and launch immediately
 npm run desktop:windows
+
+# 3. Package a standalone portable archive (dist\windows\Tedcub-Windows-x64.zip, Tedcub.exe at top level)
+npm run package:windows:zip
 ```
 
 Build outputs in `dist\windows\`:

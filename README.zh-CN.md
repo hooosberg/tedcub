@@ -86,6 +86,12 @@
       <sub><strong>4. 单页模块化管控 & 外部 AI 运维</strong> — 四类通道一目了然，随时按房切模型，或复制一行提示词交给外部 AI 安装插件与升级。</sub>
     </td>
   </tr>
+  <tr>
+    <td colspan="2" align="center">
+      <img src="./docs/assets/windows-desktop-preview.png" alt="Tedcub Windows 11 原生 WebView2 桌面端实拍" width="760" /><br />
+      <sub><strong>5. Windows 10/11 原生 WebView2 桌面端</strong> — 轻量原生 <code>Tedcub.exe</code>，支持解压即用便携包，像素搭档与原生标题栏开箱即顺手。</sub>
+    </td>
+  </tr>
 </table>
 
 ---
@@ -152,9 +158,10 @@ npm run dev
 npm run build:macos:app
 npm run package:macos:dmg
 
-# 构建并启动 Windows 原生 WebView2 桌面端（dist\windows\Tedcub.exe）
+# 构建并启动 Windows 原生 WebView2 桌面端，或打包可分发便携压缩包（Tedcub-Windows-x64.zip）
 npm run build:windows:app
 npm run desktop:windows
+npm run package:windows:zip
 ```
 
 ---
