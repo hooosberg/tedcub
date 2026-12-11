@@ -44,12 +44,16 @@ $LoaderDll = Join-Path $DepsDir "runtimes\win-x64\native\WebView2Loader.dll"
 
 if (-not (Test-Path $CoreDll) -or -not (Test-Path $WinFormsDll) -or -not (Test-Path $LoaderDll)) {
   Write-Host "[tedcub-win] Downloading Microsoft.Web.WebView2 $WebView2Version from NuGet..."
+  if (Test-Path $DepsDir) {
+    Remove-Item $DepsDir -Recurse -Force
+  }
   New-Item -ItemType Directory -Force -Path $DepsDir | Out-Null
-  $NupkgPath = Join-Path $DepsDir "webview2.zip"
+  $NupkgPath = Join-Path ([System.IO.Path]::GetTempPath()) "tedcub-webview2-$WebView2Version.zip"
   $NugetUrl = "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/$WebView2Version"
   [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
   Invoke-WebRequest -Uri $NugetUrl -OutFile $NupkgPath -UseBasicParsing
-  Expand-Archive -Path $NupkgPath -DestinationPath $DepsDir -Force
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($NupkgPath, $DepsDir)
   Remove-Item $NupkgPath -Force -ErrorAction SilentlyContinue
 }
 
