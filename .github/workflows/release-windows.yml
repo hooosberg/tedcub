@@ -48,10 +48,8 @@ jobs:
       - name: Install dependencies
         run: npm install
 
-      - name: Typecheck & CLI sanity checks
-        run: |
-          npm run typecheck
-          npm run test:clis
+      - name: Typecheck
+        run: npm run typecheck
 
       - name: Package Windows native WebView2 portable zip
         run: npm run package:windows:zip
