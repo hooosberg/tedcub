@@ -5,7 +5,7 @@
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
-    <a href="./shells/windows/README.md"><img src="https://img.shields.io/badge/Windows%2010%2F11-Native%20WebView2-2563eb?logo=windows&logoColor=white" alt="Windows 10/11 Native WebView2" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-Download%20ZIP-2563eb?logo=windows&logoColor=white" alt="Download Windows x64 ZIP" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Powered%20by-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
     <img src="https://img.shields.io/badge/Language-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="Bilingual EN / 中文" />
@@ -13,7 +13,8 @@
   <p>
     <strong>English</strong> ·
     <a href="./README.zh-CN.md">简体中文</a> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest">Download macOS DMG</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
   </p>
@@ -44,7 +45,9 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.17)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.18)</strong></summary>
+
+- **v0.1.18 — Native Windows 10/11 Desktop Shell, Portable Release CI, Pan-Zoom Previews & Contributors**: Integrated native **Windows 10/11 WebView2** desktop shell (`shells/windows/Tedcub.exe`, Win32 Job Object process tree cleanup, `SetThreadExecutionState` sleep guard, and cross-platform CLI path/shim support contributed in PR [#1](https://github.com/hooosberg/tedcub/pull/1) by [@q5146242431](https://github.com/q5146242431)), hardened Windows `.cmd`/`.bat` argument resolution (`resolvePlatformSpawn`), added automated `Tedcub-Windows-x64.zip` GitHub Release CI, added adaptive 1:1 Image/SVG/PDF pan-zoom & pinch-to-zoom previewing (`usePanZoomViewport`), and added a **Contributors** acknowledgements card in **Settings → About**.
 
 - **v0.1.17 — Target-Aware Loop Guard & Multi-Tab Browser Automation Resilience**: Refined `TurnProgressMonitor` to classify interactive browser/GUI actions (`computer`, `browser_batch`, `tab_activate`, GUI inputs) as forward progress, separated `javascript_eval` from passive waits with output-stagnation & target-repetition checks (eliminating false `polling_spin_loop` aborts during multi-tab workflows while still stopping genuine stagnant loops), preserved compact MCP target hints (`tabId`, `action`, `ref`, `selector`, `browser`) in `formatToolDetail` so cross-tab probing gets wider tolerance than same-target repeats, and silenced benign `read_file` `invalid line range` probe misses.
 
@@ -105,8 +108,8 @@
 
 1. **Prerequisite**: **Node.js 22+** (macOS: Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`; Windows: official installer / `winget` / `nvm-windows` / `volta`, plus built-in **Microsoft Edge WebView2 Runtime** on Windows 10/11). Works immediately with built-in free model aggregators — or bring any AI CLI/API you already have (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, OpenAI-compatible API, or offline `Ollama CLI`).
 2. **Install / Launch**:
-   - **macOS**: Download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
-   - **Windows 10/11**: Clone this repo and run `npm install` followed by `npm run desktop:windows` to build and launch the lightweight native WebView2 app (`dist\windows\Tedcub.exe` — no Electron bloat, no Visual Studio/.NET SDK required). See [shells/windows/README.md](./shells/windows/README.md) for details.
+   - **macOS (Apple Silicon & Intel)**: Download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
+   - **Windows 10/11 (x64)**: Download [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip), extract it, and double-click **`Tedcub.exe`** (or clone this repo and run `npm install && npm run desktop:windows` to compile from source via built-in .NET `csc.exe` & WebView2 — zero Electron bloat). See [shells/windows/README.md](./shells/windows/README.md) for details.
 3. **1-Click Auto-Bootstrap**: Launch Tedcub (one-click **EN / 中文** switching) and click **Auto-Configure & Launch**. Tedcub automatically:
    - Detects signed-in local CLIs (`agy` / `claude` / `codex` / `opencode`) with **zero extra API keys**,
    - Wires the 2-tier free online aggregator fallback (**9Router → ZenGate**) so you can start chatting free right away,
@@ -260,8 +263,9 @@ npm run package:windows:zip
 
 ---
 
-## Related Ecosystem & License
+## Related Ecosystem, Contributors & License
 
 - **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
+- **Contributors**: Grateful thanks to [**xin (@q5146242431)**](https://github.com/q5146242431) for contributing the native Windows 10/11 WebView2 desktop shell and cross-platform compatibility ([PR #1](https://github.com/hooosberg/tedcub/pull/1)).
 - **License**: Released under the [MIT License](./LICENSE).
 - **Acknowledgments**: See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for the complete list of open-source libraries and licenses (Pi Agent Core, SOP.md, DiceBear Pixel Art, Hono, React, Radix UI, Tailwind CSS, Lucide, and more).

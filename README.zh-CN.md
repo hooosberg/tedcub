@@ -4,8 +4,8 @@
   <p><strong>内置免费模型聚合框架 + 自带 AI 的本地优先 SOP 桌面聊天 OS — <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 开源协议的旗舰参考实例</strong></p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="最新版本" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-下载%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
-    <a href="./shells/windows/README.md"><img src="https://img.shields.io/badge/Windows%2010%2F11-原生%20WebView2-2563eb?logo=windows&logoColor=white" alt="Windows 10/11 原生 WebView2" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-%E4%B8%8B%E8%BD%BD%20ZIP-2563eb?logo=windows&logoColor=white" alt="下载 Windows x64 便携包" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/底层协议-SOP.md%20v0.3-10b981" alt="底层协议 SOP.md" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="MIT 开源协议" /></a>
     <img src="https://img.shields.io/badge/双语界面-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="中英双语" />
@@ -13,7 +13,8 @@
   <p>
     <a href="./README.md">English</a> ·
     <strong>简体中文</strong> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest">下载 macOS 安装包</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
   </p>
@@ -45,7 +46,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.17）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.18）</strong></summary>
+
+- **v0.1.18 — Windows 10/11 原生桌面端、双端自动发包、大图与 PDF 自由平移缩放及贡献者鸣谢**：合入社区开发者 [@q5146242431](https://github.com/q5146242431) 贡献的原生 **Windows 10/11 WebView2 桌面壳**（PR [#1](https://github.com/hooosberg/tedcub/pull/1)，含 Win32 Job Object 进程树防孤儿与 `SetThreadExecutionState` 防休眠），加固 Windows `.cmd`/`.bat` 传参安全（`resolvePlatformSpawn`），新增 GitHub Actions 云端自动构建与挂载 `Tedcub-Windows-x64.zip` 便携包流水线；升级侧栏图片/SVG 与 PDF 预览为 1:1 光标锚定捏合缩放与抓手四向平移（`usePanZoomViewport`）；并在 **「设置 → 关于」** 新增「致谢贡献者」与 GitHub 主页直链。
 
 - **v0.1.17 — 目标感知死循环护栏与多标签浏览器操作防误杀**：重构 `TurnProgressMonitor`，将 `computer`、`browser_batch`、`tab_activate` 及桌面键鼠操作纳入推进信号，把 `javascript_eval` 移出纯等待黑名单并增设输出停滞与目标重复度校验（彻底消除跨多标签正常网页运营时的误熔断，同时仍精准拦截停滞空转）；在 `formatToolDetail` 中保留 MCP 紧凑目标标识（`tabId` / `action` / `ref` / `selector` / `browser`），区分跨目标探测容错与同目标死磕熔断，并降噪 `read_file` 越界只读试探报错。
 
@@ -106,8 +109,8 @@
 
 1. **前置条件**：电脑已安装 **Node.js 22+**（macOS 自动兼容 Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`；Windows 支持官方安装包 / `winget` / `nvm-windows` / `volta`，并复用系统内置 **Microsoft Edge WebView2 Runtime**）。**即使暂时没有购买任何付费 AI 会员也能直接使用**；如果已有 `Antigravity`、`Claude Code`、`Codex`、`OpenCode`、独立 API 或离线 `Ollama CLI`，同样可一键接管。
 2. **安装打开**：
-   - **macOS**：下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest)，打开银色 **Tedcub** 安装盘，将 **Tedcub** 拖入 **Applications** 并启动（右上角可一键切换 **EN / 中文**）。
-   - **Windows 10/11**：克隆仓库后执行 `npm install` 与 `npm run desktop:windows`，即可编译并启动轻量原生 WebView2 桌面端（`dist\windows\Tedcub.exe`，无需安装 Visual Studio / .NET SDK，无 Electron 体积负担）。详见 [shells/windows/README.md](./shells/windows/README.md)。
+   - **macOS（Apple 芯片 & Intel）**：下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg)，打开银色 **Tedcub** 安装盘，将 **Tedcub** 拖入 **Applications** 并启动（右上角可一键切换 **EN / 中文**）。
+   - **Windows 10/11（64 位）**：下载 [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip) 解压后直接双击 **`Tedcub.exe`** 运行；或克隆仓库执行 `npm install && npm run desktop:windows`，使用系统自带 .NET `csc.exe` 与 WebView2 原地编译启动（零 Electron 膨胀）。详见 [shells/windows/README.md](./shells/windows/README.md)。
 3. **一键自动配置并启动**：点击欢迎页的 **「一键自动配置并启动」**，Tedcub 会实时输出终端进度并自动完成：
    - 扫描本机已登录的外接 CLI（`agy` / `claude` / `codex` / `opencode`）免密钥直连；
    - 串联内置 **9Router → ZenGate** 双路免费在线聚合保底链，保证零花费也能稳定开聊；
@@ -261,8 +264,9 @@ npm run package:windows:zip
 
 ---
 
-## 相关生态与开源协议
+## 相关生态、贡献者与开源协议
 
 - **底层协议仓库**：[**SOP.md**](https://github.com/hooosberg/SOP.md) — 为 Tedcub 提供工作流契约、时间衰减避坑路由（`trails.log`）与断点续跑规范的底层开源协议。
+- **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431) 贡献的原生 Windows 10/11 WebView2 桌面端壳层与跨平台适配（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）。
 - **开源协议**：本项目采用 [MIT 协议](./LICENSE) 开源。
 - **鸣谢清单**：完整第三方开源组件与许可证请查阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)（包含 Pi Agent Core、SOP.md、DiceBear Pixel Art 像素头像、Hono、React、Radix UI、Tailwind CSS、Lucide 等）。

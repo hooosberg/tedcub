@@ -166,6 +166,8 @@ const ZH_CN = {
     "支持外部代理（CLI）、网关与自定义 OpenAI 兼容模型接口；采用六层模块化与插件化架构，核心能力透明可查、按需扩展。",
   "about.principle.safety":
     "你的对话内容与本地文件绝不用于平台模型训练。涉及高风险文件改动、命令执行或外部操作的工具调用，均受本地授权闸门管控，未经你确认绝不静默执行。",
+  "about.section.contributors": "致谢贡献者",
+  "about.contributors.intro": "感谢每一位向 Tedcub 开源仓库提交代码、跨平台适配与改进建议的贡献者：",
   "about.section.links": "链接与许可",
   "about.link.website": "官方网站",
   "about.link.privacy": "隐私政策",
@@ -413,6 +415,8 @@ const EN: Record<I18nKey, string> = {
     "Supports external CLI agents, gateways, and OpenAI-compatible APIs on a layered, plugin-driven architecture with transparent execution traces.",
   "about.principle.safety":
     "Your conversations and local files are never used to train platform models. High-risk file edits or commands are guarded by the local authorization gate and never run silently.",
+  "about.section.contributors": "Contributors",
+  "about.contributors.intro": "Grateful thanks to everyone who contributed code, cross-platform shells, and improvements to Tedcub:",
   "about.section.links": "Links & Licenses",
   "about.link.website": "Official Website",
   "about.link.privacy": "Privacy Policy",

@@ -16,8 +16,8 @@ Write-Host "[tedcub-win] Root: $RootDir"
 
 # 1. Read version & build from package.json
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.15" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "017" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.18" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "020" }
 Write-Host "[tedcub-win] Version: v$AppVersion ($AppBuild)"
 
 # 2. Build Web UI & Precompiled Server Bundle
@@ -57,8 +57,11 @@ if (-not (Test-Path $CoreDll) -or -not (Test-Path $WinFormsDll) -or -not (Test-P
   throw "WebView2 binaries missing after NuGet extraction in $DepsDir"
 }
 
-# 4. Generate Tedcub.ico from docs/assets/tedcub-icon.png using .NET System.Drawing
+# 4. Generate Tedcub.ico from docs/assets/tedcub-icon.png (or docs/oss-assets/tedcub-icon.png) using .NET System.Drawing
 $PngIcon = Join-Path $RootDir "docs\assets\tedcub-icon.png"
+if (-not (Test-Path $PngIcon)) {
+  $PngIcon = Join-Path $RootDir "docs\oss-assets\tedcub-icon.png"
+}
 $IcoPath = Join-Path $ShellDir "Tedcub.ico"
 if ((Test-Path $PngIcon) -and -not (Test-Path $IcoPath)) {
   Write-Host "[tedcub-win] Generating Tedcub.ico..."

@@ -1,0 +1,94 @@
+name: Build & Attach Windows Portable ZIP
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and attach Tedcub-Windows-x64.zip (e.g. v0.1.18)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    shell: pwsh
+    steps:
+      - name: Resolve target ref
+        id: target
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag) -and "${{ github.ref }}".StartsWith("refs/tags/")) {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          if (-not [string]::IsNullOrWhiteSpace($tag)) {
+            "ref=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            "ref=${{ github.sha }}" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.ref }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Typecheck & CLI sanity checks
+        run: |
+          npm run typecheck
+          npm run test:clis
+
+      - name: Package Windows native WebView2 portable zip
+        run: npm run package:windows:zip
+
+      - name: Compute SHA-256 & verify zip contents
+        run: |
+          $zip = "dist/windows/Tedcub-Windows-x64.zip"
+          if (-not (Test-Path $zip)) { throw "Missing $zip" }
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $zip).Length
+          Write-Host "Built $zip ($size bytes, sha256=$sha)"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tedcub-Windows-x64
+          path: dist/windows/Tedcub-Windows-x64.zip
+          if-no-files-found: error
+
+      - name: Attach Tedcub-Windows-x64.zip to GitHub Release
+        if: steps.target.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.target.outputs.tag }}"
+          $zip = "dist/windows/Tedcub-Windows-x64.zip"
+          $attached = $false
+          for ($i = 1; $i -le 6; $i++) {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) {
+              gh release upload $tag $zip --clobber
+              if ($LASTEXITCODE -eq 0) {
+                $attached = $true
+                break
+              }
+            }
+            Write-Host "Waiting for release $tag (attempt $i/6)..."
+            Start-Sleep -Seconds 10
+          }
+          if (-not $attached) {
+            throw "Release $tag not found or upload failed after retries"
+          }
