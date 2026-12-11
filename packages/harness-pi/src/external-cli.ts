@@ -11,7 +11,12 @@ import {
   type RawAgyToolCallEvent,
 } from "./gemini-cli.js";
 import { extractRawPathsFromToolInput } from "./agy-acp-client.js";
-import { killProcessTree, probeProcessTreeActivity, processGuard } from "./process-guard.js";
+import {
+  killProcessTree,
+  needsWindowsShell,
+  probeProcessTreeActivity,
+  processGuard,
+} from "./process-guard.js";
 
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
 
@@ -101,7 +106,9 @@ export async function probeExternalCliHealth(
       resolvedPath,
       ["--version"],
       {
-        timeout: 2500,
+        timeout: 4000,
+        shell: needsWindowsShell(resolvedPath),
+        windowsHide: true,
         env: { ...process.env, NO_COLOR: "1" },
       },
       (err, stdout, stderr) => {
@@ -163,9 +170,36 @@ const SESSION_PREFIX_MAP: Record<GenericExternalCliProvider, string> = {
   "opencode-cli": "opencode:",
 };
 
+function isWindowsExecutableFile(fullPath: string): boolean {
+  try {
+    const st = fs.statSync(fullPath);
+    if (!st.isFile()) return false;
+    return /\.(?:exe|cmd|bat|com)$/i.test(fullPath);
+  } catch {
+    return false;
+  }
+}
+
 export function findExecutableInPath(binName: string, extraDirs: string[] = []): string | null {
   if (!binName) return null;
+  const isWin = process.platform === "win32";
+  const winExts = isWin
+    ? (process.env.PATHEXT || ".EXE;.CMD;.BAT;.COM")
+        .split(";")
+        .map((e) => e.trim().toLowerCase())
+        .filter((e) => e === ".exe" || e === ".cmd" || e === ".bat" || e === ".com")
+    : [];
+  const orderedWinExts = winExts.length > 0 ? winExts : [".exe", ".cmd", ".bat", ".com"];
+
   if (binName.includes("/") || binName.includes("\\")) {
+    if (isWin) {
+      if (isWindowsExecutableFile(binName)) return binName;
+      for (const ext of orderedWinExts) {
+        const candidate = `${binName}${ext}`;
+        if (isWindowsExecutableFile(candidate)) return candidate;
+      }
+      return null;
+    }
     try {
       fs.accessSync(binName, fs.constants.X_OK);
       return binName;
@@ -173,21 +207,48 @@ export function findExecutableInPath(binName: string, extraDirs: string[] = []):
       return null;
     }
   }
+
   const home = os.homedir();
+  const winExtraDirs = isWin
+    ? [
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "agy", "bin") : "",
+        process.env.APPDATA ? path.join(process.env.APPDATA, "npm") : "",
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Programs", "Ollama") : "",
+        process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, "Microsoft", "WinGet", "Links") : "",
+        path.join(home, "scoop", "shims"),
+        path.join(home, ".cargo", "bin"),
+      ].filter(Boolean)
+    : ["/opt/homebrew/bin", "/usr/local/bin"];
+
   const pathDirs = [
     ...(process.env.PATH || "").split(path.delimiter).filter(Boolean),
     path.join(home, ".local", "bin"),
     path.join(home, ".opencode", "bin"),
     path.join(home, ".npm-global", "bin"),
     path.join(home, ".bun", "bin"),
-    "/opt/homebrew/bin",
-    "/usr/local/bin",
+    ...winExtraDirs,
     ...extraDirs,
   ];
   const seen = new Set<string>();
+  const hasExplicitWinExt = isWin && /\.(?:exe|cmd|bat|com)$/i.test(binName);
   for (const dir of pathDirs) {
-    if (!dir || seen.has(dir)) continue;
-    seen.add(dir);
+    if (!dir) continue;
+    const key = isWin ? dir.toLowerCase() : dir;
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    if (isWin) {
+      const candidates = hasExplicitWinExt
+        ? [path.join(dir, binName)]
+        : orderedWinExts.map((ext) => path.join(dir, `${binName}${ext}`));
+      for (const full of candidates) {
+        if (isWindowsExecutableFile(full)) {
+          return full;
+        }
+      }
+      continue;
+    }
+
     const full = path.join(dir, binName);
     try {
       const st = fs.statSync(full);
@@ -226,6 +287,20 @@ export function resolveExternalCliBinary(
     return findExecutableInPath("9router");
   }
   if (provider === "ollama") {
+    if (process.platform === "win32") {
+      const winCandidates = [
+        process.env.LOCALAPPDATA
+          ? path.join(process.env.LOCALAPPDATA, "Programs", "Ollama", "ollama.exe")
+          : "",
+        process.env.ProgramFiles
+          ? path.join(process.env.ProgramFiles, "Ollama", "ollama.exe")
+          : "",
+      ].filter(Boolean);
+      for (const cliPath of winCandidates) {
+        if (isWindowsExecutableFile(cliPath)) return cliPath;
+      }
+      return findExecutableInPath("ollama");
+    }
     for (const cliPath of [
       "/opt/homebrew/bin/ollama",
       "/opt/homebrew/opt/ollama/bin/ollama",
@@ -256,7 +331,11 @@ export function resolveExternalCliBinary(
   if (provider === "zengate") {
     const found = findExecutableInPath("zen-gate") || findExecutableInPath("zengate");
     if (found) return found;
-    const homeBin = path.join(os.homedir(), "bin", "zen-gate");
+    const homeBin = path.join(
+      os.homedir(),
+      "bin",
+      process.platform === "win32" ? "zen-gate.exe" : "zen-gate",
+    );
     try {
       if (fs.existsSync(homeBin)) {
         fs.accessSync(homeBin, fs.constants.X_OK);
@@ -759,6 +838,8 @@ export async function runExternalCliTurn(
       cwd,
       stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32",
+      shell: needsWindowsShell(binary),
+      windowsHide: true,
       env: {
         ...process.env,
         NO_COLOR: "1",

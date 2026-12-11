@@ -3,6 +3,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { ZENGATE_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
+import { findExecutableInPath } from "./external-cli.js";
+import { needsWindowsShell } from "./process-guard.js";
 import {
   isManagedServiceRunning,
   recordManagedServicePid,
@@ -33,10 +35,14 @@ export interface ZenGateRuntimeInfo {
 }
 
 function getZenHome(): string {
-  return (
-    process.env.ZEN_GATE_HOME ||
-    path.join(os.homedir(), "Library", "Application Support", "zen-gate")
-  );
+  if (process.env.ZEN_GATE_HOME) return process.env.ZEN_GATE_HOME;
+  if (process.platform === "win32") {
+    return path.join(
+      process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
+      "zen-gate",
+    );
+  }
+  return path.join(os.homedir(), "Library", "Application Support", "zen-gate");
 }
 
 function readZenConfig(): { port: number; mainKey: string; exists: boolean } {
@@ -60,7 +66,13 @@ function findZenBinary(): string | null {
   if (process.env.ZEN_GATE_BIN && fs.existsSync(process.env.ZEN_GATE_BIN)) {
     return process.env.ZEN_GATE_BIN;
   }
-  const homeBin = path.join(os.homedir(), "bin", "zen-gate");
+  const found = findExecutableInPath("zen-gate") || findExecutableInPath("zengate");
+  if (found) return found;
+  const homeBin = path.join(
+    os.homedir(),
+    "bin",
+    process.platform === "win32" ? "zen-gate.exe" : "zen-gate",
+  );
   if (fs.existsSync(homeBin)) return homeBin;
   return null;
 }
@@ -89,6 +101,8 @@ export async function ensureZenGateRunning(options?: {
       const logFd = fs.openSync(path.join(zenHome, "headless.out.log"), "a");
       const child = spawn(bin, ["-no-tray"], {
         detached: true,
+        shell: needsWindowsShell(bin),
+        windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
       if (child.pid) {

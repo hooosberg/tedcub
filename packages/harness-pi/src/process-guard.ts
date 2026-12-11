@@ -1,6 +1,16 @@
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
+
+/**
+ * Returns true when a command/binary on Windows must be launched via `cmd.exe`
+ * (`shell: true`) — required on Node.js 20.12+/22+/24+ for `.cmd`/`.bat` shims
+ * to avoid `EINVAL`.
+ */
+export function needsWindowsShell(binPath: string): boolean {
+  if (process.platform !== "win32") return false;
+  return /\.(?:cmd|bat)$/i.test(binPath.trim());
+}
 
 export type TrackedExecutionKind = "acp-daemon" | "acp-turn" | "cli-child" | "pi-turn";
 
@@ -95,8 +105,23 @@ export function isPidAlive(pid: number): boolean {
  */
 function signalProcessTree(pid: number, signal: NodeJS.Signals, useProcessGroup: boolean): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (process.platform === "win32") {
+    const force = signal === "SIGKILL";
+    try {
+      const args = force ? ["/PID", String(pid), "/T", "/F"] : ["/PID", String(pid), "/T"];
+      execFile("taskkill", args, { windowsHide: true, timeout: 5_000 }, () => {});
+      return true;
+    } catch {
+      try {
+        process.kill(pid, signal);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+  }
   let sent = false;
-  if (useProcessGroup && process.platform !== "win32") {
+  if (useProcessGroup) {
     try {
       process.kill(-pid, signal);
       sent = true;
@@ -154,6 +179,18 @@ export function killProcessTree(
  */
 export function killProcessTreeSync(pid: number | undefined, detached = true): void {
   if (!pid || !Number.isInteger(pid) || pid <= 0) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        timeout: 3_000,
+        stdio: "ignore",
+      });
+      return;
+    } catch {
+      // Fallback below
+    }
+  }
   const useProcessGroup = detached && process.platform !== "win32";
   signalProcessTree(pid, "SIGTERM", useProcessGroup);
   signalProcessTree(pid, "SIGKILL", useProcessGroup);

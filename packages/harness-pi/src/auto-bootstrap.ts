@@ -3,6 +3,7 @@ import type { ExternalCliPluginId, ProviderPluginId } from "@chat-sop/provider-p
 import { findExecutableInPath, probeExternalCliHealth } from "./external-cli.js";
 import { ensureNineRouterRunning, type NineRouterRuntimeInfo } from "./ninerouter.js";
 import { ensureOllamaRunning, type OllamaRuntimeInfo } from "./ollama.js";
+import { killProcessTree, needsWindowsShell } from "./process-guard.js";
 import { ensureZenGateRunning, type ZenGateRuntimeInfo } from "./zengate.js";
 
 export type BootstrapNodeId = "cli" | "ninerouter" | "zengate" | "ollama";
@@ -90,6 +91,8 @@ async function runStreamingCliInstall(options: {
     const child = spawn(bin, args, {
       env: { ...process.env, NO_COLOR: "1", CI: "1", ...(extraEnv || {}) },
       stdio: ["ignore", "pipe", "pipe"],
+      shell: needsWindowsShell(bin),
+      windowsHide: true,
     });
 
     let finished = false;
@@ -105,20 +108,28 @@ async function runStreamingCliInstall(options: {
     };
 
     const onAbort = () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
+      if (child.pid) {
+        void killProcessTree(child.pid, { graceMs: 300, detached: false });
+      } else {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
       }
       finish({ ok: false, error: "aborted" });
     };
     signal?.addEventListener("abort", onAbort, { once: true });
 
     const timer = setTimeout(() => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
+      if (child.pid) {
+        void killProcessTree(child.pid, { graceMs: 300, detached: false });
+      } else {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
       }
       finish({ ok: false, error: `install timeout (${Math.round(timeoutMs / 1000)}s)` });
     }, timeoutMs);
@@ -251,7 +262,13 @@ export async function executeAutoBootstrapProbe(
     isZh ? "扫描本机已有 AI CLI 工具（Antigravity / Claude / Codex / OpenCode）…" : "Scanning local AI CLIs…",
   );
   node("cli", "checking", isZh ? "探测本机 CLI 中…" : "Probing local CLIs…");
-  log("cmd", "SCAN", "$ which agy claude codex opencode && --version");
+  log(
+    "cmd",
+    "SCAN",
+    process.platform === "win32"
+      ? "> where agy claude codex opencode && --version"
+      : "$ which agy claude codex opencode && --version",
+  );
 
   const cliProbes = await Promise.all(
     CLI_SCAN_ORDER.map(async (item) => ({

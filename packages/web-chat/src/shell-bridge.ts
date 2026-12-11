@@ -335,8 +335,10 @@ export const shellBridge: DesktopShellBridge = {
 
 export function isMacOsFramelessShell(): boolean {
   if (typeof window === "undefined") return false;
+  const shellTag = document.documentElement.dataset.tedcubShell;
+  if (shellTag === "windows" || shellTag === "linux") return false;
   return (
-    document.documentElement.dataset.tedcubShell === "macos" ||
+    shellTag === "macos" ||
     Boolean(window.TedcubNativeShell?.startWindowDrag)
   );
 }

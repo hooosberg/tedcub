@@ -1949,18 +1949,26 @@ export default function App() {
     }
   }, [activeRail, draftMode, activeRoomId, clearUnreadRoomStatus]);
 
-  // Listen for native macOS menu shortcut (Cmd+,) event to open unified Settings Window
+  // Listen for native menu shortcut (Cmd+, / Ctrl+,) event to open unified Settings Window
   useEffect(() => {
     const onOpenSettings = (ev: Event) => {
       const requestedTab = (ev as CustomEvent<{ tab?: SettingsTabId }>).detail?.tab;
       openSettingsWindow(requestedTab || "general");
     };
     const onOpenAuth = () => openSettingsWindow("diag");
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key === ",") {
+        ev.preventDefault();
+        openSettingsWindow("general");
+      }
+    };
     window.addEventListener("tedcub:open-settings", onOpenSettings);
     window.addEventListener("tedcub:open-auth-settings", onOpenAuth);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("tedcub:open-settings", onOpenSettings);
       window.removeEventListener("tedcub:open-auth-settings", onOpenAuth);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [openSettingsWindow]);
 

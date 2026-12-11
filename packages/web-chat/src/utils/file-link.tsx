@@ -28,8 +28,8 @@ export function getFileExt(rawPath: string): string {
       // fall through to standard path check
     }
   }
-  const clean = trimmed.split(/[?#]/)[0].replace(/\/+$/, "");
-  const base = clean.split("/").pop() || "";
+  const clean = trimmed.split(/[?#]/)[0].replace(/[\\/]+$/, "");
+  const base = clean.split(/[\\/]/).pop() || "";
   const idx = base.lastIndexOf(".");
   if (idx <= 0 || idx === base.length - 1) return "";
   return base.slice(idx).toLowerCase();
@@ -54,11 +54,11 @@ export function resolveRelativeLocalPath(rawUrl: string, baseDir?: string): stri
   ) {
     return trimmed;
   }
-  const cleanBase = baseDir.replace(/\/+$/, "");
+  const cleanBase = baseDir.replace(/\\/g, "/").replace(/\/+$/, "");
   if (!cleanBase) return trimmed;
 
   const suffixMatch = /^([^?#]+)([?#].*)?$/.exec(trimmed);
-  const relPart = suffixMatch ? suffixMatch[1] : trimmed;
+  const relPart = (suffixMatch ? suffixMatch[1] : trimmed).replace(/\\/g, "/");
   const suffix = suffixMatch?.[2] || "";
 
   const baseSegments = cleanBase.split("/").filter(Boolean);
@@ -66,7 +66,9 @@ export function resolveRelativeLocalPath(rawUrl: string, baseDir?: string): stri
   for (const seg of relPart.split("/")) {
     if (!seg || seg === ".") continue;
     if (seg === "..") {
-      if (baseSegments.length > 0) baseSegments.pop();
+      if (baseSegments.length > 1 || (baseSegments.length === 1 && !/^[a-zA-Z]:$/.test(baseSegments[0]))) {
+        baseSegments.pop();
+      }
     } else {
       baseSegments.push(seg);
     }
@@ -116,19 +118,20 @@ export function getCleanFileName(rawPath: string, preferredLabel?: string): stri
       !trimmed.startsWith("/") &&
       !trimmed.startsWith("~/") &&
       !trimmed.startsWith("file://") &&
-      !trimmed.includes("/")
+      !trimmed.includes("/") &&
+      !trimmed.includes("\\")
     ) {
       return trimmed;
     }
     if (trimmed) {
       const normLabel = normalizeArtifactPath(trimmed);
-      const base = normLabel.split(/[?#]/)[0].replace(/\/+$/, "").split("/").pop();
+      const base = normLabel.split(/[?#]/)[0].replace(/[\\/]+$/, "").split(/[\\/]/).pop();
       if (base) return base;
     }
   }
   const norm = normalizeArtifactPath(rawPath);
-  const clean = norm.split(/[?#]/)[0].replace(/\/+$/, "");
-  const base = clean.split("/").pop() || clean;
+  const clean = norm.split(/[?#]/)[0].replace(/[\\/]+$/, "");
+  const base = clean.split(/[\\/]/).pop() || clean;
   // Strip timestamp prefix on internal /api/uploads/<ts>_<rand>_<filename> if present
   if (rawPath.includes("/api/uploads/")) {
     const stripped = base.replace(/^\d{10,}_[a-z0-9]{4,}_/i, "");

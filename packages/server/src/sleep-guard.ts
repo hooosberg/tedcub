@@ -63,7 +63,7 @@ export class SleepGuard {
   }
 
   get isSupported(): boolean {
-    return this.platform === "darwin";
+    return this.platform === "darwin" || this.platform === "win32";
   }
 
   computeActiveRoomIds(): string[] {
@@ -200,12 +200,33 @@ export class SleepGuard {
   private startChild(): void {
     const args = ["-i", "-w", String(this.parentPid)];
     try {
-      const handle: SleepGuardProcessHandle = this.deps.spawnCaffeinate
-        ? this.deps.spawnCaffeinate(args)
-        : (spawn("caffeinate", args, {
+      let handle: SleepGuardProcessHandle;
+      if (this.deps.spawnCaffeinate) {
+        handle = this.deps.spawnCaffeinate(args);
+      } else if (this.platform === "win32") {
+        // Lightweight hidden PowerShell helper calling Win32 SetThreadExecutionState
+        // (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) while parentPid remains alive.
+        const psScript = [
+          "$sig='[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);';",
+          "$t=Add-Type -MemberDefinition $sig -Name 'WinSleepGuard' -Namespace 'Tedcub' -PassThru;",
+          "$t::SetThreadExecutionState(0x80000001) | Out-Null;",
+          `while ($true) { try { Get-Process -Id ${this.parentPid} -ErrorAction Stop | Out-Null } catch { break }; Start-Sleep -Seconds 2 }`,
+        ].join(" ");
+        handle = spawn(
+          "powershell.exe",
+          ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript],
+          {
             stdio: "ignore",
             detached: false,
-          }) as ChildProcess);
+            windowsHide: true,
+          },
+        ) as ChildProcess;
+      } else {
+        handle = spawn("caffeinate", args, {
+          stdio: "ignore",
+          detached: false,
+        }) as ChildProcess;
+      }
 
       this.child = handle;
       handle.on("exit", () => {
@@ -218,13 +239,13 @@ export class SleepGuard {
           this.child = null;
         }
         this.deps.logger?.warn?.(
-          `[SleepGuard] caffeinate error: ${err instanceof Error ? err.message : String(err)}`,
+          `[SleepGuard] sleep-guard helper error: ${err instanceof Error ? err.message : String(err)}`,
         );
       });
     } catch (err) {
       this.child = null;
       this.deps.logger?.warn?.(
-        `[SleepGuard] failed to spawn caffeinate: ${err instanceof Error ? err.message : String(err)}`,
+        `[SleepGuard] failed to spawn sleep-guard helper: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }
