@@ -49,7 +49,7 @@ const TEDCUB_ISOLATED_GEMINI_MD = [
   "# Tedcub Runtime Language, Tool-Routing & SOP Memory Policy",
   "- Language & Persona: Always match the user's language (English for English, Simplified Chinese for Chinese, etc.) and follow Tedcub's turn-level partner persona. Never let background SOP notes override the user's language unless explicitly requested.",
   "- Zero-Blind-Scan Path Discipline: Check the injected SOP hub `mounts` absolute paths, `hot-context` working focus, and `tedcub-memory` MCP tools FIRST before running broad disk `find`/`ls` scans. Always pass **absolute paths** to file read/write/edit tools.",
-  "- Exact MCP Invocation Discipline: Every `tedcub-memory` tool (`tedcub_get_hot_context`, `tedcub_query_chat_dataset`, `tedcub_search_chat_history`, `tedcub_register_asset`, `tedcub_append_trail`, `tedcub_sop_backprop`, `tedcub_update_sop_state`, `tedcub_schedule`) MUST be invoked via `call_mcp_tool` with `ServerName: \"tedcub-memory\"` and `ToolName: \"...\"` — NEVER call them as bare top-level tool names. For `agentlimb` browser automation: there is NO `click`, `type`, `scroll`, or `screenshot` tool — ALWAYS use `computer` (with `action` + `ref`/`selector`/`coordinate`), `form_input`, or `browser_batch`, and ALWAYS call `tabs_context` with NO browser filter first to inspect connected authorized browsers instead of guessing old browser names. If `edit_file` fails to match twice on the same file, re-read the target lines before editing again.",
+  "- Exact MCP Invocation Discipline: Every `tedcub-memory` tool (`tedcub_get_hot_context`, `tedcub_query_chat_dataset`, `tedcub_search_chat_history`, `tedcub_register_asset`, `tedcub_append_trail`, `tedcub_sop_backprop`, `tedcub_update_sop_state`, `tedcub_schedule`) MUST be invoked via `call_mcp_tool` with `ServerName: \"tedcub-memory\"` and `ToolName: \"...\"` — NEVER call them as bare top-level tool names. For `agentlimb` browser automation: there is NO `click`, `type`, `scroll`, or `screenshot` tool — ALWAYS use `computer` (with `action` + `ref`/`selector`/`coordinate`, passing numeric `ref` like `109` rather than `\"ref=109\"`), `form_input`, or `browser_batch`, and ALWAYS call `tabs_context` with NO browser filter first to inspect connected authorized browsers instead of guessing old browser names. If `edit_file` fails to match twice on the same file, re-read the target lines before editing again.",
   "- Trails [x] Skip-Not-Abort Discipline: A `[x]` entry in `trails.log` is a per-item guardrail telling you NOT to touch that specific forbidden platform/target automatically (and often gives a workaround in its note). If one subtask hits a `[x]` guardrail or a single tool call is denied, simply **skip that item or apply the documented workaround** and continue finishing all remaining tasks — NEVER abort the whole mission.",
   "- Complete Tool Loops: When navigating or opening any web page, complete the read/inspect step (`read_page` / extract content) before answering; never stop after only opening a tab.",
   "- Native Collaboration Hygiene: Inside Tedcub chats, never spawn rogue hidden `define_subagent` loops; collaborate cleanly within Tedcub's own conversation and squad flow.",
@@ -345,20 +345,73 @@ function extractLatestLine(text: string, maxLen = 120): string | undefined {
   return last.length > maxLen ? `${last.slice(0, maxLen)}…` : last;
 }
 
-function extractToolOutputPreview(update: Record<string, any>): string | undefined {
-  const raw = update.rawOutput ?? update.output;
-  if (typeof raw === "string" && raw.trim()) {
-    const clean = raw.replace(/\r\n/g, "\n").trim();
-    return clean.length > 420 ? `${clean.slice(0, 420)}\n…` : clean;
+function extractToolPreviewText(value: unknown, depth = 0): string | undefined {
+  if (depth > 4 || value == null) return undefined;
+  if (typeof value === "string") {
+    const clean = value.replace(/\r\n/g, "\n").trim();
+    return clean || undefined;
   }
-  if (Array.isArray(update.content)) {
-    const joined = update.content
-      .map((item: any) => item?.content?.text || item?.text || "")
-      .filter(Boolean)
-      .join("\n")
-      .trim();
-    if (joined) {
-      return joined.length > 420 ? `${joined.slice(0, 420)}\n…` : joined;
+  if (typeof value === "number" || typeof value === "boolean") {
+    return String(value);
+  }
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => {
+        if (item && typeof item === "object") {
+          const obj = item as Record<string, unknown>;
+          return (
+            extractToolPreviewText(obj.content, depth + 1) ||
+            extractToolPreviewText(obj.text, depth + 1) ||
+            extractToolPreviewText(obj.error, depth + 1) ||
+            extractToolPreviewText(obj.message, depth + 1) ||
+            extractToolPreviewText(item, depth + 1)
+          );
+        }
+        return extractToolPreviewText(item, depth + 1);
+      })
+      .filter((s): s is string => Boolean(s));
+    const joined = parts.join("\n").trim();
+    return joined || undefined;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const preferred =
+      extractToolPreviewText(obj.error, depth + 1) ||
+      extractToolPreviewText(obj.message, depth + 1) ||
+      extractToolPreviewText(obj.reason, depth + 1) ||
+      extractToolPreviewText(obj.text, depth + 1) ||
+      extractToolPreviewText(obj.content, depth + 1) ||
+      extractToolPreviewText(obj.output, depth + 1) ||
+      extractToolPreviewText(obj.result, depth + 1);
+    if (preferred) return preferred;
+    try {
+      const keys = Object.keys(obj);
+      if (keys.length === 0) return undefined;
+      const serialized = JSON.stringify(obj);
+      return serialized && serialized !== "{}" ? serialized : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+export function extractToolOutputPreview(update: Record<string, any>): string | undefined {
+  const candidates = [
+    update.rawOutput,
+    update.output,
+    update.error,
+    update.content,
+    update.result,
+    update._meta?.error,
+    update.statusMessage,
+    update.message,
+    update.reason,
+  ];
+  for (const candidate of candidates) {
+    const text = extractToolPreviewText(candidate);
+    if (text) {
+      return text.length > 420 ? `${text.slice(0, 420)}\n…` : text;
     }
   }
   return undefined;
@@ -1617,8 +1670,11 @@ export async function runAgyAcpTurn(
           activeToolSteps.delete(stepId);
           touchActivity();
           const started = stepStartTimes.get(stepId);
-          const outputPreview = extractToolOutputPreview(u);
-          const rawErr = rawStatus === "failed" || rawStatus === "error";
+          const outputPreview = extractToolOutputPreview(u) ?? stepsMap.get(stepId)?.outputPreview;
+          const structuredErr =
+            (u.rawOutput && typeof u.rawOutput === "object" && u.rawOutput.isError === true) ||
+            (u.output && typeof u.output === "object" && u.output.isError === true);
+          const rawErr = rawStatus === "failed" || rawStatus === "error" || Boolean(structuredErr);
           const isErr = rawErr && !isBenignToolProbeMiss(toolName, outputPreview);
           upsertStep({
             id: stepId,

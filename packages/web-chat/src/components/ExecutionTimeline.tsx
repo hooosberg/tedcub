@@ -163,10 +163,13 @@ function buildWaterfallLines(steps: ExecutionStep[], language: AppLanguage): Wat
         tone: step.state === "blocked" ? "warn" : step.state === "error" ? "error" : "normal",
       });
       if (step.outputPreview && step.state !== "active") {
-        const previewFirstLine = step.outputPreview
+        const previewLines = step.outputPreview
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .find((l) => l && !/^Command exited/i.test(l) && !/^Command output:?$/i.test(l));
+          .filter(Boolean);
+        const previewFirstLine =
+          previewLines.find((l) => !/^Command exited/i.test(l) && !/^Command output:?$/i.test(l)) ||
+          previewLines[0];
         if (previewFirstLine) {
           lines.push({
             key: `${step.id}_tool_out`,
@@ -358,8 +361,11 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
     );
   }, [steps, latestThinkingStep, pacedThoughtText, renderWaterfall]);
 
-  const { language } = useAppPreferences();
+  const { language, fontScale } = useAppPreferences();
   const isEn = language === "en";
+  const maxWaterfallHeightPx = Math.round(MAX_WATERFALL_HEIGHT_PX * fontScale);
+  const maxWaterfallHeightPxRef = useRef(maxWaterfallHeightPx);
+  maxWaterfallHeightPxRef.current = maxWaterfallHeightPx;
   const waterfallLines = useMemo(
     () => buildWaterfallLines(displaySteps, language),
     [displaySteps, language],
@@ -402,11 +408,12 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
 
       const contentH = trackEl.scrollHeight;
       const isWanting = wantWaterfallRef.current;
-      const targetHeight = isWanting ? Math.min(contentH, MAX_WATERFALL_HEIGHT_PX) : 0;
+      const maxH = maxWaterfallHeightPxRef.current;
+      const targetHeight = isWanting ? Math.min(contentH, maxH) : 0;
       if (isWanting && targetHeight > 0) {
         state.peakOpenHeight = Math.max(24, targetHeight);
       }
-      const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+      const targetOffset = Math.max(0, contentH - maxH);
 
       const heightLambda = isWanting ? 15 : 18;
       const offsetLambda = 11;
@@ -448,8 +455,9 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
         }
         const contentH = trackEl.scrollHeight;
         const isWanting = wantWaterfallRef.current;
-        const targetHeight = isWanting ? Math.min(contentH, MAX_WATERFALL_HEIGHT_PX) : 0;
-        const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+        const maxH = maxWaterfallHeightPxRef.current;
+        const targetHeight = isWanting ? Math.min(contentH, maxH) : 0;
+        const targetOffset = Math.max(0, contentH - maxH);
         state.height = targetHeight;
         state.offset = targetOffset;
         state.lastTs = null;
@@ -472,8 +480,9 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
     // snap immediately to its current height/offset on mount instead of animating up from 0px.
     if (wantWaterfallRef.current && animStateRef.current.height === 0 && trackEl.scrollHeight > 30) {
       const contentH = trackEl.scrollHeight;
-      const targetHeight = Math.min(contentH, MAX_WATERFALL_HEIGHT_PX);
-      const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+      const maxH = maxWaterfallHeightPxRef.current;
+      const targetHeight = Math.min(contentH, maxH);
+      const targetOffset = Math.max(0, contentH - maxH);
       animStateRef.current.height = targetHeight;
       animStateRef.current.offset = targetOffset;
       animStateRef.current.peakOpenHeight = Math.max(24, targetHeight);
@@ -512,7 +521,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
     if (renderWaterfall) {
       ensureLoopRef.current?.();
     }
-  }, [renderWaterfall, wantWaterfall, waterfallLinesCount]);
+  }, [renderWaterfall, wantWaterfall, waterfallLinesCount, maxWaterfallHeightPx]);
 
   const phase = useMemo(
     () =>

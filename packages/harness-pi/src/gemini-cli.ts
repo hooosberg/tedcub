@@ -365,9 +365,39 @@ function formatToolDetail(toolName: string, toolInfo?: Record<string, any>): str
 }
 
 function truncatePreview(text: unknown, maxLen = 420): string | undefined {
-  if (typeof text !== "string") return undefined;
-  const clean = text.replace(/\r\n/g, "\n").trim();
-  if (!clean) return undefined;
+  if (text == null) return undefined;
+  let resolved: string | undefined;
+  if (typeof text === "string") {
+    resolved = text;
+  } else if (Array.isArray(text)) {
+    resolved = text
+      .map((item) =>
+        typeof item === "string"
+          ? item
+          : item && typeof item === "object"
+            ? String((item as any).text || (item as any).message || (item as any).error || "")
+            : "",
+      )
+      .filter(Boolean)
+      .join("\n");
+  } else if (typeof text === "object") {
+    const obj = text as Record<string, unknown>;
+    const candidate = obj.error ?? obj.message ?? obj.reason ?? obj.text ?? obj.output;
+    if (typeof candidate === "string" && candidate.trim()) {
+      resolved = candidate;
+    } else if (candidate && typeof candidate === "object" && typeof (candidate as any).message === "string") {
+      resolved = (candidate as any).message;
+    } else {
+      try {
+        resolved = JSON.stringify(obj);
+      } catch {
+        resolved = undefined;
+      }
+    }
+  }
+  if (!resolved) return undefined;
+  const clean = resolved.replace(/\r\n/g, "\n").trim();
+  if (!clean || clean === "{}") return undefined;
   return clean.length > maxLen ? `${clean.slice(0, maxLen)}\n…` : clean;
 }
 

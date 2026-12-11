@@ -115,7 +115,12 @@ import {
   IOS_SIMULATOR_TAB_ID,
   IosSimulatorTab,
 } from "./plugins/ios-simulator";
-import { useAppPreferences } from "./preferences";
+import {
+  DEFAULT_FONT_SCALE,
+  formatChatBodyFontPx,
+  formatFontScalePercent,
+  useAppPreferences,
+} from "./preferences";
 import { playNotificationSlotSound } from "./audio";
 import {
   buildRoomActivityStatusMap,
@@ -249,7 +254,14 @@ function writeStorage(key: string, val: string): void {
 }
 
 export default function App() {
-  const { resolvedTheme, language, sound } = useAppPreferences();
+  const {
+    resolvedTheme,
+    language,
+    sound,
+    stepFontScale,
+    resetFontScale,
+    t,
+  } = useAppPreferences();
   const soundPrefsRef = useRef(sound);
   soundPrefsRef.current = sound;
 
@@ -5773,18 +5785,71 @@ export default function App() {
     setRightPaneOpen(true);
   }, [rightPaneOpen, handleCollapseRightPane]);
 
-  // Global shortcuts: Cmd+\ or Cmd+Shift+\ toggles between Left Sidebar and Right Pane
+  // Global shortcuts: Cmd+\ or Cmd+Shift+\ toggles between Left Sidebar and Right Pane;
+  // Cmd/Ctrl + (= / + / - / 0) scales UI & chat typography cleanly without cluttering chat chrome.
   useEffect(() => {
+    const showFontScaleHud = (scale: number) => {
+      const pct = formatFontScalePercent(scale);
+      const px = formatChatBodyFontPx(scale);
+      toast(`${t("general.fontSize.shortcutHud")} ${pct}% · ${t("general.fontSize.bodyLabel")} ${px}px`, {
+        id: "tedcub-font-scale-hud",
+        duration: 1300,
+      });
+    };
+
+    const onFontScaleEvent = (ev: Event) => {
+      const action = (ev as CustomEvent<{ action?: "increase" | "decrease" | "reset" }>).detail?.action;
+      if (action === "increase") {
+        showFontScaleHud(stepFontScale(1));
+      } else if (action === "decrease") {
+        showFontScaleHud(stepFontScale(-1));
+      } else if (action === "reset") {
+        resetFontScale();
+        showFontScaleHud(DEFAULT_FONT_SCALE);
+      }
+    };
+
     const onLayoutKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
       if (e.key === "\\" && canToggleRightPane) {
         e.preventDefault();
         handleToggleArtifactDrawer();
+        return;
+      }
+      if (
+        e.key === "=" ||
+        e.key === "+" ||
+        e.code === "Equal" ||
+        e.code === "NumpadAdd"
+      ) {
+        e.preventDefault();
+        showFontScaleHud(stepFontScale(1));
+        return;
+      }
+      if (
+        e.key === "-" ||
+        e.key === "_" ||
+        e.code === "Minus" ||
+        e.code === "NumpadSubtract"
+      ) {
+        e.preventDefault();
+        showFontScaleHud(stepFontScale(-1));
+        return;
+      }
+      if (!e.shiftKey && (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0")) {
+        e.preventDefault();
+        resetFontScale();
+        showFontScaleHud(DEFAULT_FONT_SCALE);
       }
     };
+
+    window.addEventListener("tedcub:font-scale", onFontScaleEvent);
     window.addEventListener("keydown", onLayoutKeyDown);
-    return () => window.removeEventListener("keydown", onLayoutKeyDown);
-  }, [canToggleRightPane, handleToggleArtifactDrawer]);
+    return () => {
+      window.removeEventListener("tedcub:font-scale", onFontScaleEvent);
+      window.removeEventListener("keydown", onLayoutKeyDown);
+    };
+  }, [canToggleRightPane, handleToggleArtifactDrawer, stepFontScale, resetFontScale, t]);
 
   const handleLeftDividerResizeStart = useCallback(() => {
     dragStartWidthRef.current = effectiveLeftWidth;
@@ -7593,7 +7658,7 @@ export default function App() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
-      <Toaster position="top-right" richColors closeButton />
+      <Toaster theme={resolvedTheme} position="top-right" richColors closeButton />
     </>
   );
 }

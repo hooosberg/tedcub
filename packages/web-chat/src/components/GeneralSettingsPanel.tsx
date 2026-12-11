@@ -1,9 +1,31 @@
 import React, { useState } from "react";
-import { CalendarDays, Check, Globe, Monitor, Moon, Shield, ShieldAlert, ShieldCheck, Sun } from "lucide-react";
+import {
+  CalendarDays,
+  Check,
+  Globe,
+  Minus,
+  Monitor,
+  Moon,
+  Plus,
+  RotateCcw,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
+  Sun,
+  Type,
+} from "lucide-react";
 import type { PermissionProfilePreset } from "@chat-sop/harness-auth";
 import { api, type HealthInfo } from "../api";
 import type { AppLanguage } from "../i18n";
-import { useAppPreferences, type AppThemeMode } from "../preferences";
+import {
+  DEFAULT_FONT_SCALE,
+  MAX_FONT_SCALE,
+  MIN_FONT_SCALE,
+  formatChatBodyFontPx,
+  formatFontScalePercent,
+  useAppPreferences,
+  type AppThemeMode,
+} from "../preferences";
 import { formatBubbleTimestamp, formatDayDividerLabel } from "../utils/chat-time";
 import { SoundSettingsSection } from "./SoundSettingsSection";
 
@@ -44,8 +66,38 @@ export function GeneralSettingsPanel({
   health?: HealthInfo | null;
   onDefaultAuthUpdated?: () => void;
 }) {
-  const { theme, resolvedTheme, language, setTheme, setLanguage, t } = useAppPreferences();
+  const {
+    theme,
+    resolvedTheme,
+    language,
+    fontScale,
+    setTheme,
+    setLanguage,
+    setFontScale,
+    stepFontScale,
+    resetFontScale,
+    t,
+  } = useAppPreferences();
   const isZh = language === "zh-CN";
+  const fontPercent = formatFontScalePercent(fontScale);
+  const bodyFontPx = formatChatBodyFontPx(fontScale);
+  const isDefaultFontScale = Math.abs(fontScale - DEFAULT_FONT_SCALE) < 0.01;
+  const minFontPercent = Math.round(MIN_FONT_SCALE * 100);
+  const maxFontPercent = Math.round(MAX_FONT_SCALE * 100);
+  const sliderFillPercent = Math.max(
+    0,
+    Math.min(100, ((fontPercent - minFontPercent) / (maxFontPercent - minFontPercent)) * 100),
+  );
+  const sliderTrackColor =
+    resolvedTheme === "dark" ? "rgba(148, 163, 184, 0.24)" : "rgba(203, 213, 225, 0.9)";
+  const sliderFillColor = resolvedTheme === "dark" ? "#3b82f6" : "#0f172a";
+  const fontPresets: Array<{ scale: number; label: string }> = [
+    { scale: 0.9, label: t("general.fontSize.presetCompact") },
+    { scale: 1, label: t("general.fontSize.presetDefault") },
+    { scale: 1.15, label: t("general.fontSize.presetComfort") },
+    { scale: 1.3, label: t("general.fontSize.presetLarge") },
+    { scale: 1.45, label: t("general.fontSize.presetXLarge") },
+  ];
   const [savingDefaultAuth, setSavingDefaultAuth] = useState(false);
   const currentDefaultPreset: PermissionProfilePreset =
     health?.auth?.defaultPreset || health?.auth?.preset || "readonly";
@@ -254,6 +306,124 @@ export function GeneralSettingsPanel({
               </button>
             );
           })}
+        </div>
+      </section>
+
+      <div className="border-t border-slate-100" />
+
+      {/* Text Size Section */}
+      <section className="space-y-3">
+        <div className="flex items-start justify-between gap-2">
+          <div>
+            <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+              <Type className="h-4 w-4 text-slate-500" />
+              {t("general.fontSize.title")}
+            </h3>
+            <p className="mt-0.5 text-[11.5px] text-slate-500">
+              {t("general.fontSize.desc")}
+            </p>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+            {!isDefaultFontScale && (
+              <button
+                type="button"
+                onClick={resetFontScale}
+                title="⌘0 / Ctrl+0"
+                className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:border-slate-300 hover:text-slate-900"
+              >
+                <RotateCcw className="h-2.5 w-2.5" />
+                <span>{t("general.fontSize.reset")}</span>
+              </button>
+            )}
+            <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-slate-600">
+              {fontPercent}% · {t("general.fontSize.bodyLabel")} {bodyFontPx}px
+            </span>
+          </div>
+        </div>
+
+        <div className="space-y-3 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => stepFontScale(-1)}
+              disabled={fontScale <= MIN_FONT_SCALE + 0.001}
+              title={t("general.fontSize.decrease")}
+              aria-label={t("general.fontSize.decrease")}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200/90 bg-white text-slate-600 transition hover:border-slate-300 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Minus className="h-3.5 w-3.5" />
+            </button>
+
+            <div className="flex min-w-0 flex-1 items-center gap-2.5">
+              <span className="shrink-0 select-none text-[11px] font-semibold text-slate-400">
+                A
+              </span>
+              <input
+                type="range"
+                min={minFontPercent}
+                max={maxFontPercent}
+                step={5}
+                value={fontPercent}
+                aria-label={t("general.fontSize.title")}
+                onChange={(e) => setFontScale(Number(e.target.value) / 100)}
+                className="tedcub-sound-slider w-full"
+                style={{
+                  background: `linear-gradient(to right, ${sliderFillColor} 0%, ${sliderFillColor} ${sliderFillPercent}%, ${sliderTrackColor} ${sliderFillPercent}%, ${sliderTrackColor} 100%)`,
+                }}
+              />
+              <span className="shrink-0 select-none text-[15px] font-semibold text-slate-700">
+                A
+              </span>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => stepFontScale(1)}
+              disabled={fontScale >= MAX_FONT_SCALE - 0.001}
+              title={t("general.fontSize.increase")}
+              aria-label={t("general.fontSize.increase")}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-200/90 bg-white text-slate-600 transition hover:border-slate-300 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-5 gap-1.5">
+            {fontPresets.map((preset) => {
+              const active = Math.abs(fontScale - preset.scale) < 0.01;
+              return (
+                <button
+                  key={preset.scale}
+                  type="button"
+                  onClick={() => setFontScale(preset.scale)}
+                  className={`flex flex-col items-center justify-center rounded-lg border px-2 py-1.5 text-center transition ${
+                    active
+                      ? "border-slate-900 bg-white font-semibold text-slate-900 ring-1 ring-slate-900/15"
+                      : "border-slate-200/80 bg-white/70 text-slate-600 hover:border-slate-300 hover:bg-white hover:text-slate-900"
+                  }`}
+                >
+                  <span className="text-[11.5px] leading-tight">{preset.label}</span>
+                  <span className="mt-0.5 font-mono text-[10px] tabular-nums text-slate-400">
+                    {Math.round(preset.scale * 100)}%
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="space-y-2 border-t border-slate-200/70 pt-3">
+            <div className="flex items-start gap-2">
+              <div className="rounded-2xl border border-slate-200/80 bg-white px-3 py-2 text-[14px] leading-relaxed text-slate-800">
+                {t("general.fontSize.previewReply")}
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <div className="tedcub-user-bubble rounded-2xl px-3 py-1.5 text-[14px] leading-relaxed">
+                {t("general.fontSize.previewUser")}
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 

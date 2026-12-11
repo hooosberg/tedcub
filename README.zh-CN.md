@@ -44,7 +44,11 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.14）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.16）</strong></summary>
+
+- **v0.1.16 — 结构化工具报错透传与 AgentLimb 协同升级**：重构 ACP `extractToolOutputPreview` 与 CLI `truncatePreview`，递归保留对象/数组型工具报错（`content[].text`、`error.message`、`_meta.error`、`rawOutput.isError`），消除时间轴与诊断日志空白红错吞字问题；补充折叠时间轴兜底摘要并同步静态规则 `ref` 传参规范（联调适配 AgentLimb `v0.9.1`）。
+
+- **v0.1.15 — 意图级 `[x]` 护栏单次跳过自动续跑、死循环熔断、3 小时+ 接力与 `SOP.md v0.3.11`**：将 `trails [x]` 重构为精准行为意图边界并支持 ACP 同会话自动跳过续跑；新增通用黑盒 `TurnProgressMonitor` 熔断器（拦截重复相同报错与无进展轮询空转，活跃长任务支持柔性续期）；升级 `self_check` 至 24–48 跳并引入唤醒前 0-Token 本地 PID/日志体检；消除探测误报红叉与内部 `output.txt` 噪声卡片；同步内置 `SOP.md v0.3.11` 内核。
 
 - **v0.1.14 — 多阶段通道探活熔断、流式断点无缝还原与六层架构检视器**：将单一超时切模型升级为行业标准多阶段连通性探活与熔断健康引擎（`healthy` / `flaky` / `cooling` / `unavailable`，支持多轮退避重试与半开复检，避免上游短期波动误切模型），并在模型设置页新增一键通道健康评估；新增轻量 SQLite 流式轮次断点落盘（`inflight-recovery`），切房或刷新重连秒级还原已输出正文与思考瀑布流（不再从头重播）；精修执行态分类避免探活/工具自愈被误报为异常；重构插件与架构面板对齐 Tedcub 六层拓扑；校准 `@` 提及置顶与实时运行态排序。
 

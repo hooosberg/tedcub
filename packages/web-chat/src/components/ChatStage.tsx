@@ -223,24 +223,26 @@ function CollapsibleUserMessage({
   content: string;
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
-  const { language } = useAppPreferences();
+  const { language, fontScale } = useAppPreferences();
   const isEn = language === "en";
   const [expanded, setExpanded] = useState(false);
   const [isCollapsible, setIsCollapsible] = useState(false);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  const collapsedMaxPx = Math.round(USER_BUBBLE_COLLAPSED_PX * fontScale);
+  const triggerMaxPx = Math.round(USER_BUBBLE_TRIGGER_PX * fontScale);
 
   useLayoutEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
     const measure = () => {
-      setIsCollapsible(el.scrollHeight > USER_BUBBLE_TRIGGER_PX);
+      setIsCollapsible(el.scrollHeight > triggerMaxPx);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => measure());
     ro.observe(el);
     return () => ro.disconnect();
-  }, [content]);
+  }, [content, triggerMaxPx]);
 
   const collapsed = isCollapsible && !expanded;
 
@@ -259,7 +261,7 @@ function CollapsibleUserMessage({
         style={
           collapsed
             ? {
-                maxHeight: `${USER_BUBBLE_COLLAPSED_PX}px`,
+                maxHeight: `${collapsedMaxPx}px`,
               }
             : undefined
         }
@@ -1766,7 +1768,13 @@ export function ChatStage({
     return () => cancelAnimationFrame(raf);
   }, [highlightedMessageId, messages]);
 
-  const { language, t } = useAppPreferences();
+  const { language, fontScale, t } = useAppPreferences();
+  const prevFontScaleRef = useRef<number>(fontScale);
+  useLayoutEffect(() => {
+    if (Math.abs(prevFontScaleRef.current - fontScale) < 0.001) return;
+    prevFontScaleRef.current = fontScale;
+    triggerResizeAnchorLock();
+  }, [fontScale, triggerResizeAnchorLock]);
   const canLoadOlder = Boolean(hasMoreOlder || oldestPrevSegId);
 
   const handleScroll = () => {

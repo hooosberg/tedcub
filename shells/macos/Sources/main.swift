@@ -44,6 +44,23 @@ final class TedcubWebView: WKWebView {
         }
     }
 
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let baseMods = event.modifierFlags
+            .intersection(.deviceIndependentFlagsMask)
+            .subtracting([.numericPad, .function, .capsLock])
+        if baseMods == [.command] || baseMods == [.command, .shift] {
+            let chars = event.charactersIgnoringModifiers ?? ""
+            if chars == "=" || chars == "+" {
+                evaluateJavaScript(
+                    "window.dispatchEvent(new CustomEvent('tedcub:font-scale', { detail: { action: 'increase' } }));",
+                    completionHandler: nil
+                )
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
     private static let imageExtensions: Set<String> = [
         "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "heic", "heif", "tiff", "tif",
     ]
@@ -521,6 +538,36 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         editMenu.addItem(NSMenuItem(title: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v"))
         editMenu.addItem(NSMenuItem(title: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a"))
 
+        // View Menu (Text scaling shortcuts Cmd++ / Cmd+- / Cmd+0)
+        let viewMenuItem = NSMenuItem()
+        mainMenu.addItem(viewMenuItem)
+        let viewMenu = NSMenu(title: "显示")
+        viewMenuItem.submenu = viewMenu
+
+        let zoomInItem = NSMenuItem(
+            title: "放大文字",
+            action: #selector(zoomFontIn),
+            keyEquivalent: "+"
+        )
+        zoomInItem.target = self
+        viewMenu.addItem(zoomInItem)
+
+        let zoomOutItem = NSMenuItem(
+            title: "缩小文字",
+            action: #selector(zoomFontOut),
+            keyEquivalent: "-"
+        )
+        zoomOutItem.target = self
+        viewMenu.addItem(zoomOutItem)
+
+        let zoomResetItem = NSMenuItem(
+            title: "还原文字大小",
+            action: #selector(zoomFontReset),
+            keyEquivalent: "0"
+        )
+        zoomResetItem.target = self
+        viewMenu.addItem(zoomResetItem)
+
         // Window Menu
         let windowMenuItem = NSMenuItem()
         mainMenu.addItem(windowMenuItem)
@@ -534,6 +581,27 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
 
     @objc private func openAuthSettings() {
         webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('tedcub:open-settings'));", completionHandler: nil)
+    }
+
+    @objc private func zoomFontIn() {
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:font-scale', { detail: { action: 'increase' } }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func zoomFontOut() {
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:font-scale', { detail: { action: 'decrease' } }));",
+            completionHandler: nil
+        )
+    }
+
+    @objc private func zoomFontReset() {
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('tedcub:font-scale', { detail: { action: 'reset' } }));",
+            completionHandler: nil
+        )
     }
 
     @objc private func checkForUpdatesFromMenu() {

@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { translate, type AppLanguage, type I18nKey } from "./i18n";
 import { shellBridge } from "./shell-bridge";
 import {
@@ -11,6 +11,45 @@ import {
 export type AppThemeMode = "light" | "dark" | "system";
 export type ResolvedTheme = "light" | "dark";
 
+export const DEFAULT_FONT_SCALE = 1;
+export const MIN_FONT_SCALE = 0.85;
+export const MAX_FONT_SCALE = 1.5;
+export const FONT_SCALE_STOPS = [0.85, 0.9, 1, 1.1, 1.2, 1.3, 1.4, 1.5] as const;
+
+export function normalizeFontScale(raw: unknown): number {
+  const num = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(num) || num <= 0) {
+    return DEFAULT_FONT_SCALE;
+  }
+  const clamped = Math.min(MAX_FONT_SCALE, Math.max(MIN_FONT_SCALE, num));
+  // Snap cleanly to 5% steps (0.05) so percentages stay crisp without float drift
+  return Math.round(clamped * 20) / 20;
+}
+
+export function stepFontScaleValue(current: number, direction: 1 | -1): number {
+  const norm = normalizeFontScale(current);
+  const eps = 0.001;
+  if (direction > 0) {
+    const next = FONT_SCALE_STOPS.find((stop) => stop > norm + eps);
+    return next ?? MAX_FONT_SCALE;
+  }
+  for (let i = FONT_SCALE_STOPS.length - 1; i >= 0; i -= 1) {
+    if (FONT_SCALE_STOPS[i] < norm - eps) {
+      return FONT_SCALE_STOPS[i];
+    }
+  }
+  return MIN_FONT_SCALE;
+}
+
+export function formatFontScalePercent(scale: number): number {
+  return Math.round(normalizeFontScale(scale) * 100);
+}
+
+export function formatChatBodyFontPx(scale: number): string {
+  const px = 14 * normalizeFontScale(scale);
+  return Number.isInteger(px) ? String(px) : px.toFixed(1);
+}
+
 const PREFERENCES_STORAGE_KEY = "tedcub_app_preferences_v2";
 const LEGACY_PREFERENCES_STORAGE_KEY = "tedcub_app_preferences_v1";
 
@@ -18,6 +57,7 @@ interface PersistedPreferences {
   theme: AppThemeMode;
   language: AppLanguage;
   sound: SoundPreferences;
+  fontScale: number;
 }
 
 function isNativeMacShell(): boolean {
@@ -59,7 +99,8 @@ export function loadAppPreferences(): PersistedPreferences {
           ? parsed.language
           : detectDefaultLanguage();
       const sound = normalizeSoundPreferences(parsed.sound);
-      return { theme, language, sound };
+      const fontScale = normalizeFontScale(parsed.fontScale);
+      return { theme, language, sound, fontScale };
     }
 
     // One-time migration from v1 (where default theme was hardcoded to "light"):
@@ -75,6 +116,7 @@ export function loadAppPreferences(): PersistedPreferences {
         theme: "system",
         language,
         sound: DEFAULT_SOUND_PREFERENCES,
+        fontScale: DEFAULT_FONT_SCALE,
       };
       saveAppPreferences(migrated);
       return migrated;
@@ -86,6 +128,7 @@ export function loadAppPreferences(): PersistedPreferences {
     theme: "system",
     language: detectDefaultLanguage(),
     sound: DEFAULT_SOUND_PREFERENCES,
+    fontScale: DEFAULT_FONT_SCALE,
   };
 }
 
@@ -106,10 +149,19 @@ export function applyThemeToDocument(resolved: ResolvedTheme, language: AppLangu
   root.lang = language;
 }
 
+export function applyFontScaleToDocument(fontScale: number): void {
+  if (typeof document === "undefined") return;
+  const normalized = normalizeFontScale(fontScale);
+  const root = document.documentElement;
+  root.style.setProperty("--tc-font-scale", String(normalized));
+  root.dataset.fontScale = String(Math.round(normalized * 100));
+}
+
 export function bootstrapAppPreferences(): void {
   const prefs = loadAppPreferences();
   const resolved = prefs.theme === "system" ? getSystemTheme() : prefs.theme;
   applyThemeToDocument(resolved, prefs.language);
+  applyFontScaleToDocument(prefs.fontScale);
   void shellBridge.setAppearance?.(prefs.theme);
 }
 
@@ -118,9 +170,13 @@ interface AppPreferencesContextValue {
   resolvedTheme: ResolvedTheme;
   language: AppLanguage;
   sound: SoundPreferences;
+  fontScale: number;
   setTheme: (theme: AppThemeMode) => void;
   setLanguage: (lang: AppLanguage) => void;
   updateSound: (patch: Partial<SoundPreferences>) => void;
+  setFontScale: (scale: number) => void;
+  stepFontScale: (direction: 1 | -1) => number;
+  resetFontScale: () => void;
   t: (key: I18nKey) => string;
 }
 
@@ -129,6 +185,8 @@ const AppPreferencesContext = createContext<AppPreferencesContextValue | null>(n
 export function AppPreferencesProvider({ children }: { children: React.ReactNode }) {
   const [prefs, setPrefs] = useState<PersistedPreferences>(() => loadAppPreferences());
   const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() => getSystemTheme());
+  const fontScaleRef = useRef<number>(prefs.fontScale);
+  fontScaleRef.current = prefs.fontScale;
 
   useEffect(() => {
     initSoundEngineUnlock();
@@ -211,6 +269,10 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
   }, [resolvedTheme, prefs.language]);
 
   useEffect(() => {
+    applyFontScaleToDocument(prefs.fontScale);
+  }, [prefs.fontScale]);
+
+  useEffect(() => {
     void shellBridge.setAppearance?.(prefs.theme);
   }, [prefs.theme]);
 
@@ -241,6 +303,42 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
     });
   }, []);
 
+  const setFontScale = useCallback((scale: number) => {
+    const normalized = normalizeFontScale(scale);
+    fontScaleRef.current = normalized;
+    applyFontScaleToDocument(normalized);
+    setPrefs((prev) => {
+      if (Math.abs(prev.fontScale - normalized) < 0.001) return prev;
+      const next = { ...prev, fontScale: normalized };
+      saveAppPreferences(next);
+      return next;
+    });
+  }, []);
+
+  const stepFontScale = useCallback((direction: 1 | -1): number => {
+    const nextScale = stepFontScaleValue(fontScaleRef.current, direction);
+    fontScaleRef.current = nextScale;
+    applyFontScaleToDocument(nextScale);
+    setPrefs((prev) => {
+      if (Math.abs(prev.fontScale - nextScale) < 0.001) return prev;
+      const next = { ...prev, fontScale: nextScale };
+      saveAppPreferences(next);
+      return next;
+    });
+    return nextScale;
+  }, []);
+
+  const resetFontScale = useCallback(() => {
+    fontScaleRef.current = DEFAULT_FONT_SCALE;
+    applyFontScaleToDocument(DEFAULT_FONT_SCALE);
+    setPrefs((prev) => {
+      if (Math.abs(prev.fontScale - DEFAULT_FONT_SCALE) < 0.001) return prev;
+      const next = { ...prev, fontScale: DEFAULT_FONT_SCALE };
+      saveAppPreferences(next);
+      return next;
+    });
+  }, []);
+
   const t = useCallback((key: I18nKey) => translate(prefs.language, key), [prefs.language]);
 
   const value = useMemo<AppPreferencesContextValue>(
@@ -249,12 +347,29 @@ export function AppPreferencesProvider({ children }: { children: React.ReactNode
       resolvedTheme,
       language: prefs.language,
       sound: prefs.sound,
+      fontScale: prefs.fontScale,
       setTheme,
       setLanguage,
       updateSound,
+      setFontScale,
+      stepFontScale,
+      resetFontScale,
       t,
     }),
-    [prefs.theme, prefs.language, prefs.sound, resolvedTheme, setTheme, setLanguage, updateSound, t],
+    [
+      prefs.theme,
+      prefs.language,
+      prefs.sound,
+      prefs.fontScale,
+      resolvedTheme,
+      setTheme,
+      setLanguage,
+      updateSound,
+      setFontScale,
+      stepFontScale,
+      resetFontScale,
+      t,
+    ],
   );
 
   return (
@@ -270,9 +385,13 @@ export function useAppPreferences(): AppPreferencesContextValue {
       resolvedTheme: getSystemTheme(),
       language: "zh-CN",
       sound: DEFAULT_SOUND_PREFERENCES,
+      fontScale: DEFAULT_FONT_SCALE,
       setTheme: () => {},
       setLanguage: () => {},
       updateSound: () => {},
+      setFontScale: () => {},
+      stepFontScale: () => DEFAULT_FONT_SCALE,
+      resetFontScale: () => {},
       t: (key) => translate("zh-CN", key),
     };
   }

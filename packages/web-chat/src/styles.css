@@ -9,9 +9,23 @@
   --tc-topbar-height: 52px;
   --tc-card-radius: 12px;
   --tc-card-gap: 8px;
+  --tc-font-scale: 1;
+  --text-xs: calc(0.75rem * var(--tc-font-scale, 1));
+  --text-sm: calc(0.875rem * var(--tc-font-scale, 1));
+  --text-base: calc(1rem * var(--tc-font-scale, 1));
+  --text-lg: calc(1.125rem * var(--tc-font-scale, 1));
+  --text-xl: calc(1.25rem * var(--tc-font-scale, 1));
+  --text-2xl: calc(1.5rem * var(--tc-font-scale, 1));
+  --text-3xl: calc(1.875rem * var(--tc-font-scale, 1));
 }
 
 @layer base {
+  html {
+    font-size: 16px;
+  }
+  body {
+    font-size: calc(1rem * var(--tc-font-scale, 1));
+  }
   html,
   body,
   #root {
@@ -65,7 +79,7 @@
 
 .thinking-waterfall-viewport {
   height: 0;
-  max-height: 5.45rem;
+  max-height: calc(5.45rem * var(--tc-font-scale, 1));
   opacity: 0;
   overflow: hidden;
   scrollbar-width: none;
@@ -310,7 +324,7 @@ html[data-tedcub-occluded="true"] .animate-pulse {
 
 /* Markdown prose styles inside chat messages */
 .chat-markdown {
-  font-size: 14px;
+  font-size: calc(14px * var(--tc-font-scale, 1));
   line-height: 1.7;
   color: inherit;
   min-width: 0;
@@ -392,7 +406,7 @@ html[data-tedcub-occluded="true"] .animate-pulse {
   width: 100%;
   border-collapse: collapse;
   margin: 0;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--tc-font-scale, 1));
   line-height: 1.55;
   overflow-wrap: normal;
   word-break: normal;
@@ -406,7 +420,7 @@ html[data-tedcub-occluded="true"] .animate-pulse {
 .chat-markdown th {
   background: #f8fafc;
   color: #334155;
-  font-size: 12px;
+  font-size: calc(12px * var(--tc-font-scale, 1));
   font-weight: 600;
   white-space: nowrap;
   vertical-align: middle;
@@ -454,7 +468,7 @@ html[data-tedcub-occluded="true"] .animate-pulse {
 .chat-markdown pre code.hljs {
   background: transparent;
   padding: 0;
-  font-size: 12.5px;
+  font-size: calc(12.5px * var(--tc-font-scale, 1));
   line-height: 1.55;
 }
 
@@ -1865,5 +1879,57 @@ html[data-theme="dark"] .tedcub-sound-slider::-webkit-slider-thumb {
   }
   .tedcub-dice-card {
     transition-duration: 1ms;
+  }
+}
+
+/* Global typography scaling for arbitrary px utilities (driven by --tc-font-scale) */
+@layer utilities {
+  .text-\[9px\] {
+    font-size: calc(9px * var(--tc-font-scale, 1));
+  }
+  .text-\[9\.5px\] {
+    font-size: calc(9.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[10px\] {
+    font-size: calc(10px * var(--tc-font-scale, 1));
+  }
+  .text-\[10\.5px\] {
+    font-size: calc(10.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[11px\] {
+    font-size: calc(11px * var(--tc-font-scale, 1));
+  }
+  .text-\[11\.5px\] {
+    font-size: calc(11.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[12px\] {
+    font-size: calc(12px * var(--tc-font-scale, 1));
+  }
+  .text-\[12\.5px\] {
+    font-size: calc(12.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[13px\] {
+    font-size: calc(13px * var(--tc-font-scale, 1));
+  }
+  .text-\[13\.5px\] {
+    font-size: calc(13.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[14px\] {
+    font-size: calc(14px * var(--tc-font-scale, 1));
+  }
+  .text-\[14\.5px\] {
+    font-size: calc(14.5px * var(--tc-font-scale, 1));
+  }
+  .text-\[15px\] {
+    font-size: calc(15px * var(--tc-font-scale, 1));
+  }
+  .text-\[16px\] {
+    font-size: calc(16px * var(--tc-font-scale, 1));
+  }
+  .text-\[18px\] {
+    font-size: calc(18px * var(--tc-font-scale, 1));
+  }
+  .text-\[20px\] {
+    font-size: calc(20px * var(--tc-font-scale, 1));
   }
 }

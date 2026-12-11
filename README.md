@@ -43,7 +43,11 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.14)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.16)</strong></summary>
+
+- **v0.1.16 — Structured Tool-Error Diagnostics & AgentLimb Compatibility Alignment**: Refactored `extractToolOutputPreview` (ACP) and `truncatePreview` (CLI) to recursively preserve structured JSON/array error payloads (`content[].text`, `error.message`, `_meta.error`, `rawOutput.isError`) without blank-red-badge truncation; added fallback summary lines for collapsed timelines; aligned static MCP guidance for numeric `ref` inputs and `tabs_context` pre-flight inspection (tested against AgentLimb `v0.9.1`).
+
+- **v0.1.15 — Intent-Aware `[x]` Guardrail Auto-Continue, Loop Breaker, 3h+ `self_check` & `SOP.md v0.3.11`**: Replaced raw substring trail checks with action-intent boundaries (`SopKernel.guardToolCall`) and automatic same-session ACP skip-and-continue (`sopGuardBlocked`); added universal black-box `TurnProgressMonitor` (halts repeated identical errors & zero-progress polling spins, with active-progress grace extensions); raised `self_check` scheduling to 24–48 hops with 0-token local OS PID/log probing; silenced probe-miss noise & internal `output.txt` chips; vendored `SOP.md v0.3.11`.
 
 - **v0.1.14 — Multi-Probe Channel Circuit Breaker, In-Flight Checkpoint Recovery & 6-Layer Architecture Inspector**: Replaced brittle timeout-only failover with an industry-standard staged connectivity probe & circuit-breaker engine (`healthy` / `flaky` / `cooling` / `unavailable`, multi-attempt backoff & half-open verification) plus one-click channel evaluation in Settings; added lightweight SQLite in-flight turn checkpoints (`inflight-recovery`) with instant zero-replay snapshot & thinking-waterfall restoration when switching rooms; refined execution-status classification (eliminating false error banners during connectivity probes/tool self-recovery); aligned the Plugins & Architecture Inspector with Tedcub's 6-layer topology; and unified `@` mention pinned/live-running sorting.
 

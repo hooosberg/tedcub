@@ -259,7 +259,7 @@ export function ChatComposer({
   onNotice?: (message: string) => void;
   inputRefExternal?: React.RefObject<HTMLTextAreaElement | null>;
 }) {
-  const { language } = useAppPreferences();
+  const { language, fontScale } = useAppPreferences();
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRefExternal ?? internalRef;
   const composerRootRef = useRef<HTMLDivElement | null>(null);
@@ -319,7 +319,7 @@ export function ChatComposer({
       el.style.height = `${desired}px`;
       el.style.overflowY = "hidden";
     }
-  }, [value, minRows, textareaRef]);
+  }, [value, minRows, fontScale, textareaRef]);
 
   const activeTrigger = useMemo<ActiveTriggerResolution | null>(() => {
     if (!enableMentions || activeCaret === null) return null;
@@ -1120,7 +1120,7 @@ export function ChatComposer({
               }
             }}
             placeholder={resolvedPlaceholder}
-            className="block w-full min-w-0 resize-none bg-transparent text-[14px] leading-[22px] text-slate-900 outline-none placeholder:text-slate-400 placeholder:transition-opacity placeholder:duration-150 focus:placeholder:opacity-0"
+            className="block w-full min-w-0 resize-none bg-transparent text-[14px] leading-[1.57] text-slate-900 outline-none placeholder:text-slate-400 placeholder:transition-opacity placeholder:duration-150 focus:placeholder:opacity-0"
             style={{
               minHeight: minRows > 1 ? "62px" : "42px",
               maxHeight: `${MAX_TEXTAREA_HEIGHT_PX}px`,
