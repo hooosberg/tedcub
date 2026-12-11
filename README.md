@@ -43,7 +43,9 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.13)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.14)</strong></summary>
+
+- **v0.1.14 — Multi-Probe Channel Circuit Breaker, In-Flight Checkpoint Recovery & 6-Layer Architecture Inspector**: Replaced brittle timeout-only failover with an industry-standard staged connectivity probe & circuit-breaker engine (`healthy` / `flaky` / `cooling` / `unavailable`, multi-attempt backoff & half-open verification) plus one-click channel evaluation in Settings; added lightweight SQLite in-flight turn checkpoints (`inflight-recovery`) with instant zero-replay snapshot & thinking-waterfall restoration when switching rooms; refined execution-status classification (eliminating false error banners during connectivity probes/tool self-recovery); aligned the Plugins & Architecture Inspector with Tedcub's 6-layer topology; and unified `@` mention pinned/live-running sorting.
 
 - **v0.1.13 — Adaptive PDF Preview, MCP Diagnostics, Rollover Guard & Loopback Hardening**: Added lazy-loaded `pdfjs-dist` adaptive fit-width PDF previewer for split & fullscreen panes; added multi-alias fault tolerance in `tedcub-memory` MCP (`tedcub_register_asset`, search/SOP tools), `file://` + line-anchor artifact resolution, and full `tool-errors.jsonl` diagnostics filtering; reinforced Turn-1 anti-thrash rollover watermark & suppressed bogus `/compact` hints; refined pinned-room collapse/sorting; and locked local server binding to `127.0.0.1` with localhost-only CORS and expanded secret-path filtering.
 

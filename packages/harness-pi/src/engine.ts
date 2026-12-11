@@ -116,6 +116,10 @@ import {
   type AutoBootstrapOptions,
   type AutoBootstrapSummary,
 } from "./auto-bootstrap.js";
+import {
+  ChannelHealthMonitor,
+  type ChannelHealthStatus,
+} from "./channel-health.js";
 
 export type EngineMode = ProviderPluginId;
 export type ApiProtocol = "anthropic-messages" | "openai-completions";
@@ -168,6 +172,8 @@ export type StreamTurnEvent =
       previousMode: EngineMode;
       previousModel: string;
       reason: "fallback";
+      /** True when fallback is temporary for this turn only (user's primary model stays selected). */
+      temporary?: boolean;
       room?: VirtualRoom;
       llm?: ReturnType<ChatSopEngine["getLlmPublicConfig"]>;
       modules?: ProviderModulePublicState[];
@@ -417,6 +423,40 @@ function resolvePiToolCapabilityAndPaths(
   return { capability: "read" };
 }
 
+const COMPACT_DISCLAIMER_LINE_RE =
+  /^\s*(?:[-*>•💡⚠️📌📝]\s*)*(?:\*\*(?:提示|注意|建议|注|Note|Tip|Reminder)[：:]?\*\*\s*|(?:提示|注意|建议|注|Note|Tip|Reminder)[：:]\s*)?[^\n]*(?:(?:建议|请|可以|推荐|执行|运行|输入|使用|consider|recommend|please|try|run|execute)[^\n]{0,36}`?\/compact`?|压缩上下文|压缩会话|压缩对话历史|新开(?:一个)?(?:会话|对话)[^\n]{0,20}(?:上下文|token)|start(?:ing)? a (?:new|fresh) (?:chat|session|conversation)[^\n]{0,25}(?:context|compact))[^\n]*$/i;
+
+/**
+ * Strips unsolicited trailing UX disclaimers advising the user to run `/compact` or open a new session,
+ * without disturbing any legitimate mid-message code or technical discussion.
+ */
+export function stripContextCompactDisclaimers(text: string): string {
+  if (!text) return text;
+  const lines = text.split("\n");
+  let end = lines.length;
+  let strippedAny = false;
+  while (end > 0) {
+    const line = lines[end - 1];
+    const trimmed = line.trim();
+    if (!trimmed) {
+      end -= 1;
+      continue;
+    }
+    if (COMPACT_DISCLAIMER_LINE_RE.test(trimmed)) {
+      end -= 1;
+      strippedAny = true;
+      continue;
+    }
+    if (strippedAny && /^[-*_]{3,}$/.test(trimmed)) {
+      end -= 1;
+      continue;
+    }
+    break;
+  }
+  if (!strippedAny) return text;
+  return lines.slice(0, end).join("\n").trimEnd();
+}
+
 export class ChatSopEngine {
   private llmConfig: LlmRuntimeConfig;
   private moduleConfigs: Partial<Record<ProviderPluginId, ProviderModuleConfig>> = {};
@@ -463,6 +503,8 @@ export class ChatSopEngine {
   private summaryService = new ConversationSummaryService();
   private localMcpEndpoint: { url: string; authToken?: string } | null = null;
   private iosSimulatorPlugin: IosSimulatorPluginManager | null = null;
+  public readonly channelHealth: ChannelHealthMonitor;
+  private readonly retryBackoffMs: number;
   public readonly authManager: HarnessAuthManager;
   public readonly providerRegistry: ProviderPluginRegistry;
   public readonly contextPlugins: TurnContextPluginRegistry;
@@ -474,6 +516,8 @@ export class ChatSopEngine {
       authManager?: HarnessAuthManager;
       providerRegistry?: ProviderPluginRegistry;
       contextPlugins?: TurnContextPluginRegistry;
+      channelHealth?: ChannelHealthMonitor;
+      retryBackoffMs?: number;
     },
   ) {
     const isLoopbackUrl = (url?: string) =>
@@ -526,6 +570,11 @@ export class ChatSopEngine {
       });
     this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     this.contextPlugins = deps?.contextPlugins || createDefaultTurnContextRegistry();
+    this.channelHealth = deps?.channelHealth || new ChannelHealthMonitor();
+    this.retryBackoffMs =
+      typeof deps?.retryBackoffMs === "number" && deps.retryBackoffMs >= 0
+        ? deps.retryBackoffMs
+        : 450;
     this.seedInitialModuleFromLlmConfig();
   }
 
@@ -1158,6 +1207,56 @@ export class ChatSopEngine {
       return;
     }
     this.llmConfig = cfg;
+  }
+
+  resetChannelCooldown(mode: EngineMode): void {
+    this.channelHealth.resetCooldown(mode);
+  }
+
+  getChannelHealthSnapshot(): Record<string, ChannelHealthStatus> {
+    const modules = this.getModulesPublicState();
+    const out: Record<string, ChannelHealthStatus> = {};
+    for (const mod of modules) {
+      out[mod.id] = this.channelHealth.getStatus(mod.id, mod.available);
+    }
+    return out;
+  }
+
+  private buildChannelProbeTarget(
+    mode: EngineMode,
+    options?: { baseUrl?: string; apiKey?: string; timeoutMs?: number; signal?: AbortSignal },
+  ) {
+    const mod = this.getModulesPublicState().find((m) => m.id === mode);
+    const cfg = this.buildRuntimeConfigForMode(mode, mod?.defaultModel);
+    return {
+      mode,
+      enabled: Boolean(mod?.enabled),
+      available: Boolean(mod?.available),
+      baseUrl: options?.baseUrl || cfg?.baseUrl || mod?.baseUrl,
+      apiKey: options?.apiKey || cfg?.apiKey,
+      timeoutMs: options?.timeoutMs,
+      signal: options?.signal,
+    };
+  }
+
+  async evaluateAllChannels(options?: {
+    timeoutMs?: number;
+  }): Promise<{ channels: ChannelHealthStatus[]; evaluatedAt: string }> {
+    const modules = this.getModulesPublicState();
+    await Promise.all(
+      modules.map(async (mod) => {
+        await this.channelHealth.probeChannel(
+          this.buildChannelProbeTarget(mod.id, { timeoutMs: options?.timeoutMs }),
+        );
+      }),
+    );
+    const channels = this.getModulesPublicState().map((mod) =>
+      this.channelHealth.getStatus(mod.id, mod.available),
+    );
+    return {
+      channels,
+      evaluatedAt: new Date().toISOString(),
+    };
   }
 
   private buildRuntimeConfigForMode(mode: EngineMode, preferredModel?: string): LlmRuntimeConfig | null {
@@ -2178,6 +2277,32 @@ export class ChatSopEngine {
       enqueue(cliId, "available_module");
     }
 
+    // Prefer non-cooling candidates first (preserving tier priority; higher fluencyScore breaks ties within tier)
+    const tierOrder: Record<FallbackPolicyStatus["effectiveReason"], number> = {
+      configured: 0,
+      last_working: 1,
+      free_gateway: 2,
+      available_module: 3,
+      none: 4,
+    };
+    const availableById = new Map(this.getModulesPublicState().map((m) => [m.id, m.available]));
+    candidates.sort((a, b) => {
+      const aCooling = this.channelHealth.isCooling(a.mode) ? 1 : 0;
+      const bCooling = this.channelHealth.isCooling(b.mode) ? 1 : 0;
+      if (aCooling !== bCooling) return aCooling - bCooling;
+      const tierDiff = tierOrder[a.reason] - tierOrder[b.reason];
+      if (tierDiff !== 0) return tierDiff;
+      const aScore = this.channelHealth.getStatus(
+        a.mode,
+        Boolean(availableById.get(a.mode)),
+      ).fluencyScore;
+      const bScore = this.channelHealth.getStatus(
+        b.mode,
+        Boolean(availableById.get(b.mode)),
+      ).fluencyScore;
+      return bScore - aScore;
+    });
+
     for (const cand of candidates) {
       if (isExternalCliMode(cand.mode)) {
         if (!resolveExternalCliBinary(cand.mode)) continue;
@@ -2418,6 +2543,7 @@ export class ChatSopEngine {
       availableModels: this.llmConfig.availableModels || [],
       geminiCliModels: getAgyCliModels(),
       fallback: this.getFallbackStatus(),
+      channelHealth: this.getChannelHealthSnapshot(),
     };
   }
 
@@ -2425,6 +2551,9 @@ export class ChatSopEngine {
     patch: Partial<LlmRuntimeConfig>,
   ): Promise<{ applied: boolean; warning?: string }> {
     const isLoopbackUrl = (url?: string) => this.isLoopbackUrl(url);
+    if (patch.mode && patch.mode !== "demo") {
+      this.channelHealth.resetCooldown(patch.mode);
+    }
 
     if (patch.mode === "ninerouter") {
       const ok = await this.connectNineRouter(
@@ -3164,6 +3293,9 @@ export class ChatSopEngine {
           hasAttachments: Boolean(options?.attachments && options.attachments.length > 0),
           groupContextId: options?.groupContextId,
         });
+    if (options?.llmOverride?.mode) {
+      this.channelHealth.resetCooldown(options.llmOverride.mode);
+    }
     let turnLlmConfig = await this.resolveTurnLlmConfig(roomId, options?.llmOverride);
     let turnModelInfo = this.resolveModelInfoFromConfig(turnLlmConfig);
 
@@ -3490,28 +3622,148 @@ export class ChatSopEngine {
     let runError: string | undefined;
     let turnTimedOut = false;
     let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
+    let turnPermissionDenied = false;
     let assistantText = "";
     let streamedRawText = "";
     let wasAborted = false;
     const triedFallbackModes = new Set<EngineMode>();
     const failedRouteLabels: string[] = [];
-    const MAX_FALLBACK_ATTEMPTS = 4;
+    const MAX_FALLBACK_SWITCHES = 4;
+    const MAX_TOTAL_TURN_LOOPS = 10;
     const initialRequestedMode = turnLlmConfig.mode;
     const initialRequestedModel = turnLlmConfig.model;
+    let sameChannelRetryCount = 0;
+    let fallbackSwitchesUsed = 0;
     let autoFallbackSwitch: {
       fromMode: EngineMode;
       fromModel: string;
       toMode: EngineMode;
       toModel: string;
+      temporary: boolean;
     } | null = null;
     let ollamaModelPruned = false;
 
-    for (let turnAttempt = 0; turnAttempt < MAX_FALLBACK_ATTEMPTS; turnAttempt += 1) {
+    // Probe-Driven Half-Open recovery:
+    // If the user's primary channel is in protective cooling after a confirmed outage,
+    // do NOT passively wait out the full timer. Once the half-open probe interval has
+    // elapsed, run 1 lightweight zero-token connectivity probe first; if reachable again,
+    // recover immediately on the user's selected model!
+    if (
+      !options?.llmOverride?.mode &&
+      turnLlmConfig.mode !== "demo" &&
+      this.channelHealth.isCooling(turnLlmConfig.mode)
+    ) {
+      const coolingMode = turnLlmConfig.mode;
+      const coolingModel = turnLlmConfig.model;
+      const coolingLabel = this.getProviderDisplayLabel(coolingMode, isZhTurn);
+      let recoveredEarly = false;
+
+      if (this.channelHealth.shouldProbeCoolingRecovery(coolingMode)) {
+        emitStep({
+          id: "channel_half_open_probe",
+          kind: "thinking",
+          title: isZhUi
+            ? `自动探活原通道 · ${coolingLabel}`
+            : `Half-open probe · ${coolingLabel}`,
+          detail: isZhUi
+            ? "正在检测原通道是否已恢复通畅（0 Token 连通性探活）"
+            : "Testing whether primary channel recovered (zero-token probe)",
+          state: "active",
+        });
+        const halfOpenProbe = await this.channelHealth.probeChannel(
+          this.buildChannelProbeTarget(coolingMode, {
+            baseUrl: turnLlmConfig.baseUrl,
+            apiKey: turnLlmConfig.apiKey,
+            signal: turnSignal,
+          }),
+        );
+        if (halfOpenProbe.ok) {
+          recoveredEarly = true;
+          emitStep({
+            id: "channel_half_open_probe",
+            kind: "thinking",
+            title: isZhUi
+              ? `原通道已恢复通畅 · ${coolingLabel}`
+              : `Primary channel recovered · ${coolingLabel}`,
+            detail: halfOpenProbe.detail || `${halfOpenProbe.latencyMs}ms`,
+            state: "done",
+            durationMs: halfOpenProbe.latencyMs,
+          });
+          onEvent?.({
+            type: "status",
+            text: isZhUi
+              ? `${coolingLabel} 探活已恢复通畅（${halfOpenProbe.latencyMs}ms），直接切回原模型…`
+              : `${coolingLabel} probe recovered (${halfOpenProbe.latencyMs}ms), resuming primary model…`,
+          });
+        } else {
+          emitStep({
+            id: "channel_half_open_probe",
+            kind: "thinking",
+            title: isZhUi
+              ? `原通道仍未恢复 · ${coolingLabel}`
+              : `Primary still unreachable · ${coolingLabel}`,
+            detail: halfOpenProbe.error || (isZhUi ? "连通性探活未通过" : "Connectivity probe failed"),
+            state: "done",
+            durationMs: halfOpenProbe.latencyMs,
+          });
+        }
+      }
+
+      if (!recoveredEarly && this.channelHealth.isCooling(coolingMode)) {
+        const cooldownSec = this.channelHealth.getCooldownRemainingSec(coolingMode);
+        const cooledPick = await this.resolveFallbackCandidate(new Set([coolingMode]));
+        if (cooledPick) {
+          const nextLabel = this.getProviderDisplayLabel(cooledPick.config.mode, isZhTurn);
+          const nextModel =
+            cooledPick.config.model || this.getDefaultModelForMode(cooledPick.config.mode);
+          fallbackBannerMarkdown = isZhTurn
+            ? `> 💡 主通道 **${coolingLabel}** 经连通性探活仍处于保护冷却中（约 ${cooldownSec}s 后或下次探活通畅即自动回切），本轮暂由 **${nextLabel} · ${nextModel}** 临时接力回复。\n\n`
+            : `> 💡 Primary channel **${coolingLabel}** is still unreachable (~${cooldownSec}s cooldown, auto-recovers on next healthy probe). Temporarily answering via **${nextLabel} · ${nextModel}**.\n\n`;
+          pendingFallbackBanner = fallbackBannerMarkdown;
+          fallbackBannerEmitted = false;
+          emitStep({
+            id: "fallback_cooldown_route",
+            kind: "thinking",
+            title: isZhUi
+              ? `保护期临时接力 · ${nextLabel}`
+              : `Protected temporary route · ${nextLabel}`,
+            detail: isZhUi
+              ? `${coolingLabel} 暂不可达（剩余 ${cooldownSec}s，定时自动探活），本轮暂用 ${nextLabel} (${nextModel})，原模型设置保留`
+              : `${coolingLabel} unavailable (${cooldownSec}s left, auto-probing); temporarily using ${nextLabel} (${nextModel})`,
+            state: "done",
+          });
+          turnLlmConfig = cooledPick.config;
+          triedFallbackModes.add(coolingMode);
+          turnModelInfo = this.resolveModelInfoFromConfig(turnLlmConfig);
+          autoFallbackSwitch = {
+            fromMode: initialRequestedMode,
+            fromModel: initialRequestedModel,
+            toMode: turnModelInfo.provider,
+            toModel: turnModelInfo.model,
+            temporary: true,
+          };
+          onEvent?.({
+            type: "llm_switched",
+            roomId,
+            mode: turnModelInfo.provider,
+            model: turnModelInfo.model,
+            previousMode: coolingMode,
+            previousModel: coolingModel,
+            reason: "fallback",
+            temporary: true,
+          });
+        }
+      }
+    }
+
+    for (let turnAttempt = 0; turnAttempt < MAX_TOTAL_TURN_LOOPS; turnAttempt += 1) {
+      const attemptStartAt = Date.now();
       triedFallbackModes.add(turnLlmConfig.mode);
       if (turnAttempt > 0) {
         runError = undefined;
         turnTimedOut = false;
         turnTimeoutReason = undefined;
+        turnPermissionDenied = false;
         assistantText = "";
         streamedRawText = "";
         inputTokens = 0;
@@ -3821,17 +4073,26 @@ export class ChatSopEngine {
 
       // Automatic fallback: if `--resume` failed cleanly with zero output (stale/incompatible CLI session),
       // clear cached session id and retry ONCE seamlessly with lossless sliding-window context.
+      // IMPORTANT: Do NOT mistake transient upstream network/5xx/rate-limit blips for stale session cache;
+      // let those flow into the unified spaced connectivity-probe recovery loop (and preserve KV cache!).
+      const cliErrLower = (cliRes.error || "").toLowerCase();
+      const isUpstreamNetworkBlip =
+        /\b(?:429|500|502|503|504|52\d)\b|upstream|connect error|disconnect|reset before headers|econnreset|etimedout|enotfound|econnrefused|socket hang up|fetch failed|network|tls|ssl|rate.?limit|overloaded|temporarily unavailable/i.test(
+          cliErrLower,
+        );
       if (
         existingCliSessionId &&
         !cliRes.ok &&
         !cliRes.aborted &&
         !cliRes.timedOut &&
         !cliRes.permissionDenied &&
+        !isUpstreamNetworkBlip &&
         !turnSignal.aborted &&
         !cliRes.text.trim() &&
         !streamedRawText.trim()
       ) {
         this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+        sameChannelRetryCount = Math.max(sameChannelRetryCount, 1);
         emitStep({
           id: "agy_resume_fallback",
           kind: "thinking",
@@ -3891,15 +4152,20 @@ export class ChatSopEngine {
         if (cliRes.interactivePrompt) {
           emitInteractivePrompt(cliRes.interactivePrompt);
         }
-        toolAudit.push({
-          name: cliProviderMode === "gemini-cli" ? "agy-cli" : cliProviderMode,
-          status: "allowed",
-          summary: cliRes.resumed
-            ? `复用本段 ${cliProviderMode} 会话 ${cliRes.sessionId.slice(0, 12)}`
-            : `同步新开 ${cliProviderMode} 会话 ${cliRes.sessionId.slice(0, 12)}`,
-        });
+        if (!assistantText.trim() && !streamedRawText.trim() && !cliRes.interactivePrompt) {
+          runError = "模型返回了空正文";
+        } else {
+          toolAudit.push({
+            name: cliProviderMode === "gemini-cli" ? "agy-cli" : cliProviderMode,
+            status: "allowed",
+            summary: cliRes.resumed
+              ? `复用本段 ${cliProviderMode} 会话 ${cliRes.sessionId.slice(0, 12)}`
+              : `同步新开 ${cliProviderMode} 会话 ${cliRes.sessionId.slice(0, 12)}`,
+          });
+        }
       } else {
         runError = cliRes.error || `${cliProviderMode} 执行失败`;
+        turnPermissionDenied = Boolean(cliRes.permissionDenied);
         if (cliRes.timedOut) {
           turnTimedOut = true;
           turnTimeoutReason = cliRes.timeoutReason || "idle";
@@ -4505,9 +4771,17 @@ export class ChatSopEngine {
         !streamedRawText.trim() &&
         !latestInteractivePrompt
       ) {
-        runError = "模型返回了空正文（仅输出推理或工具调用）";
+        if (blockedToolCallIds.size > 0) {
+          turnPermissionDenied = true;
+          runError = "操作被 SOP 红线或安全授权策略拦截，未生成文本回复";
+          assistantText = `⚠️ ${runError}`;
+        } else {
+          runError = "模型返回了空正文（仅输出推理或工具调用）";
+        }
       }
     }
+
+      const attemptLatencyMs = Date.now() - attemptStartAt;
 
       if (turnLlmConfig.mode === "ollama" && runError && isOllamaModelRetiredError(runError)) {
         if (this.handleRetiredOllamaModel(turnLlmConfig.model)) {
@@ -4515,19 +4789,158 @@ export class ChatSopEngine {
         }
       }
 
-      // Automatic seamless multi-hop safety-net failover:
-      // If a provider fails cleanly before streaming any answer (and user did not abort),
-      // cascade through: configured fallback -> last working -> #1 9Router -> #2 ZenGate -> available modules -> #3 Ollama.
-      const canAutoFallback =
-        turnAttempt < MAX_FALLBACK_ATTEMPTS - 1 &&
-        Boolean(runError) &&
-        !wasAborted &&
-        !turnSignal.aborted &&
-        !streamedRawText.trim() &&
-        turnLlmConfig.mode !== "demo";
-      if (canAutoFallback) {
+      if (!runError && !wasAborted && !turnTimedOut && assistantText.trim().length > 0) {
+        this.channelHealth.recordSuccess(turnLlmConfig.mode, {
+          latencyMs: attemptLatencyMs,
+          ttftMs,
+        });
+        break;
+      }
+
+      const fallbackDecision = this.channelHealth.decideFallbackAction({
+        mode: turnLlmConfig.mode,
+        error: runError,
+        aborted: wasAborted || turnSignal.aborted,
+        timedOut: turnTimedOut,
+        permissionDenied: turnPermissionDenied,
+        streamedChars: streamedRawText.trim().length,
+        executedToolsCount: toolTraces.length,
+        sameChannelRetried: sameChannelRetryCount > 0,
+        sameChannelRetryCount,
+      });
+
+      let confirmedOutageByProbes = false;
+      let probeExhaustedSummary = "";
+      let allowFallbackAfterProbe = fallbackDecision.allowFallback;
+      let effectiveTemporaryOnly = fallbackDecision.temporaryOnly;
+      let effectiveFailureKind = fallbackDecision.kind;
+
+      // 1) Industry-standard active connectivity verification (6 spaced probes) + same-channel retry
+      //    before ever switching away from the user's selected model.
+      if (fallbackDecision.retrySameChannelFirst && turnAttempt < MAX_TOTAL_TURN_LOOPS - 1) {
+        const retryLabel = this.getProviderDisplayLabel(turnLlmConfig.mode, isZhTurn);
+        const probePolicy = this.channelHealth.getProbePolicy();
+        const probeStepId = `channel_connectivity_probe_${sameChannelRetryCount + 1}`;
+        // Allow test overrides via engine retryBackoffMs when explicitly tiny (< 100ms)
+        const probeIntervalsOverride =
+          this.retryBackoffMs > 0 && this.retryBackoffMs < 100
+            ? Array.from({ length: probePolicy.probeMaxAttempts }, () => this.retryBackoffMs)
+            : undefined;
+
+        const verifyRes = await this.channelHealth.verifyReachabilityWithRetries(
+          this.buildChannelProbeTarget(turnLlmConfig.mode, {
+            baseUrl: turnLlmConfig.baseUrl,
+            apiKey: turnLlmConfig.apiKey,
+            signal: turnSignal,
+          }),
+          {
+            intervalsMs: probeIntervalsOverride,
+            signal: turnSignal,
+            onProbeStart: ({ attempt, maxAttempts, waitBeforeMs }) => {
+              const waitSec = waitBeforeMs >= 1000 ? `${(waitBeforeMs / 1000).toFixed(1)}s` : `${waitBeforeMs}ms`;
+              emitStep({
+                id: probeStepId,
+                kind: "thinking",
+                title: isZhUi
+                  ? `连通性探活 (${attempt}/${maxAttempts}) · ${retryLabel}`
+                  : `Connectivity probe (${attempt}/${maxAttempts}) · ${retryLabel}`,
+                detail: isZhUi
+                  ? `间隔 ${waitSec} 后做专业连通性检测，确认非瞬时波动前绝不切走原模型`
+                  : `Probing reachability after ${waitSec} before considering fallback`,
+                state: "active",
+              });
+              onEvent?.({
+                type: "status",
+                text: isZhUi
+                  ? `${retryLabel} 出现波动，正在进行第 ${attempt}/${maxAttempts} 次专业连通性探活…`
+                  : `${retryLabel} fluctuated, running connectivity probe ${attempt}/${maxAttempts}…`,
+              });
+            },
+            onProbeResult: ({ attempt, maxAttempts, result }) => {
+              emitStep({
+                id: probeStepId,
+                kind: "thinking",
+                title: result.ok
+                  ? isZhUi
+                    ? `连通性探活通畅 (${attempt}/${maxAttempts}) · ${retryLabel}`
+                    : `Connectivity healthy (${attempt}/${maxAttempts}) · ${retryLabel}`
+                  : isZhUi
+                    ? `连通性探活未通 (${attempt}/${maxAttempts}) · ${retryLabel}`
+                    : `Connectivity probe failed (${attempt}/${maxAttempts}) · ${retryLabel}`,
+                detail: result.ok
+                  ? isZhUi
+                    ? `${result.detail || `${result.latencyMs}ms`} · 保持原模型重发`
+                    : `${result.detail || `${result.latencyMs}ms`} · retrying same model`
+                  : result.error || (isZhUi ? "通道暂不可达，准备下一次间隔探测" : "Unreachable, scheduling next probe"),
+                state: result.ok || attempt >= maxAttempts || result.retryable === false ? "done" : "active",
+                durationMs: result.latencyMs,
+              });
+            },
+          },
+        );
+
+        if (verifyRes.aborted || turnSignal.aborted) {
+          wasAborted = true;
+          break;
+        }
+
+        if (verifyRes.recovered) {
+          sameChannelRetryCount += 1;
+          // Preserve CLI session on the 1st probe-recovered retry to protect KV prefix cache;
+          // only clear cached CLI session on a subsequent retry in case the remote session itself went stale.
+          if (isExternalCliMode(turnLlmConfig.mode) && sameChannelRetryCount >= 2) {
+            this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+          }
+          onEvent?.({
+            type: "status",
+            text: isZhUi
+              ? `${retryLabel} 第 ${verifyRes.attempts}/${verifyRes.maxAttempts} 次探活通畅（${verifyRes.lastProbe?.latencyMs ?? 0}ms），保持原模型重试…`
+              : `${retryLabel} recovered on probe ${verifyRes.attempts}/${verifyRes.maxAttempts} (${verifyRes.lastProbe?.latencyMs ?? 0}ms), retrying…`,
+          });
+          continue;
+        }
+
+        if (verifyRes.hardFailure) {
+          effectiveFailureKind = "hard_unavailable";
+          effectiveTemporaryOnly = false;
+          allowFallbackAfterProbe = true;
+          runError = verifyRes.lastProbe?.error || runError;
+        } else {
+          confirmedOutageByProbes = true;
+          allowFallbackAfterProbe = true;
+          effectiveTemporaryOnly = true;
+          probeExhaustedSummary = isZhTurn
+            ? `连续 ${verifyRes.attempts} 次间隔连通性探活均未通畅`
+            : `${verifyRes.attempts} spaced connectivity probes all failed`;
+        }
+      }
+
+      // 2) Record channel health failure ONLY when it's an actual channel/model issue (not policy block / abort / active-tool timeout)
+      if (
+        runError &&
+        effectiveFailureKind !== "policy_denied" &&
+        effectiveFailureKind !== "user_abort" &&
+        !(effectiveFailureKind === "turn_timeout" && toolTraces.length > 0)
+      ) {
+        this.channelHealth.recordFailure(
+          turnLlmConfig.mode,
+          effectiveFailureKind,
+          runError,
+          attemptLatencyMs,
+          { confirmedOutage: confirmedOutageByProbes },
+        );
+      }
+
+      // 3) Automatic safety-net failover (temporary for transient/confirmed network blips; persistent only on hard outages)
+      if (
+        allowFallbackAfterProbe &&
+        fallbackSwitchesUsed < MAX_FALLBACK_SWITCHES &&
+        turnAttempt < MAX_TOTAL_TURN_LOOPS - 1
+      ) {
         const fallbackPick = await this.resolveFallbackCandidate(triedFallbackModes);
         if (fallbackPick) {
+          fallbackSwitchesUsed += 1;
+          sameChannelRetryCount = 0;
           const failedMode = turnLlmConfig.mode;
           const failedModel = turnLlmConfig.model;
           const failedLabel = this.getProviderDisplayLabel(failedMode, isZhTurn);
@@ -4541,28 +4954,49 @@ export class ChatSopEngine {
             .replace(/\s+/g, " ")
             .trim()
             .slice(0, 120);
-          fallbackBannerMarkdown = isZhTurn
-            ? `> 💡 当前通道 **${failedChainLabel}** 暂不可用${compactErr ? `（${compactErr}）` : ""}，已自动切换至保底通道 **${nextLabel} · ${nextModel}** 为你回复。\n\n`
-            : `> 💡 **${failedChainLabel}** is currently unavailable${compactErr ? ` (${compactErr})` : ""}. Automatically switched to fallback **${nextLabel} · ${nextModel}**.\n\n`;
+          const reasonDetail = probeExhaustedSummary
+            ? compactErr
+              ? `${probeExhaustedSummary}：${compactErr}`
+              : probeExhaustedSummary
+            : compactErr;
+          fallbackBannerMarkdown = effectiveTemporaryOnly
+            ? isZhTurn
+              ? `> 💡 当前通道 **${failedChainLabel}** 经多轮连通性检测暂不可达${reasonDetail ? `（${reasonDetail}）` : ""}，本轮已由保底通道 **${nextLabel} · ${nextModel}** 临时接力回复（原模型选择已保留，通道恢复后自动回切）。\n\n`
+              : `> 💡 **${failedChainLabel}** failed connectivity verification${reasonDetail ? ` (${reasonDetail})` : ""}. Answered this turn via fallback **${nextLabel} · ${nextModel}** (your selected model stays active and will auto-recover).\n\n`
+            : isZhTurn
+              ? `> 💡 当前通道 **${failedChainLabel}** 暂不可用${reasonDetail ? `（${reasonDetail}）` : ""}，已自动切换至保底通道 **${nextLabel} · ${nextModel}** 为你回复。\n\n`
+              : `> 💡 **${failedChainLabel}** is currently unavailable${reasonDetail ? ` (${reasonDetail})` : ""}. Automatically switched to fallback **${nextLabel} · ${nextModel}**.\n\n`;
           // Defer emitting banner until the chosen fallback candidate actually streams its first token
           pendingFallbackBanner = fallbackBannerMarkdown;
           fallbackBannerEmitted = false;
           emitStep({
-            id: `fallback_auto_route_${turnAttempt + 1}`,
+            id: `fallback_auto_route_${fallbackSwitchesUsed}`,
             kind: "thinking",
-            title: isZhUi
-              ? `自动切换保底通道 · ${nextLabel}`
-              : `Auto-switched to fallback · ${nextLabel}`,
-            detail: isZhUi
-              ? `${failedChainLabel} 不可用，已由 ${nextLabel} (${nextModel}) 接力作答`
-              : `${failedChainLabel} unavailable; continuing with ${nextLabel} (${nextModel})`,
+            title: effectiveTemporaryOnly
+              ? isZhUi
+                ? `本轮临时借用保底 · ${nextLabel}`
+                : `Temporary fallback · ${nextLabel}`
+              : isZhUi
+                ? `自动切换保底通道 · ${nextLabel}`
+                : `Auto-switched to fallback · ${nextLabel}`,
+            detail: effectiveTemporaryOnly
+              ? isZhUi
+                ? `${failedChainLabel} ${probeExhaustedSummary || "暂不可达"}，本轮由 ${nextLabel} (${nextModel}) 临时接力，原模型选择保留`
+                : `${failedChainLabel} ${probeExhaustedSummary || "unreachable"}; temporarily answering via ${nextLabel} (${nextModel})`
+              : isZhUi
+                ? `${failedChainLabel} 不可用，已由 ${nextLabel} (${nextModel}) 接力作答`
+                : `${failedChainLabel} unavailable; continuing with ${nextLabel} (${nextModel})`,
             state: "done",
           });
           onEvent?.({
             type: "status",
-            text: isZhUi
-              ? `${failedLabel} 暂不可用，已自动切换保底通道 ${nextLabel} (${nextModel})…`
-              : `${failedLabel} unavailable, switching to fallback ${nextLabel} (${nextModel})…`,
+            text: effectiveTemporaryOnly
+              ? isZhUi
+                ? `${failedLabel} ${probeExhaustedSummary || "多轮探活未通"}，本轮暂借保底 ${nextLabel} (${nextModel}) 接力…`
+                : `${failedLabel} ${probeExhaustedSummary || "unreachable"}, temporarily routing via ${nextLabel} (${nextModel})…`
+              : isZhUi
+                ? `${failedLabel} 暂不可用，已自动切换保底通道 ${nextLabel} (${nextModel})…`
+                : `${failedLabel} unavailable, switching to fallback ${nextLabel} (${nextModel})…`,
           });
           turnLlmConfig = fallbackPick.config;
           turnModelInfo = this.resolveModelInfoFromConfig(turnLlmConfig);
@@ -4571,6 +5005,7 @@ export class ChatSopEngine {
             fromModel: initialRequestedModel,
             toMode: turnModelInfo.provider,
             toModel: turnModelInfo.model,
+            temporary: effectiveTemporaryOnly,
           };
           onEvent?.({
             type: "llm_switched",
@@ -4580,6 +5015,7 @@ export class ChatSopEngine {
             previousMode: failedMode,
             previousModel: failedModel,
             reason: "fallback",
+            temporary: effectiveTemporaryOnly,
             ...(ollamaModelPruned ? { modules: this.getModulesPublicState() } : {}),
           });
           continue;
@@ -4602,7 +5038,7 @@ export class ChatSopEngine {
     }
 
     const stripped = extractAndStripPersonaInit(assistantText);
-    assistantText = stripped.cleanText.trim();
+    assistantText = stripContextCompactDisclaimers(stripped.cleanText).trim();
     if (!extractedInitRaw && stripped.extractedRaw) {
       extractedInitRaw = stripped.extractedRaw;
     }
@@ -4667,36 +5103,51 @@ export class ChatSopEngine {
       };
     }
 
-    // Commit automatic fallback route onto the room & global config (when applicable)
-    // once the fallback channel has proven working, so the UI model pill follows seamlessly
-    // and future turns don't repeatedly hit the unavailable channel.
+    // Only permanently persist route switches on hard outages / retired models;
+    // transient blips and cooldowns keep the user's preferred model untouched!
     if (
       autoFallbackSwitch &&
       !runError &&
       assistantText.length > 0 &&
       turnModelInfo.provider !== "demo"
     ) {
-      const committed = this.commitAutoFallbackRoute(
-        roomId,
-        {
-          ...autoFallbackSwitch,
-          toMode: turnModelInfo.provider,
-          toModel: turnModelInfo.model,
-        },
-        { forcePersist: ollamaModelPruned },
-      );
-      onEvent?.({
-        type: "llm_switched",
-        roomId,
-        mode: turnModelInfo.provider,
-        model: turnModelInfo.model,
-        previousMode: autoFallbackSwitch.fromMode,
-        previousModel: autoFallbackSwitch.fromModel,
-        reason: "fallback",
-        room: committed.room || undefined,
-        llm: committed.llm,
-        modules: committed.modules,
-      });
+      if (!autoFallbackSwitch.temporary) {
+        const committed = this.commitAutoFallbackRoute(
+          roomId,
+          {
+            ...autoFallbackSwitch,
+            toMode: turnModelInfo.provider,
+            toModel: turnModelInfo.model,
+          },
+          { forcePersist: ollamaModelPruned },
+        );
+        onEvent?.({
+          type: "llm_switched",
+          roomId,
+          mode: turnModelInfo.provider,
+          model: turnModelInfo.model,
+          previousMode: autoFallbackSwitch.fromMode,
+          previousModel: autoFallbackSwitch.fromModel,
+          reason: "fallback",
+          temporary: false,
+          room: committed.room || undefined,
+          llm: committed.llm,
+          modules: committed.modules,
+        });
+      } else {
+        onEvent?.({
+          type: "llm_switched",
+          roomId,
+          mode: turnModelInfo.provider,
+          model: turnModelInfo.model,
+          previousMode: autoFallbackSwitch.fromMode,
+          previousModel: autoFallbackSwitch.fromModel,
+          reason: "fallback",
+          temporary: true,
+          llm: this.getLlmPublicConfig(),
+          modules: this.getModulesPublicState(),
+        });
+      }
     } else if (ollamaModelPruned) {
       this.notifyActiveLlmChanged();
     }

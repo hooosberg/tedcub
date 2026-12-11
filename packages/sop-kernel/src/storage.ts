@@ -12,15 +12,18 @@ import type {
   ChatDatasetRecord,
   ChatMessage,
   ChatRoomKind,
+  ExecutionStep,
   GlobalMessageSearchHit,
   GlobalMessageSearchResult,
   GlobalMessageSearchRoomGroup,
+  InflightTurnRecord,
   PagedDatasetResult,
   PagedTrashResult,
   Persona,
   ScheduledTask,
   ScheduledTaskStatus,
   SquadDispatchRunRecord,
+  TaskPlanStep,
   TrailEntry,
   TrailSign,
   TrashCharacterItem,
@@ -277,6 +280,22 @@ export class LocalSopStorage {
         ON scheduled_tasks(status, next_run_ts);
       CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_room
         ON scheduled_tasks(room_id, updated_at DESC);
+
+      CREATE TABLE IF NOT EXISTS inflight_turns (
+        room_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        segment_id TEXT NOT NULL,
+        user_text TEXT NOT NULL,
+        partial_text TEXT NOT NULL DEFAULT '',
+        steps_json TEXT,
+        plan_json TEXT,
+        persona_id TEXT,
+        status TEXT NOT NULL,
+        started_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_inflight_turns_status
+        ON inflight_turns(status, updated_at DESC);
     `);
 
     this.ensurePersonasColumns();
@@ -2011,6 +2030,79 @@ export class LocalSopStorage {
       }
     }
     return out;
+  }
+
+  // ==================== In-flight 1v1 / Single-Turn Crash Recovery ====================
+
+  upsertInflightTurn(record: InflightTurnRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO inflight_turns (
+           room_id, run_id, segment_id, user_text, partial_text,
+           steps_json, plan_json, persona_id, status, started_at, updated_at
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(room_id) DO UPDATE SET
+           run_id = excluded.run_id,
+           segment_id = excluded.segment_id,
+           user_text = excluded.user_text,
+           partial_text = excluded.partial_text,
+           steps_json = excluded.steps_json,
+           plan_json = excluded.plan_json,
+           persona_id = excluded.persona_id,
+           status = excluded.status,
+           started_at = excluded.started_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.roomId,
+        record.runId,
+        record.segmentId,
+        record.userText,
+        record.partialText || "",
+        record.steps ? JSON.stringify(record.steps) : null,
+        record.plan ? JSON.stringify(record.plan) : null,
+        record.personaId || null,
+        record.status,
+        record.startedAt,
+        record.updatedAt,
+      );
+  }
+
+  deleteInflightTurn(roomId: string): void {
+    if (!roomId) return;
+    this.db.prepare("DELETE FROM inflight_turns WHERE room_id = ?").run(roomId);
+  }
+
+  listInflightTurns(): InflightTurnRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM inflight_turns ORDER BY updated_at DESC")
+      .all() as Array<{
+      room_id: string;
+      run_id: string;
+      segment_id: string;
+      user_text: string;
+      partial_text: string;
+      steps_json: string | null;
+      plan_json: string | null;
+      persona_id: string | null;
+      status: string;
+      started_at: number;
+      updated_at: number;
+    }>;
+    return rows.map((r) => ({
+      roomId: r.room_id,
+      runId: r.run_id,
+      segmentId: r.segment_id,
+      userText: r.user_text,
+      partialText: r.partial_text || "",
+      ...(r.steps_json ? { steps: safeParseJson<ExecutionStep[] | undefined>(r.steps_json, undefined) } : {}),
+      ...(r.plan_json ? { plan: safeParseJson<TaskPlanStep[] | undefined>(r.plan_json, undefined) } : {}),
+      ...(r.persona_id ? { personaId: r.persona_id } : {}),
+      status: r.status === "interrupted" ? "interrupted" : "running",
+      startedAt: r.started_at,
+      updatedAt: r.updated_at,
+    }));
   }
 
   deleteScheduledTask(id: string): boolean {

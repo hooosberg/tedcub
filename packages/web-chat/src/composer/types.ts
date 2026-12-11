@@ -22,6 +22,9 @@ export interface ComposerSuggestion {
   sublabel: string;
   avatar: string;
   badge?: string;
+  pinned?: boolean;
+  /** Optional extra keywords used when filtering by `@query` (e.g. role, bio, full name). */
+  searchText?: string;
   /** When true, clicking this item immediately inserts & closes instead of toggling multi-select (e.g. `@所有人`). */
   disableMultiSelect?: boolean;
 }

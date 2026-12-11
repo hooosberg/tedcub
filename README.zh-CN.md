@@ -44,7 +44,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.13）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.14）</strong></summary>
+
+- **v0.1.14 — 多阶段通道探活熔断、流式断点无缝还原与六层架构检视器**：将单一超时切模型升级为行业标准多阶段连通性探活与熔断健康引擎（`healthy` / `flaky` / `cooling` / `unavailable`，支持多轮退避重试与半开复检，避免上游短期波动误切模型），并在模型设置页新增一键通道健康评估；新增轻量 SQLite 流式轮次断点落盘（`inflight-recovery`），切房或刷新重连秒级还原已输出正文与思考瀑布流（不再从头重播）；精修执行态分类避免探活/工具自愈被误报为异常；重构插件与架构面板对齐 Tedcub 六层拓扑；校准 `@` 提及置顶与实时运行态排序。
 
 - **v0.1.13 — PDF 自适应预览、MCP 排障增强、切段防误触发与本地安全加固**：新增基于 `pdfjs-dist` 的右侧分栏/全屏自适应最大宽度 PDF 预览器；补全 `tedcub-memory` MCP 多别名容错（`tedcub_register_asset` 等）、`file://` + `#L行号` 路径兼容与 `tool-errors.jsonl` 诊断过滤面板；加固外接 CLI 累计流量水位归一化与禁用 `/compact` 提示规则；优化侧栏置顶折叠与运行态排序；默认锁定 `127.0.0.1` 回环监听、限制本机 CORS 并扩充敏感密钥路径拦截。
 

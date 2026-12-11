@@ -54,6 +54,7 @@ import {
   type InteractivePromptSubmitDetail,
 } from "./InteractivePromptTray";
 import { TaskPlanTray, type LiveTaskPlanState } from "./TaskPlanTray";
+import { classifyExecutionPhase, getPhasePhrases } from "../utils/execution-status";
 import {
   extractArtifactsFromMessage,
   isLikelyLocalFilePath,
@@ -2080,7 +2081,7 @@ export function ChatStage({
                             {
                               id: "boot",
                               kind: "thinking",
-                              title: language === "en" ? "Thinking" : "正在思考",
+                              title: language === "en" ? "Warming up" : "正在梳理思路",
                               state: "active",
                             },
                           ]
@@ -2088,6 +2089,7 @@ export function ChatStage({
                     live
                     startedAt={streamingStartedAt}
                     hasStartedText={Boolean(streamingText)}
+                    hasPendingApproval={pendingApprovals.length > 0}
                   />
 
                   {pendingApprovals.length > 0 && onResolveApproval && (
@@ -2163,7 +2165,13 @@ export function ChatStage({
                         ) : (
                           <span className="inline-flex items-center gap-1 text-slate-500">
                             <Loader2 className="h-3 w-3 animate-spin" />
-                            {m.status === "streaming" ? "输入中" : "思考中"}
+                            {m.status === "streaming"
+                              ? language === "en"
+                                ? "Writing"
+                                : "撰写回复中"
+                              : language === "en"
+                                ? "Thinking"
+                                : "独立思考中"}
                           </span>
                         )}
                       </span>
@@ -2292,9 +2300,24 @@ export function ChatStage({
               }
               placeholder={
                 sending || reviewRunning
-                  ? language === "en"
-                    ? "Running… type to append & merge mid-flight, or press Esc to stop"
-                    : "AI 思考/执行中… 可直接输入追加想法点击发送（断点续传），或按 Esc 停止"
+                  ? (() => {
+                      const livePhaseLabel = reviewRunning
+                        ? language === "en"
+                          ? "Parallel review in progress"
+                          : "并行交叉审核中"
+                        : getPhasePhrases(
+                            classifyExecutionPhase({
+                              live: true,
+                              hasStartedText: Boolean(streamingText),
+                              hasPendingApproval: pendingApprovals.length > 0,
+                              steps: streamingSteps,
+                            }),
+                            language,
+                          )[0];
+                      return language === "en"
+                        ? `${livePhaseLabel}… type to append & merge mid-flight, or press Esc to stop`
+                        : `${livePhaseLabel}… 可直接输入追加想法点击发送（断点续传），或按 Esc 停止`;
+                    })()
                   : isGroup
                     ? !defaultGroupSpeaker?.isPipelineCoordinated && defaultGroupSpeaker?.persona
                       ? language === "en"

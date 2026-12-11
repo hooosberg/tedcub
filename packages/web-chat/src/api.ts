@@ -207,6 +207,41 @@ export type LlmProviderMode =
   | "openai-compatible"
   | "demo";
 
+export type ChannelCircuitState = "healthy" | "flaky" | "cooling" | "unavailable";
+
+export interface ChannelHealthStatus {
+  mode: LlmProviderMode;
+  circuitState: ChannelCircuitState;
+  fluencyScore: number;
+  successCount: number;
+  failureCount: number;
+  consecutiveFailures: number;
+  successRate: number | null;
+  avgTtftMs: number | null;
+  avgLatencyMs: number | null;
+  lastLatencyMs: number | null;
+  cooldownUntil: string | null;
+  cooldownRemainingSec: number;
+  lastOkAt: string | null;
+  lastErrorAt: string | null;
+  lastErrorKind: string | null;
+  lastErrorMessage: string | null;
+  lastProbe: {
+    ok: boolean;
+    latencyMs: number;
+    detail?: string;
+    error?: string;
+    probedAt: string;
+    stage?: "local" | "binary" | "dns_tcp_tls" | "http_status" | "auth" | "protocol";
+    httpStatus?: number;
+    reachable?: boolean;
+    retryable?: boolean;
+    targetUrl?: string;
+  } | null;
+  statusLabelZh: string;
+  statusLabelEn: string;
+}
+
 export interface FallbackPolicyStatus {
   configuredModuleId: LlmProviderMode | null;
   effectiveModuleId: LlmProviderMode | null;
@@ -241,6 +276,7 @@ export interface HealthInfo {
     availableModels: ZenGateModelInfo[];
     geminiCliModels?: string[];
     fallback?: FallbackPolicyStatus;
+    channelHealth?: Record<string, ChannelHealthStatus>;
   };
   modules?: ProviderModulePublicState[];
   providers?: Array<ProviderPluginDescriptor & { active: boolean }>;
@@ -364,6 +400,7 @@ export interface LlmSwitchedEvent {
   previousMode: LlmProviderMode;
   previousModel: string;
   reason: "fallback";
+  temporary?: boolean;
   room?: VirtualRoom;
   llm?: HealthInfo["llm"];
   modules?: ProviderModulePublicState[];
@@ -1784,6 +1821,18 @@ export const api = {
     }>("/api/config/llm/fallback", {
       method: "PUT",
       body: JSON.stringify({ moduleId }),
+    }),
+
+  evaluateLlmChannels: (timeoutMs?: number) =>
+    jsonFetch<{
+      ok: boolean;
+      channels: ChannelHealthStatus[];
+      evaluatedAt: string;
+      llm: HealthInfo["llm"];
+      modules: ProviderModulePublicState[];
+    }>("/api/config/llm/evaluate", {
+      method: "POST",
+      body: JSON.stringify(typeof timeoutMs === "number" ? { timeoutMs } : {}),
     }),
 
   updateContextConfig: (payload: Partial<ContextStrategyConfig>) =>

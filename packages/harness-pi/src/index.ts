@@ -16,5 +16,6 @@ export * from "./gemini-cli.js";
 export * from "./external-cli.js";
 export * from "./summary.js";
 export * from "./room-auth.js";
+export * from "./channel-health.js";
 export * from "./context-plugins/index.js";
 export * from "./engine.js";

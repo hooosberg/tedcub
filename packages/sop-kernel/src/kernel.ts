@@ -52,6 +52,7 @@ import type {
   ConversationSummaryBaton,
   ExecutionStep,
   GlobalMessageSearchResult,
+  InflightTurnRecord,
   InteractivePromptPayload,
   KernelConfig,
   LogicalAsset,
@@ -1600,6 +1601,9 @@ export class SopKernel {
     }
 
     const deleted = this.storage.deleteRoom(roomId);
+    if (deleted) {
+      this.storage.deleteInflightTurn(roomId);
+    }
 
     // Clean up orphaned persona if deleting a direct room
     if (deleted && room.kind === "direct" && room.primaryPersonaId) {
@@ -1653,6 +1657,8 @@ export class SopKernel {
         personas: res.personas,
       };
     }
+
+    this.storage.deleteInflightTurn(roomId);
 
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
@@ -4201,6 +4207,18 @@ export class SopKernel {
 
   listSquadRuns(limit = 50): SquadDispatchRunRecord[] {
     return this.storage.listSquadRuns(limit);
+  }
+
+  upsertInflightTurn(record: InflightTurnRecord): void {
+    this.storage.upsertInflightTurn(record);
+  }
+
+  deleteInflightTurn(roomId: string): void {
+    this.storage.deleteInflightTurn(roomId);
+  }
+
+  listInflightTurns(): InflightTurnRecord[] {
+    return this.storage.listInflightTurns();
   }
 
   findLatestSquadRunForRoom(roomId: string): SquadDispatchRunRecord | null {

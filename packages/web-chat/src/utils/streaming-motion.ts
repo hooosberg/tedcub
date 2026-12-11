@@ -90,6 +90,15 @@ export function useFramePacedText(
     }
 
     const prev = prevTargetRef.current;
+    // If target jumps straight from empty to a large snapshot (>80 chars, e.g., reattaching to
+    // an in-flight turn or restoring a cached snapshot), reveal immediately instead of replaying from char 0.
+    if (!prev && targetText.length > 80) {
+      budgetRef.current = 0;
+      shownLenRef.current = targetText.length;
+      setShownLen(targetText.length);
+      prevTargetRef.current = targetText;
+      return;
+    }
     if (
       resetOnPrefixMismatch &&
       (targetText.length < prev.length ||

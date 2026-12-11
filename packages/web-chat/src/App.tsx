@@ -896,6 +896,46 @@ export default function App() {
   const backgroundRunningRoomIdsRef = useRef<string[]>(backgroundRunningRoomIds);
   backgroundRunningRoomIdsRef.current = backgroundRunningRoomIds;
   const roomMessagesCacheRef = useRef<Map<string, SegmentResponse>>(new Map());
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
+  interface RoomLiveTurnSnapshot {
+    kind: "chat" | "group_review";
+    runId: string;
+    startedAt: number | null;
+    steps: ExecutionStep[];
+    text: string;
+    plan: LiveTaskPlanState | null;
+    persona: Persona | null;
+    pendingApprovals: PendingApprovalRequest[];
+    interactivePrompt: { roomId: string; prompt: InteractivePromptPayload } | null;
+    review: LiveReviewState | null;
+    optimisticUserMsg?: ChatMessage;
+  }
+  const roomLiveTurnCacheRef = useRef<Map<string, RoomLiveTurnSnapshot>>(new Map());
+  const liveForegroundRef = useRef({
+    sending: false,
+    reviewRunning: false,
+    streamingText: "",
+    streamingSteps: [] as ExecutionStep[],
+    pendingApprovals: [] as PendingApprovalRequest[],
+    streamingPersona: null as Persona | null,
+    streamingStartedAt: null as number | null,
+    liveTaskPlan: null as LiveTaskPlanState | null,
+    liveInteractivePrompt: null as { roomId: string; prompt: InteractivePromptPayload } | null,
+    liveReview: null as LiveReviewState | null,
+  });
+  liveForegroundRef.current = {
+    sending,
+    reviewRunning,
+    streamingText,
+    streamingSteps,
+    pendingApprovals,
+    streamingPersona,
+    streamingStartedAt,
+    liveTaskPlan,
+    liveInteractivePrompt,
+    liveReview,
+  };
   const liveRoomRunIdsRef = useRef<Record<string, string>>({});
   const notifiedNoticeKeysRef = useRef<Set<string>>(new Set());
 
@@ -941,6 +981,7 @@ export default function App() {
 
   const clearLiveRoomTurnStatus = useCallback((roomId: string) => {
     if (!roomId) return;
+    roomLiveTurnCacheRef.current.delete(roomId);
     setLiveRoomTurnStatuses((prev) => {
       if (!(roomId in prev)) return prev;
       const next = { ...prev };
@@ -1094,24 +1135,41 @@ export default function App() {
   );
 
   const applyLlmSwitchedEvent = useCallback((ev: LlmSwitchedEvent) => {
-    if (ev.room) {
-      const updatedRoom = ev.room;
-      setRooms((prev) =>
-        prev.some((r) => r.id === updatedRoom.id)
-          ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
-          : [updatedRoom, ...prev],
-      );
-    } else if (ev.roomId) {
-      setRooms((prev) =>
-        prev.map((r) =>
-          r.id === ev.roomId
-            ? { ...r, preferredLlm: { mode: ev.mode, model: ev.model } }
-            : r,
-        ),
-      );
+    if (!ev.temporary) {
+      if (ev.room) {
+        const updatedRoom = ev.room;
+        setRooms((prev) =>
+          prev.some((r) => r.id === updatedRoom.id)
+            ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+            : [updatedRoom, ...prev],
+        );
+      } else if (ev.roomId) {
+        setRooms((prev) =>
+          prev.map((r) =>
+            r.id === ev.roomId
+              ? { ...r, preferredLlm: { mode: ev.mode, model: ev.model } }
+              : r,
+          ),
+        );
+      }
     }
     setHealth((prev) => {
       if (!prev) return prev;
+      if (ev.temporary) {
+        // Temporary single-turn failover: refresh channelHealth & modules WITHOUT overwriting primary mode/model
+        if (!ev.llm && !ev.modules) return prev;
+        return {
+          ...prev,
+          llm: ev.llm
+            ? {
+                ...ev.llm,
+                mode: prev.llm.mode,
+                model: prev.llm.model,
+              }
+            : prev.llm,
+          modules: ev.modules ?? prev.modules,
+        };
+      }
       if (ev.llm || ev.modules) {
         return {
           ...prev,
@@ -2678,6 +2736,7 @@ export default function App() {
     }
     activeTurnRoomIdRef.current = "";
     activeTurnRunIdRef.current = "";
+    roomLiveTurnCacheRef.current.clear();
     setSending(false);
     setReviewRunning(false);
     setLiveReview(null);
@@ -2692,19 +2751,45 @@ export default function App() {
   }, [clearStopFallbackTimer]);
 
   const detachForegroundTurnToBackground = useCallback(() => {
-    if (!sending && !reviewRunning) return;
+    const fg = liveForegroundRef.current;
+    if (!fg.sending && !fg.reviewRunning) return;
     const runningRoomId = activeTurnRoomIdRef.current || activeRoomIdRef.current;
+    const runningRunId = activeTurnRunIdRef.current || (runningRoomId ? liveRoomRunIdsRef.current[runningRoomId] || "" : "");
     const streamCtrl = activeStreamAbortRef.current;
 
-    if (runningRoomId && (sending || reviewRunning)) {
+    if (runningRoomId && (fg.sending || fg.reviewRunning)) {
       const bgState: LiveRoomTurnStatus =
-        pendingApprovals.length > 0 ? "waiting_approval" : "typing";
+        fg.pendingApprovals.length > 0 ? "waiting_approval" : "typing";
       setLiveRoomTurnStatuses((prev) =>
         prev[runningRoomId] === bgState ? prev : { ...prev, [runningRoomId]: bgState },
       );
       setBackgroundRunningRoomIds((prev) =>
         prev.includes(runningRoomId) ? prev : [...prev, runningRoomId],
       );
+      const currentMsgs = messagesRef.current;
+      const optimisticUserMsg = [...currentMsgs]
+        .reverse()
+        .find(
+          (m) =>
+            m.role === "user" &&
+            (m.id.startsWith("temp_") || m.id.startsWith("reattach_temp_")),
+        );
+      roomLiveTurnCacheRef.current.set(runningRoomId, {
+        kind: fg.reviewRunning ? "group_review" : "chat",
+        runId: runningRunId,
+        startedAt: fg.streamingStartedAt,
+        steps: fg.streamingSteps,
+        text: fg.streamingText,
+        plan: fg.liveTaskPlan && fg.liveTaskPlan.roomId === runningRoomId ? fg.liveTaskPlan : null,
+        persona: fg.streamingPersona,
+        pendingApprovals: fg.pendingApprovals,
+        interactivePrompt:
+          fg.liveInteractivePrompt && fg.liveInteractivePrompt.roomId === runningRoomId
+            ? fg.liveInteractivePrompt
+            : null,
+        review: fg.liveReview,
+        ...(optimisticUserMsg ? { optimisticUserMsg } : {}),
+      });
     }
 
     clearStopFallbackTimer();
@@ -2725,7 +2810,8 @@ export default function App() {
     setStreamingPersona(null);
     setStreamingStartedAt(null);
     setLiveTaskPlan(null);
-  }, [sending, reviewRunning, pendingApprovals.length, clearStopFallbackTimer]);
+    setLiveInteractivePrompt(null);
+  }, [clearStopFallbackTimer]);
 
   const handleStartDraft = (prefillText = "", options?: { skipDetach?: boolean }) => {
     if (!options?.skipDetach && (sending || reviewRunning)) {
@@ -2774,14 +2860,37 @@ export default function App() {
     setDraftMode(false);
     setDraftNotices([]);
     const cachedSeg = roomMessagesCacheRef.current.get(roomId);
+    const isStillRunning =
+      Boolean(liveRoomTurnStatusesRef.current[roomId]) ||
+      backgroundRunningRoomIdsRef.current.includes(roomId) ||
+      Boolean(liveRoomRunIdsRef.current[roomId]);
+    const cachedLive = isStillRunning ? roomLiveTurnCacheRef.current.get(roomId) : undefined;
+    roomLiveTurnCacheRef.current.delete(roomId);
+
+    const baseCachedMsgs = cachedSeg
+      ? (() => {
+          const pendingNotices = pendingRoomNoticesRef.current[roomId] || [];
+          return pendingNotices.length > 0
+            ? [...cachedSeg.messages, ...pendingNotices]
+            : cachedSeg.messages;
+        })()
+      : [];
+    const optMsg = cachedLive?.optimisticUserMsg;
+    const hasOptAlready = optMsg
+      ? baseCachedMsgs.some(
+          (m) =>
+            m.id === optMsg.id ||
+            (m.role === "user" && m.content.trim() === optMsg.content.trim()),
+        )
+      : true;
+    const hydratedCachedMsgs =
+      optMsg && !hasOptAlready ? [...baseCachedMsgs, optMsg] : baseCachedMsgs;
+
     if (cachedSeg) {
-      const pendingNotices = pendingRoomNoticesRef.current[roomId] || [];
-      setMessages(
-        pendingNotices.length > 0 ? [...cachedSeg.messages, ...pendingNotices] : cachedSeg.messages,
-      );
+      setMessages(hydratedCachedMsgs);
       syncSegmentPaginationState(roomId, cachedSeg);
     } else {
-      setMessages([]);
+      setMessages(optMsg ? [optMsg] : []);
       setViewingSegmentRoomId(null);
       setOldestPrevSegId(null);
       setHasMoreOlderMessages(false);
@@ -2791,7 +2900,36 @@ export default function App() {
       setViewingSegmentTopic(undefined);
     }
     setActiveRoomId(roomId);
-    setLiveReview(null);
+    if (cachedLive) {
+      activeTurnRoomIdRef.current = roomId;
+      activeTurnRunIdRef.current = cachedLive.runId;
+      setStopping(false);
+      if (cachedLive.kind === "group_review") {
+        setSending(false);
+        setReviewRunning(true);
+        setLiveReview(cachedLive.review);
+        setStreamingText("");
+        setStreamingSteps([]);
+        setPendingApprovals([]);
+        setStreamingPersona(null);
+        setStreamingStartedAt(null);
+        setLiveTaskPlan(null);
+        setLiveInteractivePrompt(null);
+      } else {
+        setReviewRunning(false);
+        setLiveReview(null);
+        setSending(true);
+        setStreamingStartedAt(cachedLive.startedAt || Date.now());
+        setStreamingSteps(cachedLive.steps);
+        setStreamingText(cachedLive.text);
+        setStreamingPersona(cachedLive.persona);
+        setPendingApprovals(cachedLive.pendingApprovals);
+        setLiveTaskPlan(cachedLive.plan);
+        setLiveInteractivePrompt(cachedLive.interactivePrompt);
+      }
+    } else {
+      setLiveReview(null);
+    }
     setShowSummaryBaton(false);
     setShowSearch(false);
     setMobileSidebarOpen(false);
@@ -5082,6 +5220,31 @@ export default function App() {
       requestAnimationFrame(() => composerRef.current?.focus());
       return;
     }
+
+    // Fast-path 0ms switch: if an unarchived direct room already exists locally, switch synchronously
+    // instead of blocking the UI on a redundant openDirectChat round-trip.
+    const existingDirect = roomsRef.current.find(
+      (r) =>
+        !r.archived &&
+        r.kind !== "group" &&
+        (r.primaryPersonaId === persona.id || r.personas[0]?.id === persona.id),
+    );
+    const matchesExistingCleanly = Boolean(
+      existingDirect &&
+        (effectiveObserveOnly
+          ? !contextGroupId ||
+            existingDirect.parentGroupId === contextGroupId ||
+            existingDirect.userInitiatedDirect
+          : existingDirect.userInitiatedDirect && !existingDirect.parentGroupId),
+    );
+    if (existingDirect && matchesExistingCleanly) {
+      handleSelectRoom(existingDirect.id);
+      if (!effectiveObserveOnly) {
+        requestAnimationFrame(() => composerRef.current?.focus());
+      }
+      return;
+    }
+
     try {
       const res = await api.openDirectChat(persona.id, {
         observeOnly: effectiveObserveOnly,
@@ -5095,21 +5258,7 @@ export default function App() {
         setRooms(res.rooms);
       }
       setPersonas(res.personas);
-      if ((sending || reviewRunning) && res.room.id !== activeRoomId) {
-        detachForegroundTurnToBackground();
-      }
-      setActiveRail("chats");
-      clearUnreadRoomStatus(res.room.id);
-      setDraftMode(false);
-      setDraftNotices([]);
-      setViewingSegmentRoomId(null);
-      setOldestPrevSegId(null);
-      setHasMoreOlderMessages(false);
-      setOlderCursor(null);
-      setNextSegId(null);
-      setViewingSegmentId(null);
-      setViewingSegmentTopic(undefined);
-      setActiveRoomId(res.room.id);
+      handleSelectRoom(res.room.id);
       loadComposerDraftForKey(res.room.id);
       if (!effectiveObserveOnly) {
         requestAnimationFrame(() => composerRef.current?.focus());
@@ -5132,25 +5281,7 @@ export default function App() {
         const res = await api.updateRoom(room.id, { archived: false });
         setRooms(res.rooms);
       }
-      if ((sending || reviewRunning) && room.id !== activeRoomId) {
-        detachForegroundTurnToBackground();
-      }
-      setActiveRail("chats");
-      clearUnreadRoomStatus(room.id);
-      setDraftMode(false);
-      setDraftNotices([]);
-      setViewingSegmentRoomId(null);
-      setOldestPrevSegId(null);
-      setHasMoreOlderMessages(false);
-      setOlderCursor(null);
-      setNextSegId(null);
-      setViewingSegmentId(null);
-      setViewingSegmentTopic(undefined);
-      if (room.kind === "group" || room.personas.length > 1) {
-        setPreferredSquadGroupId(room.id);
-      }
-      setActiveRoomId(room.id);
-      loadComposerDraftForKey(room.id);
+      handleSelectRoom(room.id);
     } catch (err) {
       const msg =
         language === "en"
@@ -5762,6 +5893,34 @@ export default function App() {
       formattedReply: string,
       detail?: { promptId: string; selectedOptionIds: string[]; customText?: string },
     ) => {
+      if (detail?.promptId?.startsWith("inflight_resume:")) {
+        const picked = detail.selectedOptionIds[0];
+        const custom = (detail.customText || "").trim();
+        if (picked === "dismiss" && !custom) {
+          if (activeInteractivePrompt) {
+            const promptId = activeInteractivePrompt.id;
+            setDismissedPromptIds((prev) => {
+              if (prev[promptId]) return prev;
+              const next = { ...prev, [promptId]: true };
+              saveDismissedPromptIds(next);
+              return next;
+            });
+          }
+          return;
+        }
+        if (picked === "continue" && !custom) {
+          const resumeMsg =
+            language === "en"
+              ? "Please continue from the interrupted checkpoint above and complete the remaining work without repeating what was already done."
+              : "请从上面的中断断点继续完成剩余部分，无需重复已完成的内容。";
+          await handleSend(resumeMsg, []);
+          return;
+        }
+        if (custom) {
+          await handleSend(custom, []);
+          return;
+        }
+      }
       if (detail?.promptId?.startsWith("squad_bp:") && pausedSquadRecord) {
         const picked = detail.selectedOptionIds[0];
         if (picked === "resume") {
@@ -6292,6 +6451,7 @@ export default function App() {
                     hub={hub}
                     health={health}
                     rooms={rooms}
+                    runningRoomIds={backgroundRunningRoomIds}
                     enableMentions={uiPlugins["persona-mention"]}
                     leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
                     onExpandLeftSidebar={handleCollapseRightPane}

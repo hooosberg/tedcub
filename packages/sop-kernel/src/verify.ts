@@ -16,20 +16,16 @@ async function main() {
     });
     const engine = new ChatSopEngine(kernel, { mode: "demo" });
 
-    // 1. Virtual project without any physical folder binding
-    const room = kernel.createRoom({
-      name: "无感切段验证群",
-      goal: "验证跨段 SOP 状态保持与工具硬抑制拦截",
-    });
-    assert.equal(room.activeSegmentId, "seg_001");
-
-    // 2. Create a custom persona in-room
-    const persona = kernel.addPersona(room.id, {
+    // 1. Virtual 1v1 direct chat without any physical folder binding
+    const persona = kernel.createPersona({
       name: "毒舌产品经理",
       role: "交互挑刺",
       avatar: "🌶️",
       systemPrompt: "说话一针见血，专挑交互拧巴的地方。",
     });
+    const room = kernel.openDirectChatForPersona(persona.id).room;
+    kernel.updateRunState(room.id, { goal: "验证跨段 SOP 状态保持与工具硬抑制拦截" });
+    assert.equal(room.activeSegmentId, "seg_001");
     assert.equal(kernel.getRoom(room.id)?.activePersonaId, persona.id);
 
     // 3. Send a turn that records a decision & triggers Auto-Rollover

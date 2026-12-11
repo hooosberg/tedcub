@@ -96,6 +96,12 @@ export interface RoomTurnStatusEvent {
 
 export type GlobalTurnStatusSubscriber = (ev: RoomTurnStatusEvent) => void;
 
+export interface ActiveTurnHubHooks {
+  onRunBound?: (run: ActiveTurnRun) => void;
+  onRunEvent?: (run: ActiveTurnRun, ev: HubTurnEvent) => void;
+  onRunFinished?: (roomId: string, runId?: string) => void;
+}
+
 export interface ActiveTurnRun {
   kind: "chat" | "group_review";
   source?: "chat" | "schedule";
@@ -139,6 +145,8 @@ export class ActiveTurnHub {
   private readonly runIdCleanupTimers = new Map<string, NodeJS.Timeout>();
   private readonly preAbortedRunIds = new Map<string, NodeJS.Timeout>();
   private readonly globalSubscribers = new Set<GlobalTurnStatusSubscriber>();
+
+  constructor(private readonly hooks?: ActiveTurnHubHooks) {}
 
   private emitGlobalStatus(ev: RoomTurnStatusEvent): void {
     for (const sub of Array.from(this.globalSubscribers)) {
@@ -263,6 +271,11 @@ export class ActiveTurnHub {
     const changed = run.roomId !== roomId;
     run.roomId = roomId;
     this.runsByRoom.set(roomId, run);
+    try {
+      this.hooks?.onRunBound?.(run);
+    } catch {
+      // ignore persistence hook errors
+    }
     if (changed && run.status === "running" && !run.abortController.signal.aborted) {
       this.emitGlobalStatus({
         type: "turn_status",
@@ -296,13 +309,15 @@ export class ActiveTurnHub {
       run.room = ev.room;
     } else if (ev.type === "llm_switched") {
       run.model = ev.model;
-      if (ev.room) {
-        run.room = ev.room;
-      } else if (run.room) {
-        run.room = {
-          ...run.room,
-          preferredLlm: { mode: ev.mode, model: ev.model },
-        };
+      if (!ev.temporary) {
+        if (ev.room) {
+          run.room = ev.room;
+        } else if (run.room) {
+          run.room = {
+            ...run.room,
+            preferredLlm: { mode: ev.mode, model: ev.model },
+          };
+        }
       }
     } else if (ev.type === "step_upsert") {
       const idx = run.steps.findIndex((s) => s.id === ev.step.id);
@@ -470,7 +485,22 @@ export class ActiveTurnHub {
       }
     }
 
+    if (run.status === "running") {
+      try {
+        this.hooks?.onRunEvent?.(run, ev);
+      } catch {
+        // ignore persistence hook errors
+      }
+    }
+
     if (run.status !== "running") {
+      if (run.roomId) {
+        try {
+          this.hooks?.onRunFinished?.(run.roomId, run.runId);
+        } catch {
+          // ignore persistence hook errors
+        }
+      }
       run.subscribers.clear();
       this.markRunSettled(run);
       this.scheduleRunIdCleanup(run.runId);
@@ -626,6 +656,11 @@ export class ActiveTurnHub {
     this.markRunSettled(run);
     this.runsByRoom.delete(roomId);
     this.runsById.delete(run.runId);
+    try {
+      this.hooks?.onRunFinished?.(roomId, run.runId);
+    } catch {
+      // ignore persistence hook errors
+    }
     return true;
   }
 

@@ -263,6 +263,7 @@ export function ChatComposer({
   const internalRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = inputRefExternal ?? internalRef;
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mentionListRef = useRef<HTMLDivElement | null>(null);
 
   const [uploading, setUploading] = useState(false);
   const [dragActive, setDragActive] = useState(false);
@@ -699,6 +700,16 @@ export function ChatComposer({
     (!disabled || (streaming && allowSendWhileStreaming));
   const hasTopAttachmentsZone = attachments.length > 0 || dragActive;
 
+  useEffect(() => {
+    if (!activeTrigger || suggestions.length === 0) return;
+    const container = mentionListRef.current;
+    if (!container) return;
+    const target = container.querySelector<HTMLElement>(
+      `[data-suggestion-idx="${activeSuggestionIdx}"]`,
+    );
+    target?.scrollIntoView({ block: "nearest" });
+  }, [activeTrigger, suggestions.length, activeSuggestionIdx]);
+
   return (
     <div
       onDragOver={(e) => {
@@ -715,7 +726,7 @@ export function ChatComposer({
     >
       {/* Modular Context Editor Trigger Popover (`@` Persona Mention with Default Multi-Select) */}
       {activeTrigger && (
-        <div className="absolute bottom-full left-0 right-0 z-30 mb-2 flex max-h-72 flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xl">
+        <div className="absolute bottom-full left-0 right-0 z-30 mb-2 flex max-h-[min(22rem,52vh)] flex-col overflow-hidden rounded-2xl border border-slate-200/90 bg-white shadow-xl">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/70 px-3 py-1.5">
             <span className="text-[10.5px] font-medium text-slate-500">
               {activeTrigger.plugin.headerText}
@@ -728,7 +739,7 @@ export function ChatComposer({
             )}
           </div>
           {suggestions.length > 0 ? (
-            <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
+            <div ref={mentionListRef} className="min-h-0 flex-1 overflow-y-auto p-1.5">
               {suggestions.map((cand, idx) => {
                 const isMultiItem = Boolean(
                   activeTrigger.plugin.multiSelect && !cand.disableMultiSelect,
@@ -738,6 +749,7 @@ export function ChatComposer({
                   <button
                     key={cand.id}
                     type="button"
+                    data-suggestion-idx={idx}
                     onMouseDown={(e) => {
                       e.preventDefault();
                       applySuggestion(cand);
@@ -766,7 +778,13 @@ export function ChatComposer({
                           {cand.label}
                         </span>
                         {cand.badge && (
-                          <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                          <span
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              cand.pinned
+                                ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200/70"
+                                : "bg-slate-100 text-slate-500"
+                            }`}
+                          >
                             {cand.badge}
                           </span>
                         )}
@@ -1145,10 +1163,22 @@ export function ChatComposer({
                             const isViewing = modId === viewingModuleId;
                             const isCurrentActive = modId === effectiveMode;
                             const shortName = getProviderShortLabelForMode(modId, health, isZh);
+                            const ch = health.llm.channelHealth?.[modId];
+                            const healthDotClass =
+                              ch?.circuitState === "cooling" || ch?.circuitState === "flaky"
+                                ? "bg-amber-400"
+                                : ch?.circuitState === "unavailable" || !mod.available
+                                  ? "bg-rose-400"
+                                  : isCurrentActive
+                                    ? "bg-emerald-400"
+                                    : isViewing
+                                      ? "bg-white/60"
+                                      : "bg-slate-400/70";
                             return (
                               <button
                                 key={mod.id}
                                 type="button"
+                                title={ch ? (isZh ? ch.statusLabelZh : ch.statusLabelEn) : undefined}
                                 onClick={() => setPickerModuleId(modId)}
                                 className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
                                   isViewing
@@ -1156,17 +1186,7 @@ export function ChatComposer({
                                     : "bg-slate-100/80 text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
                                 }`}
                               >
-                                <span
-                                  className={`h-1.5 w-1.5 rounded-full ${
-                                    isCurrentActive
-                                      ? "bg-emerald-400"
-                                      : mod.available
-                                        ? isViewing
-                                          ? "bg-white/60"
-                                          : "bg-slate-400/70"
-                                        : "bg-amber-400"
-                                  }`}
-                                />
+                                <span className={`h-1.5 w-1.5 rounded-full ${healthDotClass}`} />
                                 <span>{shortName}</span>
                               </button>
                             );

@@ -232,6 +232,19 @@ export function LlmSettingsDialog({
   const [workspaceRootDir, setWorkspaceRootDir] = useState("");
   const [savingContext, setSavingContext] = useState(false);
   const [contextSavedFlash, setContextSavedFlash] = useState(false);
+  const [evaluatingChannels, setEvaluatingChannels] = useState(false);
+  const [lastEvaluatedAt, setLastEvaluatedAt] = useState<string | null>(null);
+
+  const handleEvaluateChannels = async () => {
+    setEvaluatingChannels(true);
+    try {
+      const res = await api.evaluateLlmChannels();
+      setLastEvaluatedAt(res.evaluatedAt);
+      await onRefreshHealth?.();
+    } finally {
+      setEvaluatingChannels(false);
+    }
+  };
 
   const modulesById = useMemo(() => {
     const map = new Map<LlmProviderMode, ProviderModulePublicState>();
@@ -567,6 +580,7 @@ export function LlmSettingsDialog({
           : "on-demand-cli");
     const isDefault = health?.llm.mode === id;
     const isFallback = Boolean(mod?.isFallback || health?.llm.fallback?.configuredModuleId === id);
+    const channelStatus = health?.llm.channelHealth?.[id];
     const isExpanded = expandedModuleId === id;
     const isBusy = busyModuleId === id;
     const isRechecking = recheckingId === id;
@@ -651,6 +665,26 @@ export function LlmSettingsDialog({
                 {id === "ninerouter" && (
                   <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
                     {isZh ? "免费首选" : "Free #1"}
+                  </span>
+                )}
+                {channelStatus && available && (
+                  <span
+                    title={
+                      channelStatus.lastErrorMessage ||
+                      channelStatus.lastProbe?.detail ||
+                      (isZh ? channelStatus.statusLabelZh : channelStatus.statusLabelEn)
+                    }
+                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                      channelStatus.circuitState === "healthy"
+                        ? "bg-emerald-50 text-emerald-700"
+                        : channelStatus.circuitState === "flaky"
+                          ? "bg-amber-50 text-amber-700"
+                          : channelStatus.circuitState === "cooling"
+                            ? "bg-orange-100 text-orange-800"
+                            : "bg-rose-50 text-rose-700"
+                    }`}
+                  >
+                    {isZh ? channelStatus.statusLabelZh : channelStatus.statusLabelEn}
                   </span>
                 )}
                 {id === "ollama" && (
@@ -1180,6 +1214,34 @@ export function LlmSettingsDialog({
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={evaluatingChannels}
+                    onClick={() => void handleEvaluateChannels()}
+                    title={
+                      lastEvaluatedAt
+                        ? isZh
+                          ? `上次测评：${new Date(lastEvaluatedAt).toLocaleTimeString()}`
+                          : `Last checked: ${new Date(lastEvaluatedAt).toLocaleTimeString()}`
+                        : undefined
+                    }
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[10.5px] font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50"
+                  >
+                    {evaluatingChannels ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3 w-3" />
+                    )}
+                    <span>
+                      {isZh
+                        ? evaluatingChannels
+                          ? "测评中…"
+                          : "测评通畅度"
+                        : evaluatingChannels
+                          ? "Testing…"
+                          : "Test Fluency"}
+                    </span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowAutoBootstrap((prev) => !prev)}

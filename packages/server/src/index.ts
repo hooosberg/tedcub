@@ -34,6 +34,10 @@ import {
 } from "@chat-sop/harness-pi";
 import { isExternalCliMode, type ProviderModuleConfig } from "@chat-sop/provider-plugins";
 import { ActiveTurnHub, type ActiveTurnRun } from "./active-turns.js";
+import {
+  createInflightTurnHooks,
+  reconcileInterruptedTurns,
+} from "./inflight-recovery.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
@@ -259,8 +263,9 @@ engine
   });
 
 const app = new Hono();
-const activeTurnHub = new ActiveTurnHub();
+const activeTurnHub = new ActiveTurnHub(createInflightTurnHooks(kernel));
 const squadRunner = new SquadPipelineRunner({ kernel, engine, activeTurnHub });
+reconcileInterruptedTurns(kernel);
 const schedulerRunner = new SchedulerRunner({ kernel, engine, activeTurnHub });
 const roomUpdateListeners = new Set<(room: VirtualRoom) => void>();
 function emitRoomUpdated(room: VirtualRoom): void {
@@ -2033,6 +2038,9 @@ app.patch("/api/rooms/:id", async (c) => {
       terminateRoomBackgroundWork(roomId, "room_archived", { force: true });
     }
     if (body.preferredLlm !== undefined) {
+      if (body.preferredLlm && typeof body.preferredLlm === "object" && body.preferredLlm.mode) {
+        engine.resetChannelCooldown(normalizeEngineMode(String(body.preferredLlm.mode)));
+      }
       void engine.maybeStopIdleManagedOllama();
     }
     sleepGuard.sync(
@@ -3171,6 +3179,24 @@ app.put("/api/config/llm/fallback", async (c) => {
     warning: result.warning || null,
     fallback: result.fallback,
     llm: effective,
+    modules: engine.getModulesPublicState(),
+    providers: engine.listProviderPlugins(),
+    detectedClis: detectInstalledExternalClis(),
+  });
+});
+
+app.post("/api/config/llm/evaluate", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { timeoutMs?: number };
+  const timeoutMs =
+    typeof body.timeoutMs === "number" && Number.isFinite(body.timeoutMs)
+      ? body.timeoutMs
+      : undefined;
+  const result = await engine.evaluateAllChannels({ timeoutMs });
+  return c.json({
+    ok: true,
+    channels: result.channels,
+    evaluatedAt: result.evaluatedAt,
+    llm: engine.getLlmPublicConfig(),
     modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
     detectedClis: detectInstalledExternalClis(),

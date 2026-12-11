@@ -4,6 +4,7 @@ import {
   inferProjectRoot,
   isPlaceholderHotDecision,
   type ChatDatasetRecord,
+  type ChatMessage,
   type ConversationSummaryBaton,
   type SopKernel,
   type VirtualRoom,
@@ -583,6 +584,48 @@ async function runLlmSynthesis(
   }
 }
 
+function extractBrowserAnchorLine(messages: ChatMessage[]): string {
+  const usedBrowserTools = messages.some((m) =>
+    (m.meta?.toolCalls || []).some((tc) =>
+      /agentlimb|browser|tabs_context|navigate|javascript_eval|read_page/i.test(tc.name || ""),
+    ),
+  );
+  if (!usedBrowserTools) return "";
+
+  const profiles = new Set<string>();
+  const urls = new Set<string>();
+  for (const m of messages) {
+    const candidates: string[] = [];
+    for (const tc of m.meta?.toolCalls || []) {
+      if (tc.summary) candidates.push(tc.summary);
+    }
+    if (m.content) candidates.push(m.content);
+    for (const text of candidates) {
+      for (const pm of text.matchAll(
+        /(?:browser|profile(?:Id)?)\s*[:=]\s*["']?([A-Za-z0-9_.-]{2,48})["']?/gi,
+      )) {
+        const val = pm[1]?.trim();
+        if (val && !/^(?:true|false|null|undefined|string|object)$/i.test(val)) {
+          profiles.add(val);
+        }
+      }
+      for (const um of text.matchAll(/https?:\/\/[^\s"'`<>|）)】》,;，；]{4,180}/gi)) {
+        const cleanUrl = um[0].replace(/[.,;:!?)]+$/, "");
+        if (cleanUrl && !/^https?:\/\/(?:www\.)?w3\.org\b/i.test(cleanUrl)) {
+          urls.add(cleanUrl);
+        }
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  const latestProfile = Array.from(profiles).slice(-1)[0];
+  if (latestProfile) parts.push(`profile=${latestProfile}`);
+  const recentUrls = Array.from(urls).slice(-3);
+  if (recentUrls.length > 0) parts.push(recentUrls.join(" ; "));
+  return parts.length > 0 ? `已确认浏览器锚点：${parts.join(" | ")}` : "";
+}
+
 export class ConversationSummaryService {
   private cache = new Map<string, { signature: string; baton: EnhancedSummaryBaton }>();
 
@@ -916,6 +959,9 @@ export class ConversationSummaryService {
     }
     const corePaths = Array.from(touchedFiles).slice(-8);
 
+    // Extract confirmed browser profile IDs & active URLs whenever browser automation ran in this segment
+    const browserAnchorLine = extractBrowserAnchorLine(segMessages);
+
     // Extract verbatim hard user constraints / guardrails so multi-hop handoffs never lose rules
     const HARD_CONSTRAINT_RE =
       /(?:不要|严禁|禁止|别让我|不用提|必须|一定要|务必|只用|不能|绝不|never|must\s+not|do\s+not|don't)/i;
@@ -941,6 +987,7 @@ export class ConversationSummaryService {
     }
     if (activeProjectRoot) hardAnchors.push(`活跃项目根目录：${activeProjectRoot}`);
     if (corePaths.length > 0) hardAnchors.push(`本段核心路径锚点：${corePaths.join(" ; ")}`);
+    if (browserAnchorLine) hardAnchors.push(browserAnchorLine);
 
     const narrativeLines: string[] = [];
     if (fromSeg?.carryoverBaton?.trim()) {
@@ -1053,6 +1100,10 @@ export class ConversationSummaryService {
           const missingAssets = topAssetLocations.filter((loc) => !cleaned.includes(loc));
           if (missingAssets.length > 0) {
             missingAnchors.push(`路径锚点：${missingAssets.join(" ; ")}`);
+          }
+          const browserAnchorLine = extractBrowserAnchorLine(segMessages);
+          if (browserAnchorLine && !cleaned.includes(browserAnchorLine.replace(/^已确认浏览器锚点：/, "").split(" | ")[0] || "")) {
+            missingAnchors.push(browserAnchorLine);
           }
           const finalBaton =
             missingAnchors.length > 0 ? `${cleaned}\n${missingAnchors.join("\n")}` : cleaned;

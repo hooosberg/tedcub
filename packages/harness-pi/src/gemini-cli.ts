@@ -250,23 +250,83 @@ export function getAgyCliModels(): string[] {
   return Array.from(new Set([...AGY_CLI_PRESET_MODELS, ...cachedDiscoveredAgyModels]));
 }
 
-function formatToolTitle(toolName: string): string {
+export function formatToolTitle(toolName: string, detail?: string): string {
+  const normalized = toolName.trim();
+  const detailLower = (detail || "").toLowerCase();
+
+  if (
+    (normalized === "run_command" || normalized === "bash" || normalized === "command_execution") &&
+    detailLower
+  ) {
+    if (
+      /\b(?:vitest|jest|pytest|mocha|ava|playwright|cypress)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?::\S+)?\b|\bcargo\s+test\b|\bgo\s+test\b|test:resilience|test:clis|verify-[a-z0-9-]+/.test(
+        detailLower,
+      )
+    ) {
+      return "运行测试校验";
+    }
+    if (
+      /\btsc\b|typecheck|\b(?:eslint|prettier|biome)\b|\b(?:vite|esbuild)\b|\b(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?build(?::\S+)?\b|build:web|build:server/.test(
+        detailLower,
+      )
+    ) {
+      return "类型检查与构建";
+    }
+    if (/\bsleep\s+\d+(?:\.\d+)?/.test(detailLower)) {
+      return "定时等待";
+    }
+  }
+
+  if (normalized === "call_mcp_tool" && detailLower) {
+    if (/tedcub_schedule|\bschedule\b/.test(detailLower)) return "定时提醒与执行";
+    if (/tedcub_search_chat|tedcub_query_chat|tedcub_get_hot/.test(detailLower)) return "检索本地记忆";
+    if (/tedcub_update_sop|tedcub_register_asset|tedcub_append_trail|tedcub_sop_|sop_/.test(detailLower)) {
+      return "维护 SOP 状态";
+    }
+    if (/agentlimb|cua-driver|browser_|read_page|navigate|computer|click/.test(detailLower)) {
+      return "操控浏览器/界面";
+    }
+  }
+
   const map: Record<string, string> = {
     run_command: "执行终端命令",
+    bash: "执行终端命令",
+    execute: "执行操作",
+    command_execution: "执行命令",
     view_file: "读取文件",
     read_file: "读取文件",
+    read: "读取文件",
     write_to_file: "写入文件",
     write_file: "写入文件",
     replace_file_content: "修改文件",
     multi_replace_file_content: "批量修改文件",
+    edit_file: "修改文件",
+    edit: "修改文件",
+    file_change: "修改文件",
     grep_search: "检索文本",
     find_by_name: "查找文件",
     list_dir: "查看目录",
     search_web: "联网检索",
     read_url_content: "读取网页",
     call_mcp_tool: "调用 MCP 工具",
+    schedule: "定时等待",
+    tedcub_schedule: "定时提醒与执行",
+    search_chat_history: "检索历史对话",
+    query_chat_dataset: "查询本地记忆库",
+    get_hot_context: "读取热点上下文",
+    sop_hub_search: "检索 SOP 中枢",
+    sop_hub_read_node: "读取 SOP 节点",
+    sop_validate_graph: "校验 SOP 图谱",
+    sop_backprop: "沉淀 SOP 经验",
+    update_sop_state: "更新 SOP 状态",
+    register_logical_asset: "登记关联资产",
+    append_trail: "记录避坑痕量",
+    run_channel_action: "执行通道动作",
+    tedcub_ios_sim_device: "管理 iOS 模拟器",
+    tedcub_ios_sim_control: "操控 iOS 模拟器",
+    tedcub_ios_sim_screenshot: "截取模拟器画面",
   };
-  return map[toolName] || `调用工具 ${toolName}`;
+  return map[normalized] || `调用工具 ${normalized}`;
 }
 
 function formatToolDetail(toolName: string, toolInfo?: Record<string, any>): string | undefined {
@@ -668,7 +728,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
 
             const stepId = `agy_tool_${stepIndex}`;
             const detail = formatToolDetail(toolName, su.tool_info);
-            const title = formatToolTitle(toolName);
+            const title = formatToolTitle(toolName, detail);
 
             if (rawState === "ACTIVE" || rawState === "RUNNING" || rawState === "PENDING") {
               if (!stepStartTimes.has(stepId)) {

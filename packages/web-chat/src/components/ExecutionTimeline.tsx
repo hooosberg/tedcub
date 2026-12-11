@@ -5,8 +5,11 @@ import {
   Brain,
   CheckCircle2,
   ChevronRight,
+  Clock,
   FileText,
+  FlaskConical,
   Globe,
+  Hammer,
   Pencil,
   Search,
   ShieldAlert,
@@ -17,36 +20,14 @@ import type { ExecutionStep, SopActivationSummary } from "../api";
 import { useAppPreferences } from "../preferences";
 import type { AppLanguage } from "../i18n";
 import { splitStreamTokens, useFramePacedText } from "../utils/streaming-motion";
-
-function localizeStepTitle(title: string, language: AppLanguage): string {
-  if (language === "zh-CN") {
-    if (title === "SOP sparse activation & trail sniff") return "SOP 内核稀疏激活与避坑嗅探";
-    if (title === "SOP guardrail check") return "SOP 避坑护栏嗅探";
-    if (title.startsWith("SOP Activated · ")) return `SOP 稀疏激活 · ${title.slice("SOP Activated · ".length)}`;
-    if (title === "Thinking & planning") return "模型思考与规划";
-    if (title === "Deep reasoning") return "深度推理中";
-    if (title === "Reasoning") return "推理过程";
-    if (title.startsWith("Tool · ")) return `执行工具 · ${title.slice("Tool · ".length)}`;
-    if (title === "Handling tool error & adjusting plan") return "处理工具报错并调整路径";
-    if (title === "Reviewing tool output & planning next step") return "消化工具结果并规划下一步";
-    return title;
-  }
-  if (title === "SOP 内核稀疏激活与避坑嗅探") return "SOP sparse activation & trail sniff";
-  if (title === "SOP 避坑护栏嗅探") return "SOP guardrail check";
-  if (title.startsWith("SOP 稀疏激活 · ")) return `SOP Activated · ${title.slice("SOP 稀疏激活 · ".length)}`;
-  if (title === "模型思考与规划") return "Thinking & planning";
-  if (title === "深度推理中") return "Deep reasoning";
-  if (title === "推理过程") return "Reasoning";
-  if (title === "分析与决策") return "Analyzing & deciding";
-  if (title.startsWith("执行工具 · ")) return `Tool · ${title.slice("执行工具 · ".length)}`;
-  if (title.startsWith("授权确认 · ")) return `Approval · ${title.slice("授权确认 · ".length)}`;
-  if (title.startsWith("SOP 门禁拦截 · ")) return `SOP Gate Blocked · ${title.slice("SOP 门禁拦截 · ".length)}`;
-  if (title.startsWith("授权策略拦截 · ")) return `Policy Blocked · ${title.slice("授权策略拦截 · ".length)}`;
-  if (title === "处理工具报错并调整路径") return "Handling tool error & adjusting plan";
-  if (title === "消化工具结果并规划下一步") return "Reviewing tool output & planning next step";
-  if (title === "续接缓存已失效，自动重开干净会话") return "Session cache expired; restarted cleanly";
-  return title;
-}
+import {
+  buildDoneSummary,
+  classifyExecutionPhase,
+  classifyToolStepPhase,
+  formatDurationCompact,
+  formatExecutionStepTitle,
+  getPhasePhrases,
+} from "../utils/execution-status";
 
 interface WaterfallLine {
   key: string;
@@ -54,12 +35,6 @@ interface WaterfallLine {
   active?: boolean;
   wrap?: boolean;
   tone?: "normal" | "muted" | "warn" | "error";
-}
-
-function formatDuration(ms?: number): string {
-  if (ms === undefined || ms === null) return "";
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
 }
 
 function StepIcon({ step }: { step: ExecutionStep }) {
@@ -79,18 +54,33 @@ function StepIcon({ step }: { step: ExecutionStep }) {
     return <Brain className="h-3.5 w-3.5 shrink-0 text-violet-500" />;
   }
   if (step.kind === "tool") {
-    const t = step.title.toLowerCase();
-    if (/读取文件|查看目录|read|list/.test(t)) {
+    const toolPhase = classifyToolStepPhase(step);
+    if (toolPhase === "waiting_approval") {
+      return <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber-600" />;
+    }
+    if (toolPhase === "scheduling_waiting") {
+      return <Clock className="h-3.5 w-3.5 shrink-0 text-sky-600" />;
+    }
+    if (toolPhase === "testing") {
+      return <FlaskConical className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
+    }
+    if (toolPhase === "building_checking") {
+      return <Hammer className="h-3.5 w-3.5 shrink-0 text-slate-600" />;
+    }
+    if (toolPhase === "reading") {
       return <FileText className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
     }
-    if (/写入文件|修改文件|批量修改|write|edit/.test(t)) {
+    if (toolPhase === "editing") {
       return <Pencil className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
     }
-    if (/检索文本|查找文件|grep|find/.test(t)) {
+    if (toolPhase === "searching") {
       return <Search className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
     }
-    if (/联网|网页|mcp|web/.test(t)) {
+    if (toolPhase === "web_research" || toolPhase === "gui_automation") {
       return <Globe className="h-3.5 w-3.5 shrink-0 text-slate-500" />;
+    }
+    if (toolPhase === "sop_context") {
+      return <Sparkles className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
     }
     return <Terminal className="h-3.5 w-3.5 shrink-0 text-slate-600" />;
   }
@@ -107,7 +97,7 @@ function buildWaterfallLines(steps: ExecutionStep[], language: AppLanguage): Wat
 
   for (const step of steps) {
     const isStepActive = step.state === "active";
-    const stepTitle = localizeStepTitle(step.title, language);
+    const stepTitle = formatExecutionStepTitle(step.title, language);
 
     if (step.kind === "thinking") {
       const rawThought = step.outputPreview?.trim();
@@ -159,9 +149,9 @@ function buildWaterfallLines(steps: ExecutionStep[], language: AppLanguage): Wat
             ? isEn
               ? " · Error"
               : " · 异常"
-            : step.durationMs !== undefined
-              ? ` · ${formatDuration(step.durationMs)}`
-              : "";
+              : step.durationMs !== undefined
+                ? ` · ${formatDurationCompact(step.durationMs)}`
+                : "";
       const text = step.detail
         ? `${stepTitle}${isEn ? ": " : "："}${step.detail}${suffix}`
         : `${stepTitle}${suffix}`;
@@ -251,7 +241,7 @@ function LiveElapsedTimer({ startedAt }: { startedAt: number | null }) {
   if (elapsedMs < 600) return null;
   return (
     <span className="shrink-0 font-mono text-[11px] tabular-nums text-slate-400">
-      {formatDuration(elapsedMs)}
+      {formatDurationCompact(elapsedMs)}
     </span>
   );
 }
@@ -315,6 +305,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   live = false,
   startedAt = null,
   hasStartedText = false,
+  hasPendingApproval = false,
   totalDurationMs,
 }: {
   steps: ExecutionStep[];
@@ -322,6 +313,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   live?: boolean;
   startedAt?: number | null;
   hasStartedText?: boolean;
+  hasPendingApproval?: boolean;
   totalDurationMs?: number;
 }) {
   const [open, setOpen] = useState(false);
@@ -476,6 +468,20 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       }
     };
     ensureLoopRef.current = ensureLoop;
+    // When restoring an already-populated live thinking waterfall (e.g., switching back to a running room),
+    // snap immediately to its current height/offset on mount instead of animating up from 0px.
+    if (wantWaterfallRef.current && animStateRef.current.height === 0 && trackEl.scrollHeight > 30) {
+      const contentH = trackEl.scrollHeight;
+      const targetHeight = Math.min(contentH, MAX_WATERFALL_HEIGHT_PX);
+      const targetOffset = Math.max(0, contentH - MAX_WATERFALL_HEIGHT_PX);
+      animStateRef.current.height = targetHeight;
+      animStateRef.current.offset = targetOffset;
+      animStateRef.current.peakOpenHeight = Math.max(24, targetHeight);
+      viewportEl.style.height = `${targetHeight.toFixed(2)}px`;
+      viewportEl.style.opacity = "1";
+      viewportEl.classList.toggle("thinking-waterfall-viewport--faded", targetOffset > 2);
+      trackEl.style.transform = `translate3d(0, -${targetOffset.toFixed(2)}px, 0)`;
+    }
     ensureLoop();
 
     let ro: ResizeObserver | null = null;
@@ -508,45 +514,75 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
     }
   }, [renderWaterfall, wantWaterfall, waterfallLinesCount]);
 
+  const phase = useMemo(
+    () =>
+      classifyExecutionPhase({
+        live,
+        hasStartedText,
+        hasPendingApproval,
+        steps: steps || [],
+      }),
+    [live, hasStartedText, hasPendingApproval, steps],
+  );
+  const phasePhrases = useMemo(
+    () => getPhasePhrases(phase, language),
+    [phase, language],
+  );
+  const [phraseIdx, setPhraseIdx] = useState(0);
+
+  useEffect(() => {
+    setPhraseIdx(0);
+    if (!live || phasePhrases.length <= 1) return;
+
+    let timer: number | null = null;
+    const tick = () => setPhraseIdx((prev) => (prev + 1) % phasePhrases.length);
+    const stopTimer = () => {
+      if (timer !== null) {
+        window.clearInterval(timer);
+        timer = null;
+      }
+    };
+    const startTimer = () => {
+      if (timer !== null || document.hidden) return;
+      timer = window.setInterval(tick, 3_600);
+    };
+    const onVisibility = () => {
+      if (document.hidden) {
+        stopTimer();
+      } else {
+        startTimer();
+      }
+    };
+
+    startTimer();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      stopTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [live, phase, phasePhrases]);
+
   if (!steps || steps.length === 0) return null;
 
-  const activeStep = steps.find((s) => s.state === "active");
   const blockedCount = steps.filter((s) => s.state === "blocked").length;
   const toolCount = steps.filter((s) => s.kind === "tool").length;
-  const matchedSop = sopActivation?.mode === "matched" ? sopActivation.matchedMasterId : null;
 
-  const liveLabel = hasStartedText
-    ? isEn
-      ? "Finished thinking"
-      : "思考完成"
-    : activeStep
-      ? activeStep.kind === "tool"
-        ? localizeStepTitle(activeStep.title, language)
-        : activeStep.kind === "sop"
-          ? isEn
-            ? "Checking SOP context"
-            : "正在查阅 SOP 上下文"
-          : isEn
-            ? "Thinking"
-            : "正在思考"
-      : isEn
-        ? "Thinking"
-        : "正在思考";
+  const liveLabel = phasePhrases[phraseIdx % phasePhrases.length] || phasePhrases[0];
+  const doneLabel = buildDoneSummary({
+    steps,
+    sopActivation,
+    totalDurationMs,
+    language,
+  });
 
-  const doneLabel = [
-    totalDurationMs
-      ? isEn
-        ? `Thought for ${formatDuration(totalDurationMs)}`
-        : `已思考 ${formatDuration(totalDurationMs)}`
-      : isEn
-        ? `Completed ${steps.length} steps`
-        : `已完成 ${steps.length} 步`,
-    matchedSop ? `SOP: ${matchedSop}` : null,
-    toolCount > 0 ? (isEn ? `${toolCount} tool${toolCount > 1 ? "s" : ""}` : `${toolCount} 次工具`) : null,
-    blockedCount > 0 ? (isEn ? `${blockedCount} blocked` : `拦截 ${blockedCount}`) : null,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+  const liveDotColorClass =
+    phase === "waiting_approval" || phase === "error_recovery"
+      ? "bg-amber-500"
+      : phase === "scheduling_waiting"
+        ? "bg-sky-500"
+        : phase === "testing"
+          ? "bg-emerald-500"
+          : "bg-slate-500";
 
   return (
     <Collapsible.Root open={open} onOpenChange={setOpen} className="mb-1.5 w-full max-w-full">
@@ -558,9 +594,9 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
             live && !hasStartedText ? "min-h-[32px] py-1" : "py-0.5"
           }`}
         >
-          {live && !hasStartedText ? (
+          {live ? (
             <span className="flex items-center pr-0.5">
-              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-slate-500" />
+              <span className={`h-1.5 w-1.5 animate-pulse rounded-full ${liveDotColorClass}`} />
             </span>
           ) : blockedCount > 0 ? (
             <ShieldAlert className="h-3 w-3 shrink-0 text-amber-600" />
@@ -568,19 +604,25 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
 
           <span
             className={`truncate font-medium ${
-              live && !hasStartedText
+              live
                 ? "thinking-shimmer-text"
                 : "text-slate-400 group-hover/think:text-slate-600"
             }`}
           >
-            {live ? liveLabel : doneLabel}
+            {live ? (
+              <span key={`${phase}:${phraseIdx}`} className="thinking-phrase-swap inline-block">
+                {liveLabel}
+              </span>
+            ) : (
+              doneLabel
+            )}
           </span>
 
-          {live && !hasStartedText && <LiveElapsedTimer startedAt={startedAt} />}
+          {live && <LiveElapsedTimer startedAt={startedAt} />}
 
-          {live && !hasStartedText && toolCount > 0 && (
+          {live && toolCount > 0 && (
             <span className="shrink-0 text-[11px] text-slate-400">
-              · {isEn ? `${toolCount} step${toolCount > 1 ? "s" : ""}` : `${toolCount} 步`}
+              · {isEn ? `${toolCount} tool${toolCount > 1 ? "s" : ""}` : `${toolCount} 步工具`}
             </span>
           )}
 
@@ -652,7 +694,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
                 <div className="flex min-w-0 items-center gap-1.5">
                   <StepIcon step={step} />
                   <span className="truncate font-medium text-slate-700">
-                    {localizeStepTitle(step.title, language)}
+                    {formatExecutionStepTitle(step.title, language)}
                   </span>
                   {step.state === "blocked" && (
                     <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
@@ -667,7 +709,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
                 </div>
                 {step.durationMs !== undefined && (
                   <span className="shrink-0 font-mono text-[10.5px] text-slate-400">
-                    {formatDuration(step.durationMs)}
+                    {formatDurationCompact(step.durationMs)}
                   </span>
                 )}
               </div>

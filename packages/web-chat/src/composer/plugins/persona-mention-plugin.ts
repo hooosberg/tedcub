@@ -19,6 +19,8 @@ interface RecentMentionEntry {
   fullName: string;
   shortName: string;
   updatedTs: number;
+  pinnedTs: number;
+  isPinned: boolean;
   isRunning: boolean;
 }
 
@@ -36,7 +38,10 @@ function collectRecentMentionTargets(
     if (seenRoomIds.has(room.id)) continue;
 
     const updatedTs = Date.parse(room.updatedAt || room.createdAt || "") || 0;
-    const isRunning = runningSet.has(room.id) || room.runState?.status === "running";
+    const isPinned = Boolean(room.pinned);
+    const pinnedTs = Date.parse(room.pinnedAt || "") || updatedTs;
+    // Only mark live streaming/active turns as `运行中` (not stale SOP runState.status)
+    const isRunning = runningSet.has(room.id);
 
     if (room.kind === "group") {
       const groupName = (room.name || "").trim();
@@ -48,14 +53,16 @@ function collectRecentMentionTargets(
         fullName: groupName,
         shortName: extractShortName(groupName),
         updatedTs,
+        pinnedTs,
+        isPinned,
         isRunning,
       });
       continue;
     }
 
     if (room.kind !== "direct") continue;
-    // Exclude auto-spawned ephemeral squad sub-rooms
-    if (room.parentGroupId && !room.userInitiatedDirect) continue;
+    // Exclude auto-spawned ephemeral squad sub-rooms unless pinned or explicitly opened
+    if (!isPinned && room.parentGroupId && !room.userInitiatedDirect) continue;
     const primary =
       room.personas.find((p) => p.id === room.primaryPersonaId) || room.personas[0];
     if (!primary) continue;
@@ -63,8 +70,10 @@ function collectRecentMentionTargets(
       continue;
     }
     if (
-      primary.id.startsWith("persona_host_") ||
-      (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->")
+      !isPinned &&
+      primary.inContacts !== true &&
+      (primary.id.startsWith("persona_host_") ||
+        (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->"))
     ) {
       continue;
     }
@@ -79,13 +88,19 @@ function collectRecentMentionTargets(
       fullName: primary.name,
       shortName: extractShortName(primary.name),
       updatedTs,
+      pinnedTs,
+      isPinned,
       isRunning,
     });
   }
 
-  // Running rooms first, then strictly by recent activity (updatedAt DESC) — NEVER weighted by pinned
+  // Pinned rooms ALWAYS stay anchored at the top, followed by live-running rooms, then recent activity
   entries.sort((a, b) => {
+    if (a.isPinned !== b.isPinned) return a.isPinned ? -1 : 1;
     if (a.isRunning !== b.isRunning) return a.isRunning ? -1 : 1;
+    if (a.isPinned && b.isPinned && b.pinnedTs !== a.pinnedTs) {
+      return b.pinnedTs - a.pinnedTs;
+    }
     return b.updatedTs - a.updatedTs;
   });
   return entries;
@@ -157,7 +172,7 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
       }
     }
 
-    // 2. Recent visible personas & collaboration groups (running first, then recency — never pin-weighted)
+    // 2. Pinned + running + all visible personas & collaboration groups (never truncated at 12)
     for (const entry of recentEntries) {
       if (ctx.currentRoomId && entry.room.id === ctx.currentRoomId) {
         continue;
@@ -179,7 +194,20 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
           insertText: `@${insertName} `,
           sublabel: topicHint,
           avatar: entry.persona.avatar || "🤖",
-          badge: entry.isRunning ? "运行中" : "接入摘要",
+          pinned: entry.isPinned,
+          searchText: [
+            entry.persona.name,
+            entry.persona.role || "",
+            entry.persona.bio || "",
+            entry.room.latestTopicSummary || "",
+          ].join(" "),
+          badge: entry.isPinned
+            ? entry.isRunning
+              ? "置顶 · 运行中"
+              : "置顶"
+            : entry.isRunning
+              ? "运行中"
+              : "接入摘要",
         });
       } else if (entry.kind === "group") {
         const insertName = pickInsertName(entry.fullName);
@@ -201,19 +229,31 @@ export const personaMentionPlugin: ComposerTriggerPlugin = {
           insertText: `@${insertName} `,
           sublabel: groupHint,
           avatar: entry.room.icon || "👥",
-          badge: entry.isRunning ? "群·运行中" : "群聊摘要",
+          pinned: entry.isPinned,
+          searchText: [
+            entry.fullName,
+            entry.room.description || "",
+            entry.room.latestTopicSummary || "",
+            ...entry.room.personas.map((p) => p.name),
+          ].join(" "),
+          badge: entry.isPinned
+            ? entry.isRunning
+              ? "置顶 · 群运行中"
+              : "置顶 · 群聊"
+            : entry.isRunning
+              ? "群·运行中"
+              : "群聊摘要",
         });
       }
     }
 
-    if (!q) return list.slice(0, 12);
-    return list
-      .filter(
-        (c) =>
-          c.label.toLowerCase().includes(q) ||
-          c.sublabel.toLowerCase().includes(q) ||
-          c.insertText.toLowerCase().includes(q),
-      )
-      .slice(0, 12);
+    if (!q) return list;
+    return list.filter(
+      (c) =>
+        c.label.toLowerCase().includes(q) ||
+        c.sublabel.toLowerCase().includes(q) ||
+        c.insertText.toLowerCase().includes(q) ||
+        (c.searchText ? c.searchText.toLowerCase().includes(q) : false),
+    );
   },
 };

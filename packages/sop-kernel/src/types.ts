@@ -806,3 +806,17 @@ export interface UpdateScheduledTaskPatch {
   maxRuns?: number | null;
 }
 
+export interface InflightTurnRecord {
+  roomId: string;
+  runId: string;
+  segmentId: string;
+  userText: string;
+  partialText: string;
+  steps?: ExecutionStep[];
+  plan?: TaskPlanStep[];
+  personaId?: string;
+  status: "running" | "interrupted";
+  startedAt: number;
+  updatedAt: number;
+}
+

@@ -22,6 +22,7 @@ export function DraftStage({
   hub,
   health = null,
   rooms = [],
+  runningRoomIds = [],
   enableMentions = true,
   onInputChange,
   onAttachmentsChange,
@@ -49,6 +50,7 @@ export function DraftStage({
   hub: SopHubSnapshot | null;
   health?: HealthInfo | null;
   rooms?: VirtualRoom[];
+  runningRoomIds?: string[];
   enableMentions?: boolean;
   onInputChange: (val: string) => void;
   onAttachmentsChange: (
@@ -233,6 +235,7 @@ export function DraftStage({
             hub={hub}
             health={health}
             rooms={rooms}
+            runningRoomIds={runningRoomIds}
             enableMentions={enableMentions}
             mentionStatusHint={
               language === "en"

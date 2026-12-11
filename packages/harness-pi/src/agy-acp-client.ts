@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ExecutionStep, InteractivePromptPayload } from "@chat-sop/sop-kernel";
 import {
+  formatToolTitle,
   isBenignToolProbeMiss,
   resolveTurnTimeouts,
   type AgyCliRunOptions,
@@ -261,29 +262,6 @@ export function prepareIsolatedAgyGeminiDir(options?: {
   } catch {
     return null;
   }
-}
-
-function formatToolTitle(toolName: string): string {
-  const map: Record<string, string> = {
-    run_command: "执行终端命令",
-    view_file: "读取文件",
-    read_file: "读取文件",
-    write_to_file: "写入文件",
-    write_file: "写入文件",
-    replace_file_content: "修改文件",
-    multi_replace_file_content: "批量修改文件",
-    edit_file: "修改文件",
-    grep_search: "检索文本",
-    find_by_name: "查找文件",
-    list_dir: "查看目录",
-    search_web: "联网检索",
-    read_url_content: "读取网页",
-    call_mcp_tool: "调用 MCP 工具",
-    execute: "执行操作",
-    read: "读取文件",
-    edit: "修改文件",
-  };
-  return map[toolName] || `调用工具 ${toolName}`;
 }
 
 function formatToolDetail(
@@ -1548,12 +1526,12 @@ export async function runAgyAcpTurn(
           }
         }
 
-        const title = formatToolTitle(toolName);
         const detail = formatToolDetail(
           toolName,
           rawInputObj as Record<string, any>,
           typeof u.title === "string" ? u.title : undefined,
         );
+        const title = formatToolTitle(toolName, detail);
 
         if (rawStatus === "in_progress" || rawStatus === "pending") {
           const toolStartAt = stepStartTimes.get(stepId) ?? Date.now();
