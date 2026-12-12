@@ -93,29 +93,56 @@ else
   rm -rf "${EMBED_DIR}"
 fi
 
-# Public standalone DMG / stripped builds MUST use ad-hoc signing (`--sign -`) so no personal Apple ID
-# name or TeamIdentifier leaks into distributed binaries.
-# Local dev builds still prefer Apple Development signing identity for stable macOS TCC memory across rebuilds.
+# Dual-track macOS code signing:
+# - Public/standalone DMG builds (TEDCUB_SIGN_MODE=developer-id, or embedded builds unless TEDCUB_ADHOC_SIGN=1)
+#   use "Developer ID Application" with Hardened Runtime & timestamp so users can open cleanly after Apple notarization.
+# - Local dev builds prefer "Apple Development" for stable macOS TCC memory across rebuilds (fallback to ad-hoc).
 BUNDLE_ID="com.hooosberg.tedcub"
-FORCE_ADHOC_SIGN=0
-if [[ "${TEDCUB_ADHOC_SIGN:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "1" || "${TEDCUB_EMBED_SERVER:-0}" == "1" ]]; then
-  FORCE_ADHOC_SIGN=1
-fi
-if command -v codesign >/dev/null 2>&1; then
-  DEV_SIGN_ID=""
-  if [[ "${FORCE_ADHOC_SIGN}" != "1" ]]; then
-    DEV_SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk '{print $2}' || true)"
-  fi
-  if [[ -n "${DEV_SIGN_ID}" ]]; then
-    echo "[Tedcub macOS] Signing with Apple Development identity (stable local TCC identity)..."
-    codesign --force --deep --sign "${DEV_SIGN_ID}" --identifier "${BUNDLE_ID}" --options runtime "${APP_BUNDLE}"
+SIGN_MODE="${TEDCUB_SIGN_MODE:-}"
+if [[ -z "${SIGN_MODE}" ]]; then
+  if [[ "${TEDCUB_ADHOC_SIGN:-0}" == "1" ]]; then
+    SIGN_MODE="adhoc"
+  elif [[ "${TEDCUB_EMBED_SERVER:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "1" ]]; then
+    SIGN_MODE="developer-id"
   else
-    if [[ "${FORCE_ADHOC_SIGN}" == "1" ]]; then
-      echo "[Tedcub macOS] Public/standalone build: signing anonymously with ad-hoc signature (--sign -)..."
+    SIGN_MODE="dev"
+  fi
+fi
+
+if command -v codesign >/dev/null 2>&1; then
+  SIGN_ID="${TEDCUB_SIGN_IDENTITY:-}"
+  if [[ "${SIGN_MODE}" == "developer-id" ]]; then
+    if [[ -z "${SIGN_ID}" ]]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application" | head -n 1 | awk '{print $2}' || true)"
+    fi
+    if [[ -z "${SIGN_ID}" ]]; then
+      echo "[Tedcub macOS] FATAL: TEDCUB_SIGN_MODE=developer-id requested, but no 'Developer ID Application' certificate was found." >&2
+      exit 1
+    fi
+    if [[ -d "${EMBED_DIR}/node_modules" ]]; then
+      echo "[Tedcub macOS] Signing embedded Mach-O binaries inside node_modules with Developer ID + Hardened Runtime..."
+      while IFS= read -r -d '' bin_file; do
+        if file -b "${bin_file}" | grep -q "Mach-O"; then
+          codesign --force --timestamp --options runtime --sign "${SIGN_ID}" "${bin_file}"
+        fi
+      done < <(find "${EMBED_DIR}/node_modules" -type f \( -name "*.node" -o -name "*.dylib" -o -name "*.so" -o -perm +111 \) -print0)
+    fi
+    echo "[Tedcub macOS] Signing Tedcub.app with Developer ID Application (Hardened Runtime + timestamp)..."
+    codesign --force --deep --timestamp --options runtime --identifier "${BUNDLE_ID}" --sign "${SIGN_ID}" "${APP_BUNDLE}"
+  elif [[ "${SIGN_MODE}" == "adhoc" ]]; then
+    echo "[Tedcub macOS] Signing Tedcub.app with ad-hoc signature (--sign -)..."
+    codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
+  else
+    if [[ -z "${SIGN_ID}" ]]; then
+      SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk '{print $2}' || true)"
+    fi
+    if [[ -n "${SIGN_ID}" ]]; then
+      echo "[Tedcub macOS] Signing with Apple Development identity (stable local TCC identity)..."
+      codesign --force --deep --sign "${SIGN_ID}" --identifier "${BUNDLE_ID}" --options runtime "${APP_BUNDLE}"
     else
       echo "[Tedcub macOS] No Apple Development cert found; falling back to ad-hoc signing..."
+      codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
     fi
-    codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
   fi
   codesign --verify --deep --strict "${APP_BUNDLE}"
 fi

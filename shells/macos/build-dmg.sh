@@ -20,31 +20,41 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ "${TEDCUB_SKIP_APP_BUILD:-0}" != "1" ]]; then
-  echo "[Tedcub DMG] 1/5 Building Layer 1 web-chat production bundle..."
+  echo "[Tedcub DMG] 1/6 Building Layer 1 web-chat production bundle..."
   npm --prefix "${PROTOTYPE_DIR}" run build:web
 
-  echo "[Tedcub DMG] 2/5 Building standalone sanitized native macOS Tedcub.app (ad-hoc signed)..."
-  TEDCUB_EMBED_SERVER=1 TEDCUB_STRIP_LOCAL_PATH=1 TEDCUB_ADHOC_SIGN=1 TEDCUB_SKIP_WEB_BUILD=1 bash "${SCRIPT_DIR}/build-app.sh"
+  echo "[Tedcub DMG] 2/6 Building standalone native macOS Tedcub.app (Developer ID signed + Hardened Runtime)..."
+  TEDCUB_EMBED_SERVER=1 TEDCUB_STRIP_LOCAL_PATH=1 TEDCUB_SIGN_MODE=developer-id TEDCUB_SKIP_WEB_BUILD=1 bash "${SCRIPT_DIR}/build-app.sh"
 else
-  echo "[Tedcub DMG] 1-2/5 Reusing freshly built standalone Tedcub.app..."
+  echo "[Tedcub DMG] 1-2/6 Reusing freshly built standalone Tedcub.app..."
 fi
 
 verify_sanitized_app_bundle() {
-  echo "[Tedcub DMG] Autopsy gate: verifying anonymous ad-hoc signature & Zero-PII bundle..."
+  echo "[Tedcub DMG] Autopsy gate: verifying Developer ID signature, Hardened Runtime & clean embedded bundle..."
   local sign_info
   sign_info="$(codesign -dvv "${APP_BUNDLE}" 2>&1 || true)"
-  if ! echo "${sign_info}" | grep -q "Signature=adhoc"; then
-    echo "[Tedcub DMG] FATAL: Tedcub.app is NOT ad-hoc signed! Aborting DMG packaging." >&2
+  if echo "${sign_info}" | grep -q "Signature=adhoc"; then
+    echo "[Tedcub DMG] FATAL: Tedcub.app is ad-hoc signed! Public DMG requires Developer ID Application + notarization." >&2
     echo "${sign_info}" >&2
     exit 1
   fi
-  if ! echo "${sign_info}" | grep -q "TeamIdentifier=not set"; then
-    echo "[Tedcub DMG] FATAL: TeamIdentifier is set on public Tedcub.app! Aborting DMG packaging." >&2
+  if ! echo "${sign_info}" | grep -q "Developer ID Application"; then
+    echo "[Tedcub DMG] FATAL: Tedcub.app is NOT signed with Developer ID Application! Aborting DMG packaging." >&2
     echo "${sign_info}" >&2
     exit 1
   fi
-  if echo "${sign_info}" | grep -qE "^Authority="; then
-    echo "[Tedcub DMG] FATAL: Certificate Authority metadata detected in public Tedcub.app! Aborting DMG packaging." >&2
+  if echo "${sign_info}" | grep -q "Apple Development"; then
+    echo "[Tedcub DMG] FATAL: Apple Development debug cert detected on public Tedcub.app! Aborting DMG packaging." >&2
+    echo "${sign_info}" >&2
+    exit 1
+  fi
+  if ! echo "${sign_info}" | grep -q "Runtime Version="; then
+    echo "[Tedcub DMG] FATAL: Hardened Runtime (--options runtime) missing on Tedcub.app! Aborting DMG packaging." >&2
+    echo "${sign_info}" >&2
+    exit 1
+  fi
+  if ! echo "${sign_info}" | grep -q "Timestamp="; then
+    echo "[Tedcub DMG] FATAL: Secure timestamp (--timestamp) missing on Tedcub.app! Aborting DMG packaging." >&2
     echo "${sign_info}" >&2
     exit 1
   fi
@@ -72,7 +82,7 @@ verify_sanitized_app_bundle() {
     exit 1
   fi
 
-  local pii_re="/Users/[A-Za-z0-9._-]+/|[A-Z]:\\\\Users\\\\[A-Za-z0-9._-]+\\\\|-----BEGIN [A-Z ]*PRIVATE KEY-----|Authority[[:space:]]*=[[:space:]]*(Apple Development|Developer ID)|TeamIdentifier[[:space:]]*=[[:space:]]*[A-Z0-9]{10}|\\b(sk-[A-Za-z0-9]{24,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z\\-_]{30,})\\b"
+  local pii_re="/Users/[A-Za-z0-9._-]+/|[A-Z]:\\\\Users\\\\[A-Za-z0-9._-]+\\\\|-----BEGIN [A-Z ]*PRIVATE KEY-----|\\b(sk-[A-Za-z0-9]{24,}|ghp_[A-Za-z0-9]{30,}|gho_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|AIza[0-9A-Za-z\\-_]{30,})\\b"
   if [[ -n "${TEDCUB_PII_EXTRA_RE:-}" ]]; then
     pii_re="${pii_re}|${TEDCUB_PII_EXTRA_RE}"
   fi
@@ -81,16 +91,16 @@ verify_sanitized_app_bundle() {
   pii_hits="$(grep -rnE "${pii_re}" \
     "${embed_dir}/packages" "${embed_dir}/skills" "${embed_dir}/vendor" "${embed_dir}/scripts" 2>/dev/null || true)"
   if [[ -n "${pii_hits}" ]]; then
-    echo "[Tedcub DMG] FATAL: Private path / PII / secret hit inside embedded bundle:" >&2
+    echo "[Tedcub DMG] FATAL: Private path / secret hit inside embedded bundle:" >&2
     echo "${pii_hits}" | head -n 10 >&2
     exit 1
   fi
-  echo "[Tedcub DMG] Autopsy gate PASSED (adhoc signature, 0 TeamID, 0 PII/secrets)."
+  echo "[Tedcub DMG] Autopsy gate PASSED (Developer ID + Hardened Runtime + Timestamp, 0 local paths/secrets)."
 }
 
 verify_sanitized_app_bundle
 
-echo "[Tedcub DMG] 3/5 Preparing branded installer stage (background + volume icon)..."
+echo "[Tedcub DMG] 3/6 Preparing branded installer stage (background + volume icon)..."
 cp -R "${APP_BUNDLE}" "${STAGE_DIR}/Tedcub.app"
 ln -s /Applications "${STAGE_DIR}/Applications"
 
@@ -109,7 +119,7 @@ if [[ -f "${ICON_SRC}" && -f "${SCRIPT_DIR}/generate-vol-icon.swift" ]]; then
   rm -rf "${VOL_ICONSET_DIR}"
 fi
 
-echo "[Tedcub DMG] 4/5 Creating styled Finder installer window & compressing UDZO DMG..."
+echo "[Tedcub DMG] 4/6 Creating styled Finder installer window & compressing UDZO DMG..."
 rm -f "${DMG_PATH}" "${RW_DMG_PATH}"
 if [[ -d "${MOUNT_POINT}" ]]; then
   hdiutil detach "${MOUNT_POINT}" -quiet -force >/dev/null 2>&1 || true
@@ -168,11 +178,54 @@ fi
 
 hdiutil convert "${RW_DMG_PATH}" -format UDZO -imagekey zlib-level=9 -o "${DMG_PATH}" >/dev/null
 
-echo "[Tedcub DMG] 5/5 Stamping silver installer disk icon onto Tedcub-macOS.dmg..."
+echo "[Tedcub DMG] 5/6 Stamping silver installer disk icon & signing Tedcub-macOS.dmg..."
 if [[ -f "${VOL_ICON_ICNS}" ]]; then
   swift "${SCRIPT_DIR}/generate-dmg-bg.swift" --stamp-icon "${VOL_ICON_ICNS}" "${DMG_PATH}" || true
   rm -f "${VOL_ICON_ICNS}"
 fi
 
-echo "[Tedcub DMG] Packaged successfully: ${DMG_PATH}"
+DMG_SIGN_ID="${TEDCUB_SIGN_IDENTITY:-$(security find-identity -v -p codesigning 2>/dev/null | grep "Developer ID Application" | head -n 1 | awk '{print $2}' || true)}"
+if [[ -z "${DMG_SIGN_ID}" ]]; then
+  echo "[Tedcub DMG] FATAL: No 'Developer ID Application' certificate found to sign DMG." >&2
+  exit 1
+fi
+codesign --force --timestamp --sign "${DMG_SIGN_ID}" "${DMG_PATH}"
+
+if [[ "${TEDCUB_SKIP_NOTARIZE:-0}" == "1" ]]; then
+  echo "[Tedcub DMG] WARNING: TEDCUB_SKIP_NOTARIZE=1 set — skipping Apple notarization & staple (do NOT distribute publicly)." >&2
+else
+  echo "[Tedcub DMG] 6/6 Submitting DMG to Apple Notary Service & stapling ticket..."
+  NOTARY_AUTH=()
+  if [[ -n "${TEDCUB_NOTARY_PROFILE:-}" ]]; then
+    NOTARY_AUTH=(--keychain-profile "${TEDCUB_NOTARY_PROFILE}")
+  elif [[ -n "${TEDCUB_NOTARY_KEY_PATH:-}" && -n "${TEDCUB_NOTARY_KEY_ID:-}" && -n "${TEDCUB_NOTARY_ISSUER:-}" ]]; then
+    NOTARY_AUTH=(--key "${TEDCUB_NOTARY_KEY_PATH}" --key-id "${TEDCUB_NOTARY_KEY_ID}" --issuer "${TEDCUB_NOTARY_ISSUER}")
+  elif xcrun notarytool history --keychain-profile "tedcub-notary" >/dev/null 2>&1; then
+    NOTARY_AUTH=(--keychain-profile "tedcub-notary")
+  else
+    echo "[Tedcub DMG] FATAL: Missing Apple notarization credentials." >&2
+    echo "Provide TEDCUB_NOTARY_PROFILE (or keychain profile 'tedcub-notary'), OR TEDCUB_NOTARY_KEY_PATH + TEDCUB_NOTARY_KEY_ID + TEDCUB_NOTARY_ISSUER." >&2
+    exit 1
+  fi
+
+  NOTARY_OUT="$(xcrun notarytool submit "${DMG_PATH}" "${NOTARY_AUTH[@]}" --wait 2>&1)" || {
+    echo "${NOTARY_OUT}" >&2
+    exit 1
+  }
+  echo "${NOTARY_OUT}"
+  if ! echo "${NOTARY_OUT}" | grep -q "status: Accepted"; then
+    SUBMISSION_ID="$(echo "${NOTARY_OUT}" | awk '/id:/ {print $2; exit}')"
+    if [[ -n "${SUBMISSION_ID}" ]]; then
+      xcrun notarytool log "${SUBMISSION_ID}" "${NOTARY_AUTH[@]}" >&2 || true
+    fi
+    echo "[Tedcub DMG] FATAL: Apple notarization did not return Accepted!" >&2
+    exit 1
+  fi
+
+  xcrun stapler staple "${DMG_PATH}"
+  xcrun stapler validate "${DMG_PATH}"
+  spctl -a -t open --context context:primary-signature -vv "${DMG_PATH}"
+fi
+
+echo "[Tedcub DMG] Packaged & verified successfully: ${DMG_PATH}"
 ls -lh "${DMG_PATH}"
