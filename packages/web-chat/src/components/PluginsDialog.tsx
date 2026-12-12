@@ -296,9 +296,7 @@ export function PluginsDialog({
             <div className="pt-2">
               <div className="mb-2 flex items-center justify-between px-0.5">
                 <span className="text-[11px] font-semibold tracking-wide text-slate-500">
-                  {isZh
-                    ? "外接按需工具插件（未启用 0 进程 / 0 Token 占用）"
-                    : "External On-Demand Tool Plugins (0 Processes / 0 Token When Disabled)"}
+                  {isZh ? "外接按需工具插件" : "External On-Demand Tool Plugins"}
                 </span>
               </div>
               <div className="rounded-xl border border-slate-200/90 bg-white p-3.5 shadow-2xs">
@@ -341,8 +339,8 @@ export function PluginsDialog({
                     </div>
                     <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
                       {isZh
-                        ? "从 GitHub 按需拉取 hooosberg/antigravity-ios-simulator 并在本机编译：在右侧标签栏提供无头 iOS 模拟器画面与触摸交互，同时按需向 Tedcub MCP 桥动态挂载 3 个精简工具。关闭标签页即自动停服释放内存。"
-                        : "Fetched on demand from github.com/hooosberg/antigravity-ios-simulator: embeds a live headless iOS Simulator tab in the right pane and dynamically mounts 3 compact tools onto Tedcub's MCP bridge only while enabled."}
+                        ? "在右侧标签栏提供无头 iOS 模拟器画面与触摸交互，关闭标签页自动停服释放内存。"
+                        : "Embeds a headless iOS Simulator tab in the right pane and auto-stops when closed."}
                     </p>
                   </div>
 

@@ -430,7 +430,7 @@ export interface ContextStrategyConfig {
   rolloverCarryoverTurns: number;
   /** Optional persisted personal SOP hub directory (overrides env fallback when set). */
   sopHubDir?: string | null;
-  /** Optional persisted default workspace root directory (preferred cwd over SOP_HUB_DIR / os.homedir()). */
+  /** Optional persisted default workspace root directory (preferred cwd over SOP_HUB_DIR / fallback workspace). */
   workspaceRootDir?: string | null;
 }
 
@@ -442,6 +442,8 @@ export interface KernelConfig {
   rolloverCarryoverTurns?: number;
   sopHubDir?: string | null;
   workspaceRootDir?: string | null;
+  /** Optional override for the platform-native fallback convergence directory (mainly for tests/custom setups). */
+  fallbackWorkspaceDir?: string | null;
   sopCoreDir?: string | null;
   vendorCoreDir?: string | null;
 }
@@ -834,6 +836,7 @@ export interface ScheduledTask {
   lastRunStatus?: "ok" | "error" | "skipped";
   lastResultPreview?: string;
   lastError?: string;
+  viewedAt?: string | null;
   createdBy: "user" | "ai";
   createdAt: string;
   updatedAt: string;
@@ -875,6 +878,8 @@ export interface UpdateScheduledTaskPatch {
   cronExpr?: string;
   status?: ScheduledTaskStatus;
   maxRuns?: number | null;
+  viewed?: boolean;
+  viewedAt?: string | null;
 }
 
 export interface InflightTurnRecord {

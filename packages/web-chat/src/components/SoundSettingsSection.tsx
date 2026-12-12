@@ -157,19 +157,14 @@ export function SoundSettingsSection() {
     <section className="space-y-3.5">
       {/* Header + Master Toggle */}
       <div className="flex items-start justify-between gap-3">
-        <div>
-          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
-            {isMuted ? (
-              <VolumeX className="h-4 w-4 text-slate-500" />
-            ) : (
-              <Volume2 className="h-4 w-4 text-slate-500" />
-            )}
-            {t("general.sound.title")}
-          </h3>
-          <p className="mt-0.5 text-[11.5px] text-slate-500">
-            {t("general.sound.desc")}
-          </p>
-        </div>
+        <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+          {isMuted ? (
+            <VolumeX className="h-4 w-4 text-slate-500" />
+          ) : (
+            <Volume2 className="h-4 w-4 text-slate-500" />
+          )}
+          {t("general.sound.title")}
+        </h3>
 
         <div className="flex shrink-0 items-center gap-2.5 pt-0.5">
           <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium tabular-nums text-slate-600">

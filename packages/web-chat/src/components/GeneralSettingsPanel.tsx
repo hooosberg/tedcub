@@ -1,6 +1,5 @@
 import React, { useState } from "react";
 import {
-  CalendarDays,
   Check,
   Globe,
   Minus,
@@ -26,7 +25,6 @@ import {
   useAppPreferences,
   type AppThemeMode,
 } from "../preferences";
-import { formatBubbleTimestamp, formatDayDividerLabel } from "../utils/chat-time";
 import { SoundSettingsSection } from "./SoundSettingsSection";
 
 const DEFAULT_AUTH_OPTIONS: Array<{
@@ -116,25 +114,21 @@ export function GeneralSettingsPanel({
   const themeOptions: {
     id: AppThemeMode;
     label: string;
-    desc: string;
     icon: React.ComponentType<{ className?: string }>;
   }[] = [
     {
       id: "system",
       label: t("general.appearance.system"),
-      desc: t("general.appearance.systemDesc"),
       icon: Monitor,
     },
     {
       id: "light",
       label: t("general.appearance.light"),
-      desc: t("general.appearance.lightDesc"),
       icon: Sun,
     },
     {
       id: "dark",
       label: t("general.appearance.dark"),
-      desc: t("general.appearance.darkDesc"),
       icon: Moon,
     },
   ];
@@ -147,26 +141,14 @@ export function GeneralSettingsPanel({
     { id: "zh-CN", label: t("general.language.zh") },
   ];
 
-  // Sample timestamps for live preview of the WeChat-style daily divider
-  const nowIso = new Date().toISOString();
-  const yesterdayDate = new Date();
-  yesterdayDate.setDate(yesterdayDate.getDate() - 1);
-  yesterdayDate.setHours(18, 20, 0, 0);
-  const yesterdayIso = yesterdayDate.toISOString();
-
   return (
     <div className="space-y-6 p-6">
       {/* Appearance / Theme Section */}
       <section className="space-y-3">
         <div className="flex items-center justify-between gap-2">
-          <div>
-            <h3 className="text-[13.5px] font-semibold text-slate-900">
-              {t("general.appearance.title")}
-            </h3>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">
-              {t("general.appearance.desc")}
-            </p>
-          </div>
+          <h3 className="text-[13.5px] font-semibold text-slate-900">
+            {t("general.appearance.title")}
+          </h3>
           <span className="shrink-0 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
             {t("general.appearance.activeLabel")}:{" "}
             {resolvedTheme === "dark"
@@ -302,7 +284,6 @@ export function GeneralSettingsPanel({
                     </span>
                   )}
                 </div>
-                <span className="mt-0.5 text-[11px] text-slate-500">{opt.desc}</span>
               </button>
             );
           })}
@@ -431,15 +412,10 @@ export function GeneralSettingsPanel({
 
       {/* Interface Language Section */}
       <section className="space-y-3">
-        <div>
-          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
-            <Globe className="h-4 w-4 text-slate-500" />
-            {t("general.language.title")}
-          </h3>
-          <p className="mt-0.5 text-[11.5px] text-slate-500">
-            {t("general.language.desc")}
-          </p>
-        </div>
+        <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+          <Globe className="h-4 w-4 text-slate-500" />
+          {t("general.language.title")}
+        </h3>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
           {languageOptions.map((opt) => {
@@ -467,8 +443,6 @@ export function GeneralSettingsPanel({
             );
           })}
         </div>
-
-        <p className="text-[11px] text-slate-400">{t("general.language.note")}</p>
       </section>
 
       <div className="border-t border-slate-100" />
@@ -487,8 +461,8 @@ export function GeneralSettingsPanel({
           </h3>
           <p className="mt-0.5 text-[11.5px] text-slate-500">
             {isZh
-              ? "仅作为新聊天的初始默认值；修改不影响已有聊天，每个聊天可在输入框旁独立管理与动态切换。"
-              : "Initial preset for newly created chats only. Existing chats manage their own permissions independently."}
+              ? "仅作为新对话初始值；已有对话可在输入框旁随时切换。"
+              : "Initial preset for new chats; existing chats can switch anytime."}
           </p>
         </div>
 
@@ -539,63 +513,6 @@ export function GeneralSettingsPanel({
             );
           })}
         </div>
-      </section>
-
-      <div className="border-t border-slate-100" />
-
-      {/* WeChat-style Daily Divider Preview & Explanation */}
-      <section className="space-y-3">
-        <div>
-          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
-            <CalendarDays className="h-4 w-4 text-slate-500" />
-            {t("general.timeline.title")}
-          </h3>
-          <p className="mt-0.5 text-[11.5px] text-slate-500">
-            {t("general.timeline.desc")}
-          </p>
-        </div>
-
-        <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3.5">
-          <div className="space-y-2.5">
-            <div className="flex items-center gap-2.5">
-              <div className="h-px flex-1 bg-slate-200" />
-              <span className="rounded-full border border-slate-200/80 bg-white px-2.5 py-0.5 text-[10.5px] font-medium text-slate-500">
-                {formatDayDividerLabel(yesterdayIso, language)}
-              </span>
-              <div className="h-px flex-1 bg-slate-200" />
-            </div>
-            <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1 text-slate-700">
-                {language === "en" ? "Earlier message sample" : "昨天聊过的历史消息示例"}
-              </span>
-              <span className="font-mono text-[10.5px] text-slate-400">
-                {formatBubbleTimestamp(yesterdayIso, language)}
-              </span>
-            </div>
-
-            <div className="flex items-center gap-2.5 pt-1">
-              <div className="h-px flex-1 bg-slate-200" />
-              <span className="rounded-full border border-slate-200/80 bg-white px-2.5 py-0.5 text-[10.5px] font-medium text-slate-500">
-                {formatDayDividerLabel(nowIso, language)}
-              </span>
-              <div className="h-px flex-1 bg-slate-200" />
-            </div>
-            <div className="flex items-center justify-between text-[11px] text-slate-500">
-              <span className="rounded-lg border border-slate-200/80 bg-white px-2.5 py-1 text-slate-700">
-                {language === "en" ? "Today's message sample" : "今天的新消息示例"}
-              </span>
-              <span className="font-mono text-[10.5px] text-slate-400">
-                {formatBubbleTimestamp(nowIso, language)}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        <ul className="space-y-1 text-[11.5px] leading-relaxed text-slate-500">
-          <li>• {t("general.timeline.rule1")}</li>
-          <li>• {t("general.timeline.rule2")}</li>
-          <li>• {t("general.timeline.rule3")}</li>
-        </ul>
       </section>
     </div>
   );

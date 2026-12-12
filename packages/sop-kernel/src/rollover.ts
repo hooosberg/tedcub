@@ -210,6 +210,8 @@ export function buildWorkingContext(params: {
   /** Skip heavy hub/hot-context/multi-step boilerplate for explicit single-file micro-Q&A. */
   fastPath?: boolean;
   fastPathTarget?: string;
+  /** Platform-native fallback workspace root when no SOP hub or workspaceRootDir is configured. */
+  fallbackWorkDir?: string;
 }): WorkingContext {
   const {
     room,
@@ -231,6 +233,7 @@ export function buildWorkingContext(params: {
     locale = "en",
     fastPath = false,
     fastPathTarget,
+    fallbackWorkDir,
   } = params;
   const isZh = locale === "zh-CN";
 
@@ -478,12 +481,17 @@ export function buildWorkingContext(params: {
           ...carryoverBatonSection,
           "",
           "=== Tedcub 原生运行时骨架（段内冻结前缀 · 保护 KV Cache） ===",
-          `对话形态：${isGroup ? `多角色群聊「${room.name}」` : `1 对 1 专属对话「${persona.name}」`}（不绑定物理文件夹）`,
+          `对话形态：${isGroup ? `多角色群聊「${room.name}」` : `1 对 1 专属对话「${persona.name}」`}（不绑定物理文件夹${fallbackWorkDir ? `；未指定路径时的保底总目录：${fallbackWorkDir}` : ""}）`,
           `当前活跃段：${room.activeSegmentId}（历史完整无损保留，可用 search_chat_history 跨段翻查）`,
           ...hotContextSection,
           ...hubSection,
           "",
           "沟通原则：像靠谱搭档一样直接、自然、简洁回复（默认使用与用户一致的语言，当前为简体中文）；如果本轮动态状态或 SOP 内核已激活匹配节点或 Field Notes，务必严格遵循其中的红线与实盘经验；如需翻查更早历史原话，可调用 search_chat_history。",
+          ...(fallbackWorkDir
+            ? [
+                "文件收纳原则（弱引导）：仅当本会话未关联项目且用户未指定目录时，下载、生成或整理的可见文件默认收敛至保底总目录（可按会话主题或用途建一层简洁子目录并调用 register_asset 登记，避免散落桌面、下载根或 /tmp）；若用户已指定路径或项目目录，一律顺从用户。",
+              ]
+            : []),
           "复杂任务效率原则：执行多渠道核查或浏览器/跨目录任务时，先读项目台账/run.yaml 或复用现成脚本摸清全貌；浏览器操作尽量把连续读写合并为单次 javascript_eval 或 browser_batch 并复用已确认的 Profile/Tab ID，避免碎片化探测与冗余开场白；拿到充分一手事实后及时收敛并给出结构化简报。",
           "步骤进度条规则：仅当本轮任务包含 ≥ 3 个清晰步骤（如多文件改动、复杂调研、流程编排或编写验证代码）时，在开工时调用 update_plan（或内置 update_steps）列出 3–8 个简短步骤并把当前步标为 in_progress，每完成一步实时更新一次状态，全部完成后将所有步骤标为 done 再作答；普通闲聊或 1–2 步简单问答禁止调用。",
           "交互确认规则：当任务存在关键分叉需要用户从 2–4 个方案中选择、需要「是/否」执行前确认、或在计划阶段需要分步收集多个确认项时，优先调用 ask_question / ask_user_question 结构化提问（前端会自动承载选项、自定义填写与多步确认），不要把多步问卷只写成纯文本；日常闲聊无需调用。",
@@ -495,12 +503,17 @@ export function buildWorkingContext(params: {
           ...carryoverBatonSection,
           "",
           "=== Tedcub Native Runtime Skeleton (Segment-Frozen Prefix · KV Cache Safe) ===",
-          `Mode: ${isGroup ? `Group chat "${room.name}"` : `1-on-1 direct chat "${persona.name}"`} (not bound to a physical folder)`,
+          `Mode: ${isGroup ? `Group chat "${room.name}"` : `1-on-1 direct chat "${persona.name}"`} (not bound to a physical folder${fallbackWorkDir ? `; default convergence folder when no path is specified: ${fallbackWorkDir}` : ""})`,
           `Active segment: ${room.activeSegmentId} (full history preserved losslessly, searchable via search_chat_history)`,
           ...hotContextSection,
           ...hubSection,
           "",
           "Communication rule: Reply directly, naturally, and concisely in English (always match the user's language — even if reference SOP files or notes are written in Chinese, translate/synthesize your answer into English unless the user explicitly writes in Chinese). Strictly follow any activated SOP rules or Field Notes in the dynamic turn state. Use search_chat_history if you need earlier verbatim history.",
+          ...(fallbackWorkDir
+            ? [
+                "File convergence rule (weak guidance): Only when this chat has no linked project and the user specifies no path, keep downloaded/generated files under the default convergence folder (you may create one clean topic/purpose subfolder and record it via register_asset — never scatter files across home root, Desktop, or /tmp); always follow explicit user paths when provided.",
+              ]
+            : []),
           "Complex task discipline: For multi-channel audits or browser/cross-directory tasks, check existing run.yaml ledgers or local scripts first; batch sequential browser reads/actions into a single javascript_eval or browser_batch call and reuse confirmed browser profile/tab IDs without redundant probing or filler. Converge and deliver a structured briefing once sufficient first-hand evidence is collected.",
           "Task plan rule: Only when a task involves >= 3 distinct steps (multi-file edits, complex research, multi-stage workflows, or verification code), call update_plan (or update_steps) at the start with 3-8 concise steps, update progress as each completes, and mark all done before replying. Do NOT call it for casual chat or simple 1-2 step answers.",
           "Interactive confirmation rule: When a task has key design forks (2-4 options), requires a Yes/No confirmation before execution, or needs multi-step plan clarifications, prefer calling ask_question / ask_user_question so the UI renders an interactive choice/custom/multi-step drawer instead of plain-text lists; skip for casual chat.",

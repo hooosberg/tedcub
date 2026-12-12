@@ -2032,6 +2032,8 @@ export const api = {
       cronExpr?: string;
       status?: ScheduledTaskStatus;
       maxRuns?: number | null;
+      viewed?: boolean;
+      viewedAt?: string | null;
     },
   ) =>
     jsonFetch<{ task: ScheduledTask }>(`/api/schedules/${encodeURIComponent(id)}`, {
@@ -2049,6 +2051,14 @@ export const api = {
     jsonFetch<{ ok: boolean; id: string }>(`/api/schedules/${encodeURIComponent(id)}`, {
       method: "DELETE",
     }),
+
+  clearCompletedSchedules: (mode?: ScheduledTaskMode) =>
+    jsonFetch<{ ok: boolean; removed: number }>(
+      `/api/schedules/completed${mode ? `?mode=${encodeURIComponent(mode)}` : ""}`,
+      {
+        method: "DELETE",
+      },
+    ),
 
   runAutoBootstrapStream: (
     options: {

@@ -703,6 +703,14 @@ namespace TedcubWindowsShell
 
                 psi.EnvironmentVariables["PORT"] = _port.ToString();
                 psi.EnvironmentVariables["TEDCUB_DATA_DIR"] = appDataDir;
+                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TEDCUB_USER_DOCUMENTS_DIR")))
+                {
+                    string docsDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                    if (!string.IsNullOrWhiteSpace(docsDir))
+                    {
+                        psi.EnvironmentVariables["TEDCUB_USER_DOCUMENTS_DIR"] = docsDir;
+                    }
+                }
 
                 Process proc = new Process();
                 proc.StartInfo = psi;

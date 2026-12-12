@@ -29,7 +29,9 @@ import { useAppPreferences } from "../preferences";
 import { handleFramelessTopbarMouseDown } from "../shell-bridge";
 import { formatBubbleTimestamp, formatSidebarListTime } from "../utils/chat-time";
 import {
+  computeScrollIntoContainerTop,
   PINNED_COLLAPSED_LIMIT,
+  resolveSidebarRevealPlan,
   selectCollapsedPinnedRooms,
   sortSidebarRooms,
   type RoomActivityStatus,
@@ -348,6 +350,9 @@ export const Sidebar = React.memo(function Sidebar({
     room: VirtualRoom;
   } | null>(null);
   const searchSeqRef = useRef(0);
+  const listRef = useRef<HTMLDivElement | null>(null);
+  const lastSelectionKeyRef = useRef<string>("");
+  const pendingRevealRoomIdRef = useRef<string | null>(null);
   const typingRoomSet = useMemo(() => new Set(typingRoomIds), [typingRoomIds]);
 
   const exitMultiSelect = () => {
@@ -615,26 +620,72 @@ export const Sidebar = React.memo(function Sidebar({
     return result;
   }, [selectedRooms]);
 
-  // Ensure externally jumped rooms (e.g. clicking Chats rail icon to jump to next unread) are visible & scrolled in view
+  const selectionKey = !draftMode && activeRoomId ? activeRoomId : "";
+
   useEffect(() => {
-    if (!activeRoomId || draftMode) return;
-    const pinnedIdx = pinnedRooms.findIndex((r) => r.id === activeRoomId);
-    if (pinnedIdx === -1) {
-      const unpinnedIdx = unpinnedRooms.findIndex((r) => r.id === activeRoomId);
-      if (unpinnedIdx === -1) return;
-      if (unpinnedIdx >= visibleLimit) {
-        setVisibleLimit(unpinnedIdx + SIDEBAR_PAGE_SIZE);
-        return;
-      }
+    if (lastSelectionKeyRef.current !== selectionKey) {
+      lastSelectionKeyRef.current = selectionKey;
+      pendingRevealRoomIdRef.current = selectionKey || null;
     }
+  }, [selectionKey]);
+
+  const pinnedRoomIds = useMemo(() => pinnedRooms.map((r) => r.id), [pinnedRooms]);
+  const unpinnedRoomIds = useMemo(() => unpinnedRooms.map((r) => r.id), [unpinnedRooms]);
+
+  // Ensure externally jumped rooms (e.g. clicking Chats rail icon to jump to next unread) are visible & scrolled in view
+  // ONLY when activeRoomId changes (or leaves draftMode), never on background room/status refreshes or "Show more".
+  useEffect(() => {
+    const plan = resolveSidebarRevealPlan({
+      pendingRoomId: pendingRevealRoomIdRef.current,
+      activeRoomId,
+      draftMode,
+      totalMainRooms: mainRooms.length,
+      pinnedRoomIds,
+      unpinnedRoomIds,
+      visibleLimit,
+      pageSize: SIDEBAR_PAGE_SIZE,
+    });
+    if (plan.action === "noop") return;
+    if (plan.action === "clear") {
+      pendingRevealRoomIdRef.current = null;
+      return;
+    }
+    if (plan.action === "expand") {
+      setVisibleLimit(plan.nextVisibleLimit);
+      return;
+    }
+
+    const targetRoomId = plan.roomId;
     const raf = requestAnimationFrame(() => {
-      const el = document.querySelector<HTMLElement>(
-        `[data-sidebar-list="true"] [data-room-id="${CSS.escape(activeRoomId)}"]`,
+      pendingRevealRoomIdRef.current = null;
+      const listEl = listRef.current;
+      if (!listEl || listEl.clientHeight <= 0) return;
+      const rowEl = listEl.querySelector<HTMLElement>(
+        `[data-room-id="${CSS.escape(targetRoomId)}"]`,
       );
-      el?.scrollIntoView({ block: "nearest" });
+      if (!rowEl) return;
+      const listRect = listEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const nextTop = computeScrollIntoContainerTop({
+        scrollTop: listEl.scrollTop,
+        containerTop: listRect.top,
+        containerBottom: listRect.bottom,
+        itemTop: rowRect.top,
+        itemBottom: rowRect.bottom,
+      });
+      if (nextTop !== null) {
+        listEl.scrollTop = nextTop;
+      }
     });
     return () => cancelAnimationFrame(raf);
-  }, [activeRoomId, draftMode, pinnedRooms, unpinnedRooms, visibleLimit]);
+  }, [
+    activeRoomId,
+    draftMode,
+    mainRooms.length,
+    pinnedRoomIds,
+    unpinnedRoomIds,
+    visibleLimit,
+  ]);
 
   const isLive = Boolean(health?.llm.mode && health.llm.mode !== "demo");
   const hasPinnedSection = !isSearching && pinnedRooms.length > 0;
@@ -755,7 +806,9 @@ export const Sidebar = React.memo(function Sidebar({
 
       {/* Clean Chat List OR WeChat-style Dual-Section Search Results (Conversations + Message History) */}
       <div
+        ref={listRef}
         data-sidebar-list="true"
+        style={{ overflowAnchor: "none" }}
         className={`flex-1 overflow-y-auto overflow-x-hidden px-2.5 pb-3 ${
           hasPinnedSection ? "pt-0" : "pt-0.5"
         }`}

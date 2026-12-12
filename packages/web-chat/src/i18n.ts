@@ -102,17 +102,13 @@ const ZH_CN = {
 
   // General Settings Panel
   "general.appearance.title": "外观皮肤",
-  "general.appearance.desc": "统一控制界面皮肤、原生液态玻璃底板与侧边栏反色，默认自动跟随系统深浅切换。",
   "general.appearance.light": "浅色",
-  "general.appearance.lightDesc": "浅色皮肤与浅色液态玻璃",
   "general.appearance.dark": "深色",
-  "general.appearance.darkDesc": "深色皮肤与深色液态玻璃",
   "general.appearance.system": "跟随系统",
-  "general.appearance.systemDesc": "随系统深浅同步切换（默认）",
   "general.appearance.activeLabel": "当前生效",
 
   "general.fontSize.title": "文字大小",
-  "general.fontSize.desc": "同步缩放回复聊天窗、输入框与界面文字；随时可用 ⌘+/⌘-（或 Ctrl+/Ctrl-）调节，⌘0 还原。",
+  "general.fontSize.desc": "支持 ⌘+/⌘- 缩放，⌘0 还原默认",
   "general.fontSize.bodyLabel": "正文",
   "general.fontSize.reset": "还原默认",
   "general.fontSize.decrease": "缩小文字 (⌘- / Ctrl-)",
@@ -127,13 +123,10 @@ const ZH_CN = {
   "general.fontSize.shortcutHud": "文字大小",
 
   "general.language.title": "界面语言",
-  "general.language.desc": "控制界面菜单、思考步骤与新建搭档的默认语言（以英文为底层基准，中文为原生适配）。",
   "general.language.zh": "简体中文",
   "general.language.en": "English",
-  "general.language.note": "提示：切换语言后，思考状态、新建搭档命名与默认回复均会自动跟随适配。",
 
   "general.sound.title": "提示音与音效",
-  "general.sound.desc": "为对话任务完成与定时任务设置专属提示音，内置开源禅意法器与极简轻音。",
   "general.sound.enabledLabel": "已开启",
   "general.sound.mutedLabel": "已静音",
   "general.sound.masterToggle": "启用软件提示音",
@@ -147,28 +140,15 @@ const ZH_CN = {
   "general.sound.previewBtn": "试听",
   "general.sound.selectedTag": "已选",
 
-  "general.timeline.title": "聊天时间线与日期分隔",
-  "general.timeline.desc": "类似微信的按自然日自动分段，跨天或回顾一周以上历史记录时一目了然。",
-  "general.timeline.rule1": "跨天自动插入日期分隔线（如「今天 · 12月8日 周二」「昨天」「12月5日 周六」）",
-  "general.timeline.rule2": "今天的消息底部显示精简时分（如 14:25）；今天以外的消息自动带上日期（如 昨天 14:25 / 12/05 14:25）",
-  "general.timeline.rule3": "同日间隔超过 5 分钟自动补充时间节点，鼠标悬停气泡时间可查看精确到秒的完整时间戳",
-
   // About Settings Panel (WitNote-inspired)
   "about.tagline":
     "本地优先的 SOP 协同聊天工作台：边聊边沉淀可复用搭档、外置记忆与可控执行。",
   "about.versionPrefix": "版本",
   "about.sopCoreLabel": "SOP 内核",
   "about.platformLabel": "运行环境",
-  "about.section.principles": "关于与隐私原则",
-  "about.principle.privacy":
-    "无需账号、无广告、无行为追踪。聊天记录、人设与本地数据库默认保存在你的设备上；仅在你配置并主动发送消息时，才向所选模型服务商发起请求。",
-  "about.principle.architecture":
-    "支持外部代理（CLI）、网关与自定义 OpenAI 兼容模型接口；采用六层模块化与插件化架构，核心能力透明可查、按需扩展。",
-  "about.principle.safety":
-    "你的对话内容与本地文件绝不用于平台模型训练。涉及高风险文件改动、命令执行或外部操作的工具调用，均受本地授权闸门管控，未经你确认绝不静默执行。",
   "about.section.contributors": "致谢贡献者",
-  "about.contributors.intro": "感谢每一位向 Tedcub 开源仓库提交代码、跨平台适配与改进建议的贡献者：",
   "about.section.links": "链接与许可",
+  "about.section.companionApps": "友情推荐 · 同系列桌面工具",
   "about.link.website": "官方网站",
   "about.link.privacy": "隐私政策",
   "about.link.terms": "服务条款",
@@ -346,17 +326,13 @@ const EN: Record<I18nKey, string> = {
 
   // General Settings Panel
   "general.appearance.title": "Appearance",
-  "general.appearance.desc": "Synchronizes app skin, native Liquid Glass baseplate, and rail contrast. Follows OS appearance by default.",
   "general.appearance.light": "Light",
-  "general.appearance.lightDesc": "Light skin & light Liquid Glass",
   "general.appearance.dark": "Dark",
-  "general.appearance.darkDesc": "Dark skin & dark Liquid Glass",
   "general.appearance.system": "System",
-  "general.appearance.systemDesc": "Follow system appearance (Default)",
   "general.appearance.activeLabel": "Active",
 
   "general.fontSize.title": "Text Size",
-  "general.fontSize.desc": "Scales chat replies, composer, and interface typography together. Use ⌘+/⌘- (or Ctrl+/Ctrl-) anytime, and ⌘0 to reset.",
+  "general.fontSize.desc": "Use ⌘+/⌘- to scale, ⌘0 to reset",
   "general.fontSize.bodyLabel": "Body",
   "general.fontSize.reset": "Reset",
   "general.fontSize.decrease": "Decrease text size (⌘- / Ctrl-)",
@@ -371,14 +347,10 @@ const EN: Record<I18nKey, string> = {
   "general.fontSize.shortcutHud": "Text Size",
 
   "general.language.title": "Interface Language",
-  "general.language.desc":
-    "Controls menus, thinking indicators, and default language for newly created partners (English core with Simplified Chinese localization).",
   "general.language.zh": "简体中文",
   "general.language.en": "English",
-  "general.language.note": "Tip: Thinking traces, new partner naming, and replies automatically align with your language.",
 
   "general.sound.title": "Sounds & Alerts",
-  "general.sound.desc": "Choose custom chimes for completed chat tasks and scheduled triggers, featuring open-source meditation instruments.",
   "general.sound.enabledLabel": "On",
   "general.sound.mutedLabel": "Muted",
   "general.sound.masterToggle": "Enable notification sounds",
@@ -392,32 +364,15 @@ const EN: Record<I18nKey, string> = {
   "general.sound.previewBtn": "Preview",
   "general.sound.selectedTag": "Active",
 
-  "general.timeline.title": "Chat Timeline & Date Dividers",
-  "general.timeline.desc":
-    "WeChat-style daily dividers make scrolling back through weeks of local history effortless.",
-  "general.timeline.rule1":
-    "Automatic centered day dividers across calendar days (e.g. Today · Dec 8, Tue / Yesterday / Dec 5, Sat)",
-  "general.timeline.rule2":
-    "Today's bubbles show compact HH:mm; earlier days include the date (e.g. Yesterday 14:25 / Dec 5, 14:25)",
-  "general.timeline.rule3":
-    "Same-day gaps over 5 minutes show a subtle time stamp; hover any bubble time for exact second-level timestamp",
-
   // About Settings Panel (WitNote-inspired)
   "about.tagline":
     "A local-first SOP chat workbench: grow reusable AI partners, externalized memory, and controllable workflows as you talk.",
   "about.versionPrefix": "Version",
   "about.sopCoreLabel": "SOP Core",
   "about.platformLabel": "Runtime",
-  "about.section.principles": "About & Privacy Principles",
-  "about.principle.privacy":
-    "No account, no ads, and no tracking. Your chats, personas, and SQLite archives stay on your machine; requests are sent only to the model provider you explicitly configure.",
-  "about.principle.architecture":
-    "Supports external CLI agents, gateways, and OpenAI-compatible APIs on a layered, plugin-driven architecture with transparent execution traces.",
-  "about.principle.safety":
-    "Your conversations and local files are never used to train platform models. High-risk file edits or commands are guarded by the local authorization gate and never run silently.",
   "about.section.contributors": "Contributors",
-  "about.contributors.intro": "Grateful thanks to everyone who contributed code, cross-platform shells, and improvements to Tedcub:",
   "about.section.links": "Links & Licenses",
+  "about.section.companionApps": "Companion Tools by Hooosberg",
   "about.link.website": "Official Website",
   "about.link.privacy": "Privacy Policy",
   "about.link.terms": "Terms of Service",

@@ -10,6 +10,7 @@ import {
   shouldSkipRewindTracking,
 } from "./file-rewind.js";
 import { createRandomPixelAvatar, UNKNOWN_PERSONA_AVATAR } from "./avatars.js";
+import { resolveFallbackWorkspaceDir } from "./fallback-workspace.js";
 import { DiagnosticsLogger, type ToolErrorLogEntry, type TurnTrace } from "./diagnostics.js";
 import {
   computeHotContextDigest,
@@ -533,6 +534,8 @@ export class SopKernel {
   private readonly diagnostics: DiagnosticsLogger;
   private readonly hotContext: HotContextStore;
   private readonly contextConfigPath: string;
+  private cachedFallbackWorkDir: string | null = null;
+  private cachedFallbackEnsured = false;
   private subWorkspacesCache: { at: number; dirs: Array<{ name: string; dir: string }> } | null = null;
   private readonly lastPreTurnRunStateByRoom = new Map<string, SopRunState>();
   private readonly scheduleChangeListeners = new Set<() => void>();
@@ -569,7 +572,7 @@ export class SopKernel {
 
   private seedHotContextFromExistingRooms(): void {
     try {
-      const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+      const mountAbsPaths = this.getProjectInferenceMountRoots();
       this.hotContext.seedFromRoomsIfEmpty(this.storage.listRooms(), mountAbsPaths);
     } catch {
       // Non-fatal bootstrap
@@ -696,13 +699,43 @@ export class SopKernel {
   }
 
   /**
+   * Resolves the platform-native user-visible fallback convergence directory
+   * (`<UserDocuments>/Tedcub`, silently falling back to `~/Tedcub` if OS privacy blocks Documents).
+   */
+  getFallbackWorkspaceDir(options?: { ensure?: boolean }): string {
+    const ensure = Boolean(options?.ensure);
+    if (this.cachedFallbackWorkDir && (!ensure || this.cachedFallbackEnsured)) {
+      return this.cachedFallbackWorkDir;
+    }
+    const resolved = resolveFallbackWorkspaceDir({
+      dataDir: this.config.dataDir,
+      explicitOverride: this.config.fallbackWorkspaceDir,
+      ensure,
+    });
+    this.cachedFallbackWorkDir = resolved;
+    if (ensure) {
+      this.cachedFallbackEnsured = true;
+    }
+    return resolved;
+  }
+
+  private getProjectInferenceMountRoots(): string[] {
+    const mounts = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    const fallbackDir = this.getFallbackWorkspaceDir({ ensure: false });
+    if (fallbackDir && !mounts.includes(fallbackDir)) {
+      mounts.push(fallbackDir);
+    }
+    return mounts;
+  }
+
+  /**
    * Resolves the calibrated default working directory (cwd) for agent turns:
    * 1) Active project root bound/inferred from `roomId` assets (or parent group assets)
    * 2) High-confidence hot project root matched from `hot-context.yaml` against `query` / room topic
    * 3) Explicitly configured `workspaceRootDir`
    * 4) Parent workspace of `sopHubDir` when the hub is a sibling SOP hub (e.g. `sop-hub` with `../` mounts)
    * 5) `sopHubDir` itself if it exists
-   * 6) `os.homedir()` (NEVER falls back to `os.tmpdir()`)
+   * 6) Platform-native fallback workspace (`<UserDocuments>/Tedcub`, or `~/Tedcub` if blocked; NEVER `os.tmpdir()`)
    */
   resolveDefaultWorkDir(roomId?: string, query?: string): string {
     const isExistingDir = (dir?: string | null): dir is string => {
@@ -714,7 +747,7 @@ export class SopKernel {
       }
     };
 
-    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    const mountAbsPaths = this.getProjectInferenceMountRoots();
 
     if (roomId) {
       const room = this.storage.loadRoom(roomId);
@@ -784,7 +817,7 @@ export class SopKernel {
       return hubAbs;
     }
 
-    return os.homedir();
+    return this.getFallbackWorkspaceDir({ ensure: true });
   }
 
   /**
@@ -819,7 +852,7 @@ export class SopKernel {
     const room = this.storage.loadRoom(roomId);
     if (!room) return result;
 
-    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    const mountAbsPaths = this.getProjectInferenceMountRoots();
     const candidateAssets = [...(room.assets || [])].reverse();
     if (room.parentGroupId) {
       const pg = this.storage.loadRoom(room.parentGroupId);
@@ -853,6 +886,10 @@ export class SopKernel {
       pushDir(this.config.workspaceRootDir);
     }
 
+    if (result.length === 0 && !this.config.sopHubDir && !isExistingDir(this.config.workspaceRootDir)) {
+      pushDir(this.getFallbackWorkspaceDir({ ensure: true }));
+    }
+
     return result;
   }
 
@@ -884,7 +921,7 @@ export class SopKernel {
     purpose?: string;
   }): { project?: HotProjectEntry; script?: HotScriptEntry } {
     this.subWorkspacesCache = null;
-    const mountAbsPaths = this.hub.getSnapshot().mounts.map((m) => m.absPath);
+    const mountAbsPaths = this.getProjectInferenceMountRoots();
     return this.hotContext.recordPathActivity({
       ...params,
       mountAbsPaths,
@@ -1841,6 +1878,7 @@ export class SopKernel {
     }
 
     this.storage.deleteRoom(groupId);
+    this.markRoomScheduledTasksOrphaned(groupId, "原群聊已解散，未能通知到");
     return {
       dissolvedGroupId: groupId,
       releasedRoomIds,
@@ -1877,6 +1915,7 @@ export class SopKernel {
     const deleted = this.storage.deleteRoom(roomId);
     if (deleted) {
       this.storage.deleteInflightTurn(roomId);
+      this.markRoomScheduledTasksOrphaned(roomId, "原代理或会话已删除，未能通知到");
     }
 
     // Clean up orphaned persona if deleting a direct room
@@ -2007,6 +2046,7 @@ export class SopKernel {
         const nextMembers = r.personas.filter((p) => p.id !== personaId);
         if (nextMembers.length === 0) {
           this.storage.deleteRoom(r.id);
+          this.markRoomScheduledTasksOrphaned(r.id, "原代理或会话已删除，未能通知到");
         } else {
           r.personas = nextMembers;
           if (r.activePersonaId === personaId) {
@@ -2021,6 +2061,7 @@ export class SopKernel {
 
     this.storage.deleteRoom(directRoom.id);
     this.storage.softDeletePersona(personaId);
+    this.markRoomScheduledTasksOrphaned(directRoom.id, "原代理或会话已删除，未能通知到");
 
     return {
       unfollowed: true,
@@ -3468,6 +3509,11 @@ export class SopKernel {
       .filter((p) => p.id !== persona.id && p.profileInitialized !== false)
       .map((p) => p.name);
 
+    const fallbackWorkDir =
+      !hubSnapshot.connected && !this.config.workspaceRootDir
+        ? this.getFallbackWorkspaceDir({ ensure: false })
+        : undefined;
+
     const context = buildWorkingContext({
       room,
       persona,
@@ -3487,6 +3533,7 @@ export class SopKernel {
       locale: turnLocale,
       fastPath: options?.fastPath,
       fastPathTarget: options?.fastPathTarget,
+      fallbackWorkDir,
     });
 
     return { userMessage, context, speakerChanged };
@@ -4622,7 +4669,7 @@ export class SopKernel {
   }
 
   private resolveSchedulePersona(
-    room: VirtualRoom,
+    room: Pick<VirtualRoom, "name" | "personas" | "primaryPersonaId" | "activePersonaId">,
     requestedPersonaId?: string,
     fallbackName?: string,
     fallbackAvatar?: string,
@@ -4780,7 +4827,16 @@ export class SopKernel {
     const nowMs = Date.now();
     const now = new Date(nowMs).toISOString();
     const nextRoomId = patch.roomId?.trim() || existing.roomId;
-    const room = this.requireRoom(nextRoomId);
+    const requestedNewRoom = Boolean(patch.roomId?.trim() && nextRoomId !== existing.roomId);
+    const room = requestedNewRoom
+      ? this.requireRoom(nextRoomId)
+      : this.storage.loadRoom(nextRoomId, true) || {
+          id: existing.roomId,
+          name: existing.roomName,
+          personas: [],
+          primaryPersonaId: existing.personaId,
+          activePersonaId: existing.personaId || "",
+        };
     const nextKind = patch.kind || existing.kind;
 
     const scheduleChanged =
@@ -4894,6 +4950,16 @@ export class SopKernel {
             ? Math.round(patch.maxRuns)
             : null
           : existing.maxRuns,
+      viewedAt:
+        patch.viewed === true
+          ? now
+          : patch.viewed === false
+            ? null
+            : patch.viewedAt !== undefined
+              ? patch.viewedAt
+              : scheduleChanged || (patch.status === "active" && existing.status !== "active")
+                ? null
+                : existing.viewedAt,
       nextRunAt: nextStatus === "completed" ? null : nextRunAt,
       updatedAt: now,
     };
@@ -4910,6 +4976,7 @@ export class SopKernel {
       error?: string;
       executedAtMs?: number;
       isManualRun?: boolean;
+      fatal?: boolean;
     },
   ): ScheduledTask | null {
     const existing = this.storage.loadScheduledTask(id);
@@ -4921,7 +4988,21 @@ export class SopKernel {
     let nextRunAt = existing.nextRunAt;
     let runCount = existing.runCount;
 
-    if (outcome.status !== "skipped") {
+    if (outcome.status === "error") {
+      runCount = existing.runCount + 1;
+      if (existing.kind === "once" || outcome.fatal) {
+        nextStatus = "error";
+        nextRunAt = null;
+      } else {
+        const adv = computeNextRunAfterExecution(existing, executedAtMs);
+        if (existing.status === "paused" && outcome.isManualRun) {
+          nextStatus = "paused";
+        } else {
+          nextStatus = adv.nextStatus;
+        }
+        nextRunAt = adv.nextRunAt;
+      }
+    } else if (outcome.status !== "skipped") {
       const adv = computeNextRunAfterExecution(existing, executedAtMs);
       runCount = existing.runCount + 1;
       // Manual "Run Now" on a paused task shouldn't unexpectedly un-pause recurring schedules
@@ -4942,20 +5023,61 @@ export class SopKernel {
       lastRunStatus: outcome.status,
       lastResultPreview: outcome.preview !== undefined ? outcome.preview : existing.lastResultPreview,
       lastError: outcome.status === "error" ? outcome.error : undefined,
+      viewedAt: outcome.status !== "skipped" ? null : existing.viewedAt,
       updatedAt: executedIso,
     };
-    if (nextStatus === "completed") {
-      // Auto-clean completed tasks (e.g., once timers or maxRuns-reached schedules)
+    const isInternalSelfCheck = existing.purpose === "self_check";
+    if (isInternalSelfCheck && (nextStatus === "completed" || outcome.fatal)) {
+      // Auto-clean internal AI self-check pollers once finished or orphaned
       this.storage.deleteScheduledTask(id);
     } else {
+      // Keep user-facing completed & failed tasks visible in SQLite/UI until manually deleted
       this.storage.saveScheduledTask(updated);
     }
     this.emitScheduleChanged();
     return updated;
   }
 
+  markRoomScheduledTasksOrphaned(roomId: string, errorMessage: string): number {
+    const tasks = this.storage.listScheduledTasks({ roomId });
+    if (tasks.length === 0) return 0;
+    const nowIso = new Date().toISOString();
+    let changed = 0;
+    for (const task of tasks) {
+      if (task.status !== "active") continue;
+      if (task.purpose === "self_check") {
+        if (this.storage.deleteScheduledTask(task.id)) {
+          changed += 1;
+        }
+        continue;
+      }
+      this.storage.saveScheduledTask({
+        ...task,
+        status: "error",
+        nextRunAt: null,
+        lastRunAt: task.lastRunAt ?? nowIso,
+        lastRunStatus: "error",
+        lastError: errorMessage,
+        updatedAt: nowIso,
+      });
+      changed += 1;
+    }
+    if (changed > 0) {
+      this.emitScheduleChanged();
+    }
+    return changed;
+  }
+
   purgeCompletedScheduledTasks(): number {
     const removed = this.storage.purgeCompletedScheduledTasks();
+    if (removed > 0) {
+      this.emitScheduleChanged();
+    }
+    return removed;
+  }
+
+  clearCompletedScheduledTasks(mode?: "notify" | "execute"): number {
+    const removed = this.storage.clearCompletedScheduledTasks(mode);
     if (removed > 0) {
       this.emitScheduleChanged();
     }

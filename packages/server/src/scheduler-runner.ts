@@ -259,10 +259,10 @@ export class SchedulerRunner {
       if (this.inFlightTaskIds.has(task.id)) continue;
       const room = this.deps.kernel.getRoom(task.roomId);
       if (!room || room.deletedAt) {
-        this.deps.kernel.updateScheduledTask(task.id, { status: "paused" });
         this.deps.kernel.recordScheduledTaskRun(task.id, {
           status: "error",
-          error: "目标会话不存在或已删除，已自动暂停",
+          fatal: true,
+          error: "原代理或会话已删除，未能通知到",
           executedAtMs: now,
         });
         continue;
@@ -290,7 +290,16 @@ export class SchedulerRunner {
     }
     const room = this.deps.kernel.getRoom(task.roomId);
     if (!room || room.deletedAt) {
-      throw new Error("目标会话不存在或已删除");
+      if (task.status === "active") {
+        this.deps.kernel.recordScheduledTaskRun(task.id, {
+          status: "error",
+          fatal: true,
+          error: "原代理或会话已删除，未能通知到",
+          executedAtMs: Date.now(),
+          isManualRun: true,
+        });
+      }
+      throw new Error("原代理或会话已删除，无法触发");
     }
     if (this.deps.activeTurnHub.getRunningRun(task.roomId)) {
       return { started: false, task, reason: "目标会话当前正在对话中，请稍后再试" };

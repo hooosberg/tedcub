@@ -226,3 +226,69 @@ export function sortSidebarRooms<
     return a.id.localeCompare(b.id);
   });
 }
+
+export type SidebarRevealPlan =
+  | { action: "noop" }
+  | { action: "clear" }
+  | { action: "expand"; nextVisibleLimit: number }
+  | { action: "scroll"; roomId: string };
+
+/**
+ * Decides whether the sidebar should expand pagination or scroll a newly selected room
+ * into view. Returns `"clear"` / `"noop"` unless `pendingRoomId` is actively awaiting
+ * reveal for the current selection, so background room/status refreshes never yank the
+ * user's scroll position back to the active room.
+ */
+export function resolveSidebarRevealPlan(params: {
+  pendingRoomId: string | null;
+  activeRoomId: string;
+  draftMode: boolean;
+  totalMainRooms: number;
+  pinnedRoomIds: readonly string[];
+  unpinnedRoomIds: readonly string[];
+  visibleLimit: number;
+  pageSize: number;
+}): SidebarRevealPlan {
+  if (!params.pendingRoomId || params.draftMode || !params.activeRoomId) {
+    return { action: "clear" };
+  }
+  if (params.pendingRoomId !== params.activeRoomId) {
+    return { action: "clear" };
+  }
+  if (params.totalMainRooms === 0) {
+    return { action: "noop" };
+  }
+  if (params.pinnedRoomIds.includes(params.activeRoomId)) {
+    return { action: "scroll", roomId: params.activeRoomId };
+  }
+  const unpinnedIdx = params.unpinnedRoomIds.indexOf(params.activeRoomId);
+  if (unpinnedIdx === -1) {
+    return { action: "clear" };
+  }
+  if (unpinnedIdx >= params.visibleLimit) {
+    return { action: "expand", nextVisibleLimit: unpinnedIdx + params.pageSize };
+  }
+  return { action: "scroll", roomId: params.activeRoomId };
+}
+
+/**
+ * Computes the new `scrollTop` needed to minimally bring an item rect inside a scroll
+ * container's viewport without scrolling ancestor containers. Returns `null` when already
+ * visible or when the container is hidden (`height <= 0`).
+ */
+export function computeScrollIntoContainerTop(params: {
+  scrollTop: number;
+  containerTop: number;
+  containerBottom: number;
+  itemTop: number;
+  itemBottom: number;
+}): number | null {
+  if (params.containerBottom - params.containerTop <= 0) return null;
+  if (params.itemTop < params.containerTop) {
+    return Math.max(0, params.scrollTop + (params.itemTop - params.containerTop));
+  }
+  if (params.itemBottom > params.containerBottom) {
+    return Math.max(0, params.scrollTop + (params.itemBottom - params.containerBottom));
+  }
+  return null;
+}

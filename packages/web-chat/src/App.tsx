@@ -104,10 +104,12 @@ import {
   type SquadRemoveSpec,
 } from "./plugins/squad-board";
 import {
+  computeScheduleIndicator,
   createSchedulerTab,
   SCHEDULER_PLUGIN_ID,
   SCHEDULER_TAB_ID,
   SchedulerTab,
+  type ScheduleIndicatorState,
 } from "./plugins/scheduler";
 import {
   createIosSimulatorTab,
@@ -486,7 +488,7 @@ export default function App() {
   );
   const [rightPaneRevealSeq, setRightPaneRevealSeq] = useState(0);
   const [scheduleRefreshSeq, setScheduleRefreshSeq] = useState(0);
-  const [activeScheduleCount, setActiveScheduleCount] = useState(0);
+  const [scheduleIndicator, setScheduleIndicator] = useState<ScheduleIndicatorState | null>(null);
   const [iosSimStatus, setIosSimStatus] = useState<IosSimulatorPluginStatus | null>(null);
 
   // Layout Management (Resizable middle & right widths + 3-column Right Pane expand)
@@ -1657,23 +1659,28 @@ export default function App() {
       });
   }, [refreshAll, pickFirstVisibleRoom]);
 
-  // Keep active schedule count in sync for the ActivityRail badge & Workspace quick card
+  // Keep schedule indicator (today / expired-unread / none) in sync for ActivityRail & Workspace quick card
   useEffect(() => {
     if (!uiPlugins.scheduler) {
-      setActiveScheduleCount(0);
+      setScheduleIndicator(null);
       return;
     }
     let cancelled = false;
-    api
-      .listSchedules()
-      .then((res) => {
-        if (!cancelled) {
-          setActiveScheduleCount(res.tasks.filter((t) => t.status === "active").length);
-        }
-      })
-      .catch(() => {});
+    const syncSchedules = () => {
+      api
+        .listSchedules()
+        .then((res) => {
+          if (!cancelled) {
+            setScheduleIndicator(computeScheduleIndicator(res.tasks));
+          }
+        })
+        .catch(() => {});
+    };
+    syncSchedules();
+    const timer = window.setInterval(syncSchedules, 60_000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [uiPlugins.scheduler, scheduleRefreshSeq]);
 
@@ -5749,16 +5756,22 @@ export default function App() {
       });
     }
     if (uiPlugins.scheduler) {
+      const unreadExp = scheduleIndicator?.unreadExpiredCount ?? 0;
+      const todayTotal = scheduleIndicator?.todayCount ?? 0;
       items.push({
         pluginId: SCHEDULER_PLUGIN_ID,
         title: isEn ? "Schedules" : "定时提醒与执行",
         subtitle: isEn ? "Notify memos & AI actions" : "定时提醒记事 · 唤醒角色执行",
         badge:
-          activeScheduleCount > 0
+          unreadExp > 0
             ? isEn
-              ? `${activeScheduleCount} active`
-              : `${activeScheduleCount} 待触发`
-            : undefined,
+              ? `${unreadExp} unread`
+              : `${unreadExp} 过期未读`
+            : todayTotal > 0
+              ? isEn
+                ? `${todayTotal} today`
+                : `今日 ${todayTotal}`
+              : undefined,
       });
     }
     if (iosSimStatus?.enabled) {
@@ -5781,7 +5794,7 @@ export default function App() {
     workflowTargetGroup,
     liveSquadFlowsByGroup,
     language,
-    activeScheduleCount,
+    scheduleIndicator,
     iosSimStatus,
   ]);
 
@@ -6494,7 +6507,7 @@ export default function App() {
             attentionCount={attentionCount}
             schedulerEnabled={uiPlugins.scheduler}
             schedulerActive={isPreviewOpen && isSchedulerOpen}
-            activeScheduleCount={activeScheduleCount}
+            scheduleIndicator={scheduleIndicator}
             health={health}
             appUpdateState={appUpdateState}
             onSelectRail={handleSelectRailStable}
@@ -6902,7 +6915,7 @@ export default function App() {
                             allRooms={rooms}
                             refreshSignal={scheduleRefreshSeq}
                             onJumpToRoom={(roomId) => handleSelectRoom(roomId)}
-                            onTasksChanged={(count) => setActiveScheduleCount(count)}
+                            onIndicatorChanged={setScheduleIndicator}
                           />
                         );
                       }

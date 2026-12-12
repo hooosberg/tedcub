@@ -2,6 +2,7 @@ import React from "react";
 import { AlarmClock, MessageCircle, Settings, Users } from "lucide-react";
 import type { HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
+import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import {
   handleFramelessTopbarMouseDown,
   isMacOsFramelessShell,
@@ -16,7 +17,7 @@ interface ActivityRailProps {
   attentionCount?: number;
   schedulerEnabled?: boolean;
   schedulerActive?: boolean;
-  activeScheduleCount?: number;
+  scheduleIndicator?: ScheduleIndicatorState | null;
   health: HealthInfo | null;
   appUpdateState?: AppUpdateState | null;
   onSelectRail: (rail: RailSectionId) => void;
@@ -38,7 +39,7 @@ export const ActivityRail = React.memo(function ActivityRail({
   attentionCount = 0,
   schedulerEnabled = false,
   schedulerActive = false,
-  activeScheduleCount = 0,
+  scheduleIndicator = null,
   health,
   appUpdateState = null,
   onSelectRail,
@@ -76,12 +77,19 @@ export const ActivityRail = React.memo(function ActivityRail({
         ? `${t("rail.chats")} (${attentionCount} unread · click to jump)`
         : `${t("rail.chats")}（${attentionCount} 个新回复，点击直达）`
       : t("rail.chats");
+  const scheduleDotTone = scheduleIndicator?.dotTone ?? null;
+  const unreadExpiredCount = scheduleIndicator?.unreadExpiredCount ?? 0;
+  const todayScheduleCount = scheduleIndicator?.todayCount ?? 0;
   const schedulesTooltip =
-    activeScheduleCount > 0
+    unreadExpiredCount > 0
       ? language === "en"
-        ? `${t("rail.schedules")} (${activeScheduleCount} active)`
-        : `${t("rail.schedules")}（${activeScheduleCount} 个待触发）`
-      : t("rail.schedules");
+        ? `${t("rail.schedules")} (${unreadExpiredCount} expired unread)`
+        : `${t("rail.schedules")}（${unreadExpiredCount} 条过期未查看）`
+      : todayScheduleCount > 0
+        ? language === "en"
+          ? `${t("rail.schedules")} (${todayScheduleCount} today)`
+          : `${t("rail.schedules")}（今日 ${todayScheduleCount} 条通知）`
+        : t("rail.schedules");
 
   const navBtnCls = (active: boolean) =>
     `tedcub-rail-btn relative flex h-9 w-9 items-center justify-center rounded-[10px] transition outline-none focus:outline-none ${
@@ -146,12 +154,19 @@ export const ActivityRail = React.memo(function ActivityRail({
             className={navBtnCls(schedulerActive)}
           >
             <AlarmClock className="h-[19px] w-[19px]" />
-            {activeScheduleCount > 0 && (
+            {scheduleDotTone === "expired_unread" ? (
               <span
+                data-schedule-dot="expired"
+                className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-rose-500 ring-2 ring-white/80"
+                aria-hidden="true"
+              />
+            ) : scheduleDotTone === "today" ? (
+              <span
+                data-schedule-dot="today"
                 className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-amber-500"
                 aria-hidden="true"
               />
-            )}
+            ) : null}
           </button>
         )}
       </div>

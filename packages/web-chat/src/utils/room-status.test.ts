@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   buildRoomActivityStatusMap,
+  computeScrollIntoContainerTop,
+  resolveSidebarRevealPlan,
   resolveTerminalUnreadStatus,
   selectCollapsedPinnedRooms,
   sortSidebarRooms,
@@ -99,5 +101,106 @@ test("sortSidebarRooms and selectCollapsedPinnedRooms preserve awaiting_reply pr
   assert.deepEqual(
     sorted.map((r) => r.id),
     ["typing_older", "idle_newer"],
+  );
+});
+
+test("resolveSidebarRevealPlan only scrolls when pendingRoomId is set and never after cleared", () => {
+  assert.deepEqual(
+    resolveSidebarRevealPlan({
+      pendingRoomId: null,
+      activeRoomId: "r1",
+      draftMode: false,
+      totalMainRooms: 10,
+      pinnedRoomIds: ["r1"],
+      unpinnedRoomIds: ["r2", "r3"],
+      visibleLimit: 50,
+      pageSize: 50,
+    }),
+    { action: "clear" },
+  );
+
+  assert.deepEqual(
+    resolveSidebarRevealPlan({
+      pendingRoomId: "r1",
+      activeRoomId: "r1",
+      draftMode: false,
+      totalMainRooms: 0,
+      pinnedRoomIds: [],
+      unpinnedRoomIds: [],
+      visibleLimit: 50,
+      pageSize: 50,
+    }),
+    { action: "noop" },
+  );
+
+  assert.deepEqual(
+    resolveSidebarRevealPlan({
+      pendingRoomId: "r60",
+      activeRoomId: "r60",
+      draftMode: false,
+      totalMainRooms: 80,
+      pinnedRoomIds: [],
+      unpinnedRoomIds: Array.from({ length: 80 }, (_, i) => `r${i}`),
+      visibleLimit: 50,
+      pageSize: 50,
+    }),
+    { action: "expand", nextVisibleLimit: 110 },
+  );
+
+  assert.deepEqual(
+    resolveSidebarRevealPlan({
+      pendingRoomId: "r60",
+      activeRoomId: "r60",
+      draftMode: false,
+      totalMainRooms: 80,
+      pinnedRoomIds: [],
+      unpinnedRoomIds: Array.from({ length: 80 }, (_, i) => `r${i}`),
+      visibleLimit: 110,
+      pageSize: 50,
+    }),
+    { action: "scroll", roomId: "r60" },
+  );
+});
+
+test("computeScrollIntoContainerTop minimally adjusts scrollTop within visible bounds", () => {
+  assert.equal(
+    computeScrollIntoContainerTop({
+      scrollTop: 300,
+      containerTop: 100,
+      containerBottom: 500,
+      itemTop: 200,
+      itemBottom: 250,
+    }),
+    null,
+  );
+  assert.equal(
+    computeScrollIntoContainerTop({
+      scrollTop: 300,
+      containerTop: 100,
+      containerBottom: 500,
+      itemTop: 60,
+      itemBottom: 110,
+    }),
+    260,
+  );
+  assert.equal(
+    computeScrollIntoContainerTop({
+      scrollTop: 300,
+      containerTop: 100,
+      containerBottom: 500,
+      itemTop: 480,
+      itemBottom: 540,
+    }),
+    340,
+  );
+  assert.equal(
+    computeScrollIntoContainerTop({
+      scrollTop: 300,
+      containerTop: 0,
+      containerBottom: 0,
+      itemTop: -20,
+      itemBottom: 20,
+    }),
+    null,
   );
 });

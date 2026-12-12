@@ -20,45 +20,18 @@ import {
 } from "../../api";
 import { PersonaAvatar } from "../../components/PersonaAvatar";
 import { useAppPreferences } from "../../preferences";
+import {
+  computeScheduleIndicator,
+  filterVisibleScheduledTasks,
+  formatDateTimeFull,
+  formatElapsedDayBadge,
+  getTaskStatusBadge,
+  getTaskUnreadTone,
+  sortScheduledTasks,
+  type ScheduleIndicatorState,
+} from "./scheduleDisplay";
 
-const MAX_VISIBLE_TASKS = 20;
-
-function getTaskSortTimestamp(task: ScheduledTask): number {
-  const iso = task.nextRunAt || task.runAt || task.createdAt;
-  const ts = iso ? Date.parse(iso) : NaN;
-  return Number.isFinite(ts) ? ts : Number.MAX_SAFE_INTEGER;
-}
-
-function formatDateTimeFull(iso: string | null | undefined, isEn: boolean): string {
-  if (!iso) return isEn ? "None" : "无";
-  const ts = Date.parse(iso);
-  if (!Number.isFinite(ts)) return iso;
-  const d = new Date(ts);
-  const now = new Date();
-  const pad = (n: number) => String(n).padStart(2, "0");
-  const hm = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  const sameYear = d.getFullYear() === now.getFullYear();
-  const sameDay =
-    sameYear && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-  if (sameDay) return isEn ? `Today ${hm}` : `今天 ${hm}`;
-  const tomorrow = new Date(now);
-  tomorrow.setDate(now.getDate() + 1);
-  if (
-    d.getFullYear() === tomorrow.getFullYear() &&
-    d.getMonth() === tomorrow.getMonth() &&
-    d.getDate() === tomorrow.getDate()
-  ) {
-    return isEn ? `Tomorrow ${hm}` : `明天 ${hm}`;
-  }
-  const md = `${d.getMonth() + 1}/${d.getDate()}`;
-  return sameYear
-    ? isEn
-      ? `${md} ${hm}`
-      : `${d.getMonth() + 1}月${d.getDate()}日 ${hm}`
-    : isEn
-      ? `${d.getFullYear()}/${md} ${hm}`
-      : `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日 ${hm}`;
-}
+const MAX_VISIBLE_TASKS = 50;
 
 function formatCountdown(iso: string | null | undefined, nowMs: number, isEn: boolean): string {
   if (!iso) return "";
@@ -120,32 +93,35 @@ function formatScheduleError(
 }
 
 /**
- * Minimal read-only + delete schedule viewer (`SchedulerTab`).
- * - Schedules are created by AI via `tedcub_schedule` and auto-cleaned upon completion.
- * - Chronologically ordered (soonest upcoming first), capped to recent tasks.
+ * Schedule viewer (`SchedulerTab`) with retained execution/notification history.
+ * - Pending (`active`/`paused`) tasks stay on top, followed by retained `completed`/`error` items until manually deleted.
+ * - Shows clear status ("已通知" / "已执行" / "未通知到") and calendar-day retention badges ("当天" / "已过期 N 天").
  */
 export function SchedulerTab({
   allRooms,
   refreshSignal = 0,
   onJumpToRoom,
-  onTasksChanged,
+  onIndicatorChanged,
 }: {
   activeRoom?: VirtualRoom | null;
   allRooms: VirtualRoom[];
   refreshSignal?: number;
   onJumpToRoom?: (roomId: string) => void;
-  onTasksChanged?: (activeCount: number) => void;
+  onIndicatorChanged?: (indicator: ScheduleIndicatorState) => void;
 }) {
   const { language } = useAppPreferences();
   const isEn = language === "en";
 
   const [tasks, setTasks] = useState<ScheduledTask[]>([]);
   const [loading, setLoading] = useState(false);
+  const [markingAllViewed, setMarkingAllViewed] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [modeTab, setModeTab] = useState<ScheduledTaskMode>("notify");
   const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const onIndicatorChangedRef = React.useRef(onIndicatorChanged);
+  onIndicatorChangedRef.current = onIndicatorChanged;
 
   useEffect(() => {
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
@@ -161,18 +137,16 @@ export function SchedulerTab({
     setLoading(true);
     try {
       const res = await api.listSchedules();
-      const pending = res.tasks
-        .filter((t) => t.status !== "completed")
-        .sort((a, b) => getTaskSortTimestamp(a) - getTaskSortTimestamp(b));
-      setTasks(pending);
+      const visible = sortScheduledTasks(filterVisibleScheduledTasks(res.tasks));
+      setTasks(visible);
       setErrorMsg(null);
-      onTasksChanged?.(pending.filter((t) => t.status === "active").length);
+      onIndicatorChangedRef.current?.(computeScheduleIndicator(res.tasks));
     } catch (err) {
       setErrorMsg((err as Error).message);
     } finally {
       setLoading(false);
     }
-  }, [onTasksChanged]);
+  }, []);
 
   useEffect(() => {
     void loadTasks();
@@ -192,10 +166,55 @@ export function SchedulerTab({
     [tasks, modeTab],
   );
 
+  const indicator = useMemo(
+    () => computeScheduleIndicator(tasks, nowMs),
+    [tasks, nowMs],
+  );
+
+  const unreadInTab = useMemo(
+    () => filteredTasks.filter((t) => getTaskUnreadTone(t, nowMs) !== null),
+    [filteredTasks, nowMs],
+  );
+
   const visibleTasks = useMemo(
     () => filteredTasks.slice(0, MAX_VISIBLE_TASKS),
     [filteredTasks],
   );
+
+  const markTaskViewed = useCallback(
+    (task: ScheduledTask) => {
+      if (getTaskUnreadTone(task, nowMs) === null) return;
+      const viewedAt = new Date().toISOString();
+      setTasks((prev) => {
+        const next = prev.map((t) => (t.id === task.id ? { ...t, viewedAt } : t));
+        onIndicatorChangedRef.current?.(computeScheduleIndicator(next, Date.now()));
+        return next;
+      });
+      void api.updateSchedule(task.id, { viewed: true }).catch(() => {});
+    },
+    [nowMs],
+  );
+
+  const handleMarkAllViewedInTab = async () => {
+    if (unreadInTab.length === 0 || markingAllViewed) return;
+    setMarkingAllViewed(true);
+    const viewedAt = new Date().toISOString();
+    const ids = new Set(unreadInTab.map((t) => t.id));
+    setTasks((prev) => {
+      const next = prev.map((t) => (ids.has(t.id) ? { ...t, viewedAt } : t));
+      onIndicatorChangedRef.current?.(computeScheduleIndicator(next, Date.now()));
+      return next;
+    });
+    try {
+      await Promise.all(
+        unreadInTab.map((t) => api.updateSchedule(t.id, { viewed: true })),
+      );
+    } catch (err) {
+      setErrorMsg((err as Error).message);
+    } finally {
+      setMarkingAllViewed(false);
+    }
+  };
 
   const handleDelete = async (task: ScheduledTask) => {
     setBusyId(task.id);
@@ -227,6 +246,11 @@ export function SchedulerTab({
           >
             <Bell className="h-3 w-3" />
             <span>{isEn ? "Notifications" : "定时通知"}</span>
+            {indicator.unreadExpiredByMode.notify > 0 ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" aria-hidden="true" />
+            ) : indicator.unreadTodayByMode.notify > 0 ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+            ) : null}
             {notifyCount > 0 && (
               <span className="tabular-nums text-[10.5px] text-slate-400">
                 {notifyCount}
@@ -244,6 +268,11 @@ export function SchedulerTab({
           >
             <Zap className="h-3 w-3" />
             <span>{isEn ? "Executions" : "定时执行"}</span>
+            {indicator.unreadExpiredByMode.execute > 0 ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-rose-500" aria-hidden="true" />
+            ) : indicator.unreadTodayByMode.execute > 0 ? (
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" aria-hidden="true" />
+            ) : null}
             {executeCount > 0 && (
               <span className="tabular-nums text-[10.5px] text-slate-400">
                 {executeCount}
@@ -252,16 +281,28 @@ export function SchedulerTab({
           </button>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void loadTasks()}
-          disabled={loading}
-          title={isEn ? "Refresh" : "刷新"}
-          aria-label={isEn ? "Refresh" : "刷新"}
-          className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
-        </button>
+        <div className="flex items-center gap-1">
+          {unreadInTab.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void handleMarkAllViewedInTab()}
+              disabled={markingAllViewed || loading}
+              className="rounded-lg px-2 py-1 text-[11px] font-medium text-rose-600 transition hover:bg-rose-50 disabled:opacity-40"
+            >
+              {isEn ? "Mark read" : "全部已读"}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => void loadTasks()}
+            disabled={loading}
+            title={isEn ? "Refresh" : "刷新"}
+            aria-label={isEn ? "Refresh" : "刷新"}
+            className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+          </button>
+        </div>
       </div>
 
       {/* Main Content */}
@@ -328,13 +369,21 @@ export function SchedulerTab({
               const isBusy = busyId === task.id;
               const isNotify = task.mode === "notify";
               const isPaused = task.status === "paused";
+              const isCompleted = task.status === "completed";
+              const isError = task.status === "error";
               const isExpanded = Boolean(expandedTaskIds[task.id]);
-              const toggleExpanded = () =>
-                setExpandedTaskIds((prev) => ({
-                  ...prev,
-                  [task.id]: !prev[task.id],
-                }));
+              const unreadTone = getTaskUnreadTone(task, nowMs);
+              const handleCardClick = () => {
+                markTaskViewed(task);
+                if (hasPrompt) {
+                  setExpandedTaskIds((prev) => ({
+                    ...prev,
+                    [task.id]: !prev[task.id],
+                  }));
+                }
+              };
               const taskRoom = roomsById.get(task.roomId);
+              const roomDeleted = !taskRoom;
               const fallbackPersona =
                 (task.personaId
                   ? taskRoom?.personas.find((p) => p.id === task.personaId)
@@ -352,24 +401,53 @@ export function SchedulerTab({
                     ? task.roomName
                     : `${ownerName} · ${task.roomName}`
                   : ownerName || task.roomName;
-              const displayDateIso = task.nextRunAt || task.runAt || task.lastRunAt;
+              const displayDateIso =
+                isCompleted || isError
+                  ? task.lastRunAt || task.runAt || task.nextRunAt || task.updatedAt
+                  : task.nextRunAt || task.runAt || task.lastRunAt;
+              const statusBadge = getTaskStatusBadge(task, nowMs, isEn);
+              const elapsedBadge = formatElapsedDayBadge(task, nowMs, isEn);
               const hasPrompt = Boolean(task.prompt?.trim());
 
               return (
                 <div
                   key={task.id}
-                  className={`min-w-0 overflow-hidden rounded-xl border border-slate-200/80 bg-white px-3 py-2 transition hover:border-slate-300/80 ${
-                    isPaused ? "opacity-70" : ""
-                  }`}
+                  className={`min-w-0 overflow-hidden rounded-xl border px-3 py-2 transition ${
+                    isError
+                      ? "border-rose-200/90 bg-rose-50/35 hover:border-rose-300"
+                      : isCompleted
+                        ? "border-slate-200/70 bg-slate-50/60 hover:border-slate-300/80"
+                        : "border-slate-200/80 bg-white hover:border-slate-300/80"
+                  } ${isPaused ? "opacity-75" : ""}`}
                 >
                   <div className="flex min-w-0 items-start justify-between gap-1.5">
                     <button
                       type="button"
-                      onClick={hasPrompt ? toggleExpanded : undefined}
-                      className={`min-w-0 flex-1 text-left ${hasPrompt ? "cursor-pointer" : "cursor-default"}`}
+                      onClick={handleCardClick}
+                      className="min-w-0 flex-1 cursor-pointer text-left"
                     >
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="truncate text-[12.5px] font-medium text-slate-900">
+                      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+                        {unreadTone && (
+                          <span
+                            title={
+                              unreadTone === "expired"
+                                ? isEn
+                                  ? "Unread expired notice (click to mark read)"
+                                  : "过期未读提醒（点击查看后消除）"
+                                : isEn
+                                  ? "Unread notice today (click to mark read)"
+                                  : "今日未读提醒（点击查看后消除）"
+                            }
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              unreadTone === "expired" ? "bg-rose-500" : "bg-amber-500"
+                            }`}
+                          />
+                        )}
+                        <span
+                          className={`truncate text-[12.5px] font-medium ${
+                            isCompleted ? "text-slate-700" : "text-slate-900"
+                          }`}
+                        >
                           {task.title}
                         </span>
                         {task.purpose === "self_check" && (
@@ -379,14 +457,28 @@ export function SchedulerTab({
                               : `后台复查 #${task.selfCheckMeta?.attempt ?? 1}/${task.selfCheckMeta?.maxAttempts ?? 8}`}
                           </span>
                         )}
-                        {task.status === "paused" && (
-                          <span className="shrink-0 rounded-md bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
-                            {isEn ? "Paused" : "已暂停"}
+                        {statusBadge && (
+                          <span
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              statusBadge.variant === "completed"
+                                ? "bg-emerald-50 text-emerald-700"
+                                : statusBadge.variant === "error"
+                                  ? "bg-rose-100/80 text-rose-700"
+                                  : "bg-slate-100 text-slate-600"
+                            }`}
+                          >
+                            {statusBadge.label}
                           </span>
                         )}
-                        {task.status === "error" && (
-                          <span className="shrink-0 rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">
-                            {isEn ? "Error" : "异常"}
+                        {elapsedBadge && (
+                          <span
+                            className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                              elapsedBadge.tone === "today"
+                                ? "bg-sky-50 text-sky-700"
+                                : "bg-amber-50 text-amber-700"
+                            }`}
+                          >
+                            {elapsedBadge.label}
                           </span>
                         )}
                       </div>
@@ -394,7 +486,7 @@ export function SchedulerTab({
                       <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[11px] text-slate-500">
                         <span className="inline-flex shrink-0 items-center gap-1 text-slate-700">
                           <CalendarClock className="h-3 w-3 text-slate-400" />
-                          <span>{formatDateTimeFull(displayDateIso, isEn)}</span>
+                          <span>{formatDateTimeFull(displayDateIso, isEn, nowMs)}</span>
                         </span>
                         <span className="shrink-0 text-slate-400">
                           {describeScheduleRule(task, isEn)}
@@ -420,7 +512,7 @@ export function SchedulerTab({
                       {hasPrompt && (
                         <button
                           type="button"
-                          onClick={toggleExpanded}
+                          onClick={handleCardClick}
                           aria-expanded={isExpanded}
                           title={
                             isExpanded
@@ -494,10 +586,13 @@ export function SchedulerTab({
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      {onJumpToRoom ? (
+                      {!roomDeleted && onJumpToRoom ? (
                         <button
                           type="button"
-                          onClick={() => onJumpToRoom(task.roomId)}
+                          onClick={() => {
+                            markTaskViewed(task);
+                            onJumpToRoom(task.roomId);
+                          }}
                           title={isEn ? `Open ${targetLabel}` : `跳转到 ${targetLabel}`}
                           className="group/jump inline-flex max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md py-0.5 pr-1 text-slate-500 transition hover:text-slate-900"
                         >
@@ -519,21 +614,26 @@ export function SchedulerTab({
                             emojiClassName="text-[9px]"
                           />
                           <span className="truncate">{targetLabel}</span>
+                          {roomDeleted && (
+                            <span className="shrink-0 rounded bg-rose-100/80 px-1 py-0.5 text-[9.5px] font-medium text-rose-700">
+                              {isEn ? "Agent deleted" : "原代理已删除"}
+                            </span>
+                          )}
                         </span>
                       )}
                     </div>
 
-                    {task.lastRunAt && (
-                      <span className="inline-flex max-w-[45%] shrink-0 items-center gap-1 truncate">
-                        <CheckCircle2
-                          className={`h-3 w-3 shrink-0 ${
-                            task.lastRunStatus === "error" ? "text-rose-500" : "text-emerald-500"
-                          }`}
-                        />
-                        <span className="truncate">
+                    {(task.lastRunAt || task.lastError) && (
+                      <span className="inline-flex max-w-[48%] shrink-0 items-center gap-1 truncate">
+                        {task.lastRunStatus === "error" || isError ? (
+                          <AlertTriangle className="h-3 w-3 shrink-0 text-rose-500" />
+                        ) : (
+                          <CheckCircle2 className="h-3 w-3 shrink-0 text-emerald-500" />
+                        )}
+                        <span className={`truncate ${isError ? "text-rose-600" : ""}`}>
                           {task.lastError
                             ? task.lastError
-                            : task.lastResultPreview || formatDateTimeFull(task.lastRunAt, isEn)}
+                            : task.lastResultPreview || formatDateTimeFull(task.lastRunAt, isEn, nowMs)}
                         </span>
                       </span>
                     )}

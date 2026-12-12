@@ -2136,9 +2136,29 @@ export class LocalSopStorage {
   }
 
   purgeCompletedScheduledTasks(): number {
-    const res = this.db
-      .prepare("DELETE FROM scheduled_tasks WHERE status = 'completed'")
-      .run() as { changes?: number };
-    return res.changes ?? 0;
+    const completed = this.listScheduledTasks({ status: "completed" });
+    let removed = 0;
+    const delStmt = this.db.prepare("DELETE FROM scheduled_tasks WHERE id = ?");
+    for (const task of completed) {
+      if (task.purpose === "self_check") {
+        const res = delStmt.run(task.id) as { changes?: number };
+        removed += res.changes ?? 0;
+      }
+    }
+    return removed;
+  }
+
+  clearCompletedScheduledTasks(mode?: "notify" | "execute"): number {
+    const completed = this.listScheduledTasks({ status: "completed" });
+    let removed = 0;
+    const delStmt = this.db.prepare("DELETE FROM scheduled_tasks WHERE id = ?");
+    for (const task of completed) {
+      if (mode && (task.mode === "notify" ? "notify" : "execute") !== mode) {
+        continue;
+      }
+      const res = delStmt.run(task.id) as { changes?: number };
+      removed += res.changes ?? 0;
+    }
+    return removed;
   }
 }

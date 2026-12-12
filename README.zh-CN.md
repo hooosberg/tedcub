@@ -46,7 +46,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.19）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.20）</strong></summary>
+
+- **v0.1.20 — 默认保底工作目录、定时状态徽标与独立产品单向导流**：新增跨平台默认保底工作目录解析（优先系统「文稿/Tedcub」，遇 macOS TCC 权限拦截时静默退回 `~/Tedcub`），保持按房权限收敛与 System 前缀 KV 缓存零抖动；定时插件新增当天/过期状态徽标并过滤已完成内部 `self_check` 噪声；精简通用设置与插件弹窗文案，并在关于页、欢迎引导底栏与双语 README 补齐同作者 Mac 效率工具单向导流与 UTM 归因。
 
 - **v0.1.19 — 无损原地自动更新与双端用户数据彻底隔离**：彻底统一 macOS 用户数据目录为 `~/Library/Application Support/Tedcub/data`（消除开发包与正式内嵌包切换导致的数据错位，内置一次性无损迁移兜底）；后端优先加载数据目录内的持久化 `.env`，确保自定义配置跨版本升级不丢失；升级 `TedcubUpdater.swift` 与服务端优雅停服链路（`kernel.dispose()` 关闭 SQLite + 更新前自动在 `update-backups/` 留存最近 3 份核心快照 + 同步等待后端进程退出释放端口后仅原子替换 `.app` 程序本体）；同步统一 Windows 备用脚本 `Start-Tedcub-Web.bat` 与 `Tedcub.exe` 共用 `%APPDATA%\Tedcub\data`，确保双端升级零数据丢失。
 
@@ -268,7 +270,26 @@ npm run package:windows:zip
 
 ## 相关生态、贡献者与开源协议
 
-- **底层协议仓库**：[**SOP.md**](https://github.com/hooosberg/SOP.md) — 为 Tedcub 提供工作流契约、时间衰减避坑路由（`trails.log`）与断点续跑规范的底层开源协议。
+- **底层协议与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由与断点续跑规范） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
+- **同作者生态桌面工具**：
+  <table>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
+          <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="轻声说 NeedleVox" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">轻声说 NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
+        <sub>Vibe Coding 极速离线 Mac 语音录入工具（~4 MB 本机运行）。</sub>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
+          <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="恰录 LeanTake" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">恰录 LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
+        <sub>零等待 Mac 轻量录屏与免费虚拟摄像头工具（4.6 MB）。</sub>
+      </td>
+    </tr>
+  </table>
 - **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431) 贡献的原生 Windows 10/11 WebView2 桌面端壳层与跨平台适配（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）。
   <p>
     <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>

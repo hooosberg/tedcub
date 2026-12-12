@@ -21,11 +21,14 @@ import type {
   IosSimulatorPluginManager,
 } from "./ios-simulator-plugin.js";
 
-function expandLocalPath(rawPath: string): string {
+function expandLocalPath(rawPath: string, baseDir?: string): string {
   const trimmed = rawPath.trim();
   if (trimmed === "~") return os.homedir();
-  if (trimmed.startsWith("~/")) {
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     return path.resolve(os.homedir(), trimmed.slice(2));
+  }
+  if (!path.isAbsolute(trimmed) && baseDir) {
+    return path.resolve(baseDir, trimmed);
   }
   return path.resolve(trimmed);
 }
@@ -593,7 +596,7 @@ export function createNativeSopTools(
     description: "读取已授权目录内的本地文件内容，用于检查、分析或二次编辑文件。",
     parameters: ReadFileSchema,
     execute: async (_id, params: Static<typeof ReadFileSchema>) => {
-      const absPath = expandLocalPath(params.path);
+      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `文件不存在：${absPath}` }],
@@ -625,7 +628,7 @@ export function createNativeSopTools(
       "在已授权目录中新建或覆写本地文件（自动创建父目录），成功后自动登记为当前会话的可预览产物。",
     parameters: WriteFileSchema,
     execute: async (_id, params: Static<typeof WriteFileSchema>) => {
-      const absPath = expandLocalPath(params.path);
+      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
       const preMutation = kernel.captureFilePreImage(roomId, absPath, "builtin", "write_file");
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, params.content, "utf8");
@@ -656,7 +659,7 @@ export function createNativeSopTools(
     description: "在已授权的本地文件中精确查找 target 片段并替换为 replacement。",
     parameters: EditFileSchema,
     execute: async (_id, params: Static<typeof EditFileSchema>) => {
-      const absPath = expandLocalPath(params.path);
+      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `编辑失败，文件不存在：${absPath}` }],
@@ -704,7 +707,7 @@ export function createNativeSopTools(
     description: "列出已授权本地目录下的文件和子目录清单。",
     parameters: ListDirSchema,
     execute: async (_id, params: Static<typeof ListDirSchema>) => {
-      const absPath = expandLocalPath(params.path);
+      const absPath = expandLocalPath(params.path, kernel.resolveDefaultWorkDir(roomId));
       if (!fs.existsSync(absPath)) {
         return {
           content: [{ type: "text", text: `目录不存在：${absPath}` }],

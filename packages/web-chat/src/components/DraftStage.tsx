@@ -198,6 +198,34 @@ export function DraftStage({
                 setSkipOnboarding(true);
               }}
             />
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[11px] text-slate-400">
+              <span>{language === "en" ? "Companion Mac tools:" : "同工作室 Mac 搭档："}</span>
+              <a
+                href={
+                  language === "en"
+                    ? "https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=welcome"
+                    : "https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=welcome"
+                }
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
+              >
+                {language === "en" ? "NeedleVox (Offline Voice)" : "轻声说 NeedleVox（离线语音）"}
+              </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href={
+                  language === "en"
+                    ? "https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=welcome"
+                    : "https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=welcome"
+                }
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
+              >
+                {language === "en" ? "LeanTake (4.6 MB Recorder)" : "恰录 LeanTake（极简录屏）"}
+              </a>
+            </div>
           </div>
         ) : (
         <div className="my-auto w-full max-w-3xl min-w-0">

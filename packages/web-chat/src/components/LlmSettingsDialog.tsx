@@ -34,26 +34,26 @@ const MODULE_GROUPS: Array<{
 }> = [
   {
     key: "fallback",
-    titleZh: "免费保底模型（开箱即用 · 仅此两路保底）",
-    titleEn: "Free Fallback Models (Ready to Use · 2 Tiers)",
+    titleZh: "免费保底模型",
+    titleEn: "Free Fallback Models",
     ids: ["ninerouter", "zengate"],
   },
   {
     key: "cli",
-    titleZh: "本机外接 CLI（按需拉起 · 零后台常驻）",
-    titleEn: "Local External CLIs (On-Demand · Zero Background Daemon)",
+    titleZh: "本机外接 CLI",
+    titleEn: "Local External CLIs",
     ids: ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"],
   },
   {
     key: "custom",
-    titleZh: "独立模型 API（无后台常驻）",
-    titleEn: "Custom Model API (Stateless)",
+    titleZh: "独立模型 API",
+    titleEn: "Custom Model API",
     ids: ["openai-compatible"],
   },
   {
     key: "offline",
-    titleZh: "离线本地模型（断网专用 · 按需懒启停，不计入自动保底）",
-    titleEn: "Offline Local Models (Air-Gapped · Lazy Start/Stop, Not Auto-Fallback)",
+    titleZh: "离线本地模型",
+    titleEn: "Offline Local Models",
     ids: ["ollama"],
   },
 ];
@@ -1284,15 +1284,8 @@ export function LlmSettingsDialog({
           {/* Modular Provider Toggles */}
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
-              <div>
-                <div className="font-medium text-slate-800">
-                  {isZh ? "可插拔模型接口模块" : "Pluggable Provider Modules"}
-                </div>
-                <div className="mt-0.5 text-[11px] text-slate-500">
-                  {isZh
-                    ? "可同时开启多个模块，聊天窗口底部按模块随时热切，不同对话独立运行互不串台。"
-                    : "Enable multiple modules together. Switch per chat from the composer bar without interrupting other rooms."}
-                </div>
+              <div className="font-medium text-slate-800">
+                {isZh ? "模型接口模块" : "Provider Modules"}
               </div>
               <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600">
                 {isZh ? `已开 ${enabledCount} 个` : `${enabledCount} active`}
@@ -1352,17 +1345,10 @@ export function LlmSettingsDialog({
               </div>
 
               <div className="flex items-center justify-between gap-2 pt-0.5">
-                <div>
-                  <div className="font-medium text-slate-700">
-                    {isZh
-                      ? "切段自动生成接力摘要 (Baton)"
-                      : "Auto-generate Rollover Baton Summary"}
-                  </div>
-                  <div className="text-[10px] text-slate-500">
-                    {isZh
-                      ? "仅在切段瞬间压缩关键细节，平时零压缩不破缓存"
-                      : "Compresses key context only at rollover boundaries to keep KV cache intact"}
-                  </div>
+                <div className="font-medium text-slate-700">
+                  {isZh
+                    ? "切段自动生成接力摘要 (Baton)"
+                    : "Auto-generate Rollover Baton Summary"}
                 </div>
                 <button
                   type="button"

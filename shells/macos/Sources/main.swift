@@ -1301,6 +1301,10 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             migrateLegacyDevDataIfNeeded(prototypeRoot: root, targetDataDir: appSupportData)
         }
         env["TEDCUB_DATA_DIR"] = appSupportData
+        if (env["TEDCUB_USER_DOCUMENTS_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let docsUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            env["TEDCUB_USER_DOCUMENTS_DIR"] = docsUrl.path
+        }
         proc.environment = env
 
         if let handle = logHandle {

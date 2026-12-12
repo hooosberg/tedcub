@@ -45,7 +45,9 @@
 | **SOP.md Native Core & Clean Reading** | Natively embeds **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`), full-width symmetric prose, inline local image & narrow-pane video previews, built-in zero-PII `app-screenshot-studio` skill, and local SQLite history with Trash recovery. |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.19)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.20)</strong></summary>
+
+- **v0.1.20 — Default Fallback Workspace, Scheduler Badges & Companion App Attribution**: Added a TCC-safe default fallback workspace (`~/Documents/Tedcub` with silent fallback to `~/Tedcub`) with strict per-room auth convergence and KV-cache invariance; added future/today/expired schedule status badges in the Scheduler tab and filtered completed internal `self_check` noise; streamlined General Settings & Plugins copy; and added non-intrusive one-way companion app links with UTM attribution across About, Onboarding, and OSS READMEs.
 
 - **v0.1.19 — Lossless In-Place Auto-Updater & Unified Cross-Platform User Data Isolation**: Permanently decoupled user data from the macOS `.app` bundle across both source-tree and standalone release builds (always targeting `~/Library/Application Support/Tedcub/data` with one-time non-destructive migration); prioritized persistent user `.env` inside `dataDir` so custom environment settings survive app upgrades; added automatic pre-update safety snapshots (retaining the latest 3 copies in `update-backups/`), graceful SQLite `kernel.dispose()` shutdown, and coordinated Node core exit waiting in `TedcubUpdater.swift` so updates only replace the app binary without touching user data; unified Windows fallback `Start-Tedcub-Web.bat` onto `%APPDATA%\Tedcub\data` alongside `Tedcub.exe`.
 
@@ -267,7 +269,26 @@ npm run package:windows:zip
 
 ## Related Ecosystem, Contributors & License
 
-- **Core Protocol**: [**SOP.md**](https://github.com/hooosberg/SOP.md) — The plain-text workflow contract, bounded time-decaying routing (`trails.log`), and cross-session checkpoint specification powering Tedcub.
+- **Core Protocol & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing & `run.yaml` checkpoints) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) (MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
+- **Companion Indie Tools by Hooosberg**:
+  <table>
+    <tr>
+      <td width="50%" align="center" valign="top">
+        <a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
+          <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="NeedleVox" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
+        <sub>~4 MB ultra-light offline Mac voice input for Vibe Coding.</sub>
+      </td>
+      <td width="50%" align="center" valign="top">
+        <a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
+          <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="LeanTake" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
+        <sub>4.6 MB zero-export Mac screen recorder &amp; free virtual camera.</sub>
+      </td>
+    </tr>
+  </table>
 - **Contributors**: Grateful thanks to [**xin (@q5146242431)**](https://github.com/q5146242431) for contributing the native Windows 10/11 WebView2 desktop shell and cross-platform compatibility ([PR #1](https://github.com/hooosberg/tedcub/pull/1)).
   <p>
     <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>

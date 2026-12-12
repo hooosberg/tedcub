@@ -51,8 +51,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.19";
-  let build = "021";
+  let version = "0.1.20";
+  let build = "022";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -348,15 +348,22 @@ function terminateRoomBackgroundWork(
     void squadRunner.stopFlowByRoom(roomId, "group", { reason }).catch(() => {});
   }
   if (shouldAbandonSquad || reason === "room_deleted") {
-    for (const st of kernel.listScheduledTasks({ roomId, status: "active" })) {
-      try {
-        if (st.purpose === "self_check" && shouldAbandonSquad) {
-          kernel.deleteScheduledTask(st.id);
-        } else if (reason === "room_deleted") {
-          kernel.updateScheduledTask(st.id, { status: "paused" });
+    if (reason === "room_deleted" || reason === "group_dissolved") {
+      kernel.markRoomScheduledTasksOrphaned(
+        roomId,
+        reason === "group_dissolved"
+          ? "原群聊已解散，未能通知到"
+          : "原代理或会话已删除，未能通知到",
+      );
+    } else {
+      for (const st of kernel.listScheduledTasks({ roomId, status: "active" })) {
+        if (st.purpose === "self_check") {
+          try {
+            kernel.deleteScheduledTask(st.id);
+          } catch {
+            // ignore
+          }
         }
-      } catch {
-        // ignore
       }
     }
   }
@@ -1185,6 +1192,7 @@ function resolveSafeArtifactPath(rawInput: string): { ok: true; absPath: string 
   const allowedRoots = [
     os.homedir(),
     defaultDataDir,
+    kernel.getFallbackWorkspaceDir({ ensure: false }),
     prototypeRoot,
     os.tmpdir(),
     "/tmp",
@@ -2931,6 +2939,11 @@ app.patch("/api/schedules/:id", async (c) => {
           : body.maxRuns === null
             ? null
             : undefined,
+      viewed: typeof body.viewed === "boolean" ? body.viewed : undefined,
+      viewedAt:
+        typeof body.viewedAt === "string" || body.viewedAt === null
+          ? body.viewedAt
+          : undefined,
     });
     return c.json({ task });
   } catch (err) {
@@ -2948,6 +2961,14 @@ app.post("/api/schedules/:id/run", async (c) => {
     const msg = (err as Error).message;
     return c.json({ error: msg }, msg.includes("not found") ? 404 : 400);
   }
+});
+
+app.delete("/api/schedules/completed", (c) => {
+  const modeParam = c.req.query("mode");
+  const mode =
+    modeParam === "notify" || modeParam === "execute" ? modeParam : undefined;
+  const removed = kernel.clearCompletedScheduledTasks(mode);
+  return c.json({ ok: true, removed });
 });
 
 app.delete("/api/schedules/:id", (c) => {

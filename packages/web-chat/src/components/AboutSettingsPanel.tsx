@@ -4,7 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Code2,
-  Cpu,
+  Compass,
   Download,
   ExternalLink,
   FileText,
@@ -14,7 +14,6 @@ import {
   Loader2,
   RefreshCw,
   ScrollText,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import { api, type HealthInfo } from "../api";
@@ -22,23 +21,49 @@ import { useAppPreferences } from "../preferences";
 import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bridge";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.19";
-const APP_FALLBACK_BUILD = "021";
+const APP_FALLBACK_VERSION = "0.1.20";
+const APP_FALLBACK_BUILD = "022";
 
 const CONTRIBUTORS = [
   {
     name: "xin",
     handle: "q5146242431",
     url: "https://github.com/q5146242431",
+    avatarUrl: "https://github.com/q5146242431.png?size=96",
     roleZh: "原生 Windows 10/11 WebView2 桌面壳与跨平台兼容（PR #1）",
     roleEn: "Native Windows 10/11 WebView2 desktop shell & cross-platform support (PR #1)",
   },
 ] as const;
 
+const COMPANION_APPS = [
+  {
+    id: "needlevox",
+    icon: "/product-icons/needlevox.webp",
+    nameZh: "轻声说 NeedleVox",
+    nameEn: "NeedleVox",
+    descZh: "Vibe Coding 极速离线 Mac 语音录入工具",
+    descEn: "~4 MB offline Mac voice input for Vibe Coding",
+    urlZh: "https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=about",
+    urlEn: "https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=about",
+    hostLabel: "needlevox.hooosberg.com",
+  },
+  {
+    id: "leantake",
+    icon: "/product-icons/leantake.webp",
+    nameZh: "恰录 LeanTake",
+    nameEn: "LeanTake",
+    descZh: "零等待 Mac 轻量录屏与免费虚拟摄像头",
+    descEn: "Zero-export Mac screen recorder & virtual camera",
+    urlZh: "https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=about",
+    urlEn: "https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=about",
+    hostLabel: "leantake.hooosberg.com",
+  },
+] as const;
+
 const ABOUT_LINKS = {
-  website: "https://hooosberg.com",
-  privacy: "https://hooosberg.com/privacy",
-  terms: "https://hooosberg.com/terms",
+  website: "https://hooosberg.com/?utm_source=tedcub&utm_medium=about",
+  privacy: "https://hooosberg.com/privacy?utm_source=tedcub&utm_medium=about",
+  terms: "https://hooosberg.com/terms?utm_source=tedcub&utm_medium=about",
   github: "https://github.com/hooosberg/tedcub",
 } as const;
 
@@ -369,8 +394,8 @@ export function AboutSettingsPanel({
             </div>
             <p className="mt-0.5 text-[11.5px] text-slate-500">
               {isEn
-                ? "Auto-detect local AI CLIs and wire free fallback models in one click."
-                : "一键识别本机已有 AI 工具并打通免费保底模型链，随时在模型页按需配置。"}
+                ? "Auto-detect local AI CLIs and free fallback models."
+                : "自动识别本机 AI CLI 并配置免费保底通道。"}
             </p>
           </div>
           <button
@@ -384,28 +409,6 @@ export function AboutSettingsPanel({
         </section>
       )}
 
-      {/* Privacy & Local-First Principles */}
-      <section className="rounded-2xl border border-slate-200/80 bg-white p-4">
-        <div className="mb-3 flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
-          <ShieldCheck className="h-4 w-4 text-emerald-600" />
-          <span>{t("about.section.principles")}</span>
-        </div>
-        <div className="space-y-2.5 text-[12px] leading-relaxed text-slate-600">
-          <div className="flex items-start gap-2.5">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-            <p>{t("about.principle.privacy")}</p>
-          </div>
-          <div className="flex items-start gap-2.5">
-            <Cpu className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-            <p>{t("about.principle.architecture")}</p>
-          </div>
-          <div className="flex items-start gap-2.5">
-            <Sparkles className="mt-0.5 h-4 w-4 shrink-0 text-slate-400" />
-            <p>{t("about.principle.safety")}</p>
-          </div>
-        </div>
-      </section>
-
       {/* Contributors */}
       <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white">
         <div className="flex items-center gap-1.5 border-b border-slate-100 px-4 py-2.5 text-[12px] font-semibold text-slate-900">
@@ -413,9 +416,6 @@ export function AboutSettingsPanel({
           <span>{t("about.section.contributors")}</span>
         </div>
         <div className="px-4 py-3">
-          <p className="mb-2.5 text-[11.5px] leading-relaxed text-slate-500">
-            {t("about.contributors.intro")}
-          </p>
           <div className="space-y-2">
             {CONTRIBUTORS.map((contributor) => (
               <a
@@ -425,16 +425,30 @@ export function AboutSettingsPanel({
                 rel="noreferrer"
                 className="flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 transition hover:border-slate-300 hover:bg-slate-100/70"
               >
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
-                    <span className="font-semibold text-slate-900">{contributor.name}</span>
-                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200/80">
-                      @{contributor.handle}
-                    </span>
+                <div className="flex min-w-0 items-center gap-3">
+                  <div className="relative flex h-9 w-9 shrink-0 items-center justify-center overflow-hidden rounded-full bg-slate-200 text-[12px] font-semibold text-slate-600 ring-1 ring-slate-200/90">
+                    <span>{contributor.name.slice(0, 1).toUpperCase()}</span>
+                    <img
+                      src={contributor.avatarUrl}
+                      alt={contributor.name}
+                      loading="lazy"
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
+                      className="absolute inset-0 h-full w-full object-cover"
+                    />
                   </div>
-                  <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-500">
-                    {isEn ? contributor.roleEn : contributor.roleZh}
-                  </p>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 text-[12.5px]">
+                      <span className="font-semibold text-slate-900">{contributor.name}</span>
+                      <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-600 ring-1 ring-slate-200/80">
+                        @{contributor.handle}
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[11.5px] leading-relaxed text-slate-500">
+                      {isEn ? contributor.roleEn : contributor.roleZh}
+                    </p>
+                  </div>
                 </div>
                 <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-400" />
               </a>
@@ -508,6 +522,55 @@ export function AboutSettingsPanel({
               </div>
             </div>
           )}
+        </div>
+      </section>
+
+      {/* Companion Apps / Cross-Recommendation */}
+      <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white">
+        <div className="flex items-center gap-1.5 border-b border-slate-100 px-4 py-2.5 text-[12px] font-semibold text-slate-900">
+          <Compass className="h-3.5 w-3.5 text-sky-600" />
+          <span>{t("about.section.companionApps")}</span>
+        </div>
+        <div className="px-4 py-3">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {COMPANION_APPS.map((app) => {
+              const name = isEn ? app.nameEn : app.nameZh;
+              const desc = isEn ? app.descEn : app.descZh;
+              const href = isEn ? app.urlEn : app.urlZh;
+              return (
+                <a
+                  key={app.id}
+                  href={href}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="group flex items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5 transition hover:border-slate-300 hover:bg-slate-100/70"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <img
+                      src={app.icon}
+                      alt={name}
+                      loading="lazy"
+                      className="h-9 w-9 shrink-0 rounded-xl object-cover shadow-xs ring-1 ring-slate-900/10"
+                    />
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="truncate text-[12.5px] font-semibold text-slate-900">
+                          {name}
+                        </span>
+                        <span className="truncate font-mono text-[10.5px] text-slate-400">
+                          {app.hostLabel}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 line-clamp-2 text-[11.5px] leading-snug text-slate-500">
+                        {desc}
+                      </p>
+                    </div>
+                  </div>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0 text-slate-400 transition group-hover:text-slate-600" />
+                </a>
+              );
+            })}
+          </div>
         </div>
       </section>
 
