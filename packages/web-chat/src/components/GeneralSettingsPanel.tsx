@@ -38,22 +38,22 @@ const DEFAULT_AUTH_OPTIONS: Array<{
     id: "readonly",
     titleZh: "只读观察",
     titleEn: "Read-Only",
-    descZh: "默认允许读取分析，禁止修改文件，命令需确认",
-    descEn: "Read & analyze only; blocks edits, asks for commands",
+    descZh: "仅分析 · 禁止改文件",
+    descEn: "Read-only · No edits",
   },
   {
     id: "workspace",
     titleZh: "审批执行",
     titleEn: "Ask to Act",
-    descZh: "平衡模式：安全查询放行，改文件/命令先询问",
-    descEn: "Balanced: safe reads auto-allow, edits & bash ask",
+    descZh: "改文件 / 命令先询问",
+    descEn: "Edits & commands ask",
   },
   {
     id: "full-auto",
     titleZh: "全自动",
     titleEn: "Full Auto",
-    descZh: "免弹窗执行非高危操作，保留敏感路径硬拦截",
-    descEn: "Auto-runs non-destructive tools; keeps safety guards",
+    descZh: "非高危免弹窗 · 保留红线",
+    descEn: "Auto non-destructive",
   },
 ];
 
@@ -294,18 +294,13 @@ export function GeneralSettingsPanel({
 
       {/* Text Size Section */}
       <section className="space-y-3">
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
-              <Type className="h-4 w-4 text-slate-500" />
-              {t("general.fontSize.title")}
-            </h3>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">
-              {t("general.fontSize.desc")}
-            </p>
-          </div>
+        <div className="flex items-center justify-between gap-2">
+          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+            <Type className="h-4 w-4 text-slate-500" />
+            {t("general.fontSize.title")}
+          </h3>
 
-          <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             {!isDefaultFontScale && (
               <button
                 type="button"
@@ -454,17 +449,10 @@ export function GeneralSettingsPanel({
 
       {/* New Chat Default Permission Template */}
       <section className="space-y-3">
-        <div>
-          <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
-            <Shield className="h-4 w-4 text-slate-500" />
-            {isZh ? "新建对话默认初始权限" : "Default Permission for New Chats"}
-          </h3>
-          <p className="mt-0.5 text-[11.5px] text-slate-500">
-            {isZh
-              ? "仅作为新对话初始值；已有对话可在输入框旁随时切换。"
-              : "Initial preset for new chats; existing chats can switch anytime."}
-          </p>
-        </div>
+        <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-slate-900">
+          <Shield className="h-4 w-4 text-slate-500" />
+          {isZh ? "新建对话默认权限" : "Default New Chat Permission"}
+        </h3>
 
         <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
           {DEFAULT_AUTH_OPTIONS.map((opt) => {

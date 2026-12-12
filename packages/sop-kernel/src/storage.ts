@@ -739,9 +739,13 @@ export class LocalSopStorage {
       const bPin = b.pinned ? 1 : 0;
       if (aPin !== bPin) return bPin - aPin;
       if (a.pinned && b.pinned) {
-        const pinCmp = (b.pinnedAt || b.updatedAt).localeCompare(a.pinnedAt || a.updatedAt);
-        if (pinCmp !== 0) return pinCmp;
+        const aTs = Math.max(Date.parse(a.updatedAt || "") || 0, Date.parse(a.pinnedAt || "") || 0);
+        const bTs = Math.max(Date.parse(b.updatedAt || "") || 0, Date.parse(b.pinnedAt || "") || 0);
+        if (bTs !== aTs) return bTs - aTs;
       }
+      const aUpdated = Date.parse(a.updatedAt || "") || 0;
+      const bUpdated = Date.parse(b.updatedAt || "") || 0;
+      if (bUpdated !== aUpdated) return bUpdated - aUpdated;
       return b.updatedAt.localeCompare(a.updatedAt);
     });
   }
@@ -751,68 +755,93 @@ export class LocalSopStorage {
   }
 
   /**
+   * Returns true when a hidden direct room is strictly an internal untouched squad sub-room
+   * (never directly opened by the user), which should stay silent rather than cluttering Trash.
+   */
+  private isUntouchedSquadSubRoom(room: VirtualRoom): boolean {
+    if (room.kind !== "direct") return false;
+    if (room.userInitiatedDirect) return false;
+    if (room.parentGroupId) return true;
+    const primary =
+      room.personas.find((p) => p.id === room.primaryPersonaId) || room.personas[0];
+    if (!primary) return false;
+    return (
+      primary.id.startsWith("persona_host_") ||
+      (primary.systemPrompt || "").includes("<!-- tedcub:squad-delegate -->")
+    );
+  }
+
+  /**
    * Keyset-paginated Trash list organized 1-to-1 by Character / Room.
-   * Includes BOTH unfollowed characters (`deleted_at IS NOT NULL`) AND characters whose visible
-   * chat history was deleted/cleared (`cleared_at IS NOT NULL`) so users can restore character + full chat history.
+   * Includes:
+   * - Unfollowed / soft-deleted rooms (`deleted_at IS NOT NULL`)
+   * - Rooms whose visible chat was hidden/cleared into Trash (`cleared_at IS NOT NULL`)
+   * - Legacy standalone hidden rooms (`hidden = 1`, excluding untouched internal squad sub-rooms)
+   *   so no user-visible chat ever becomes an unrecoverable ghost room.
    */
   listRecoverableTrashPaged(options?: { beforeTs?: number; limit?: number }): PagedTrashResult {
     const limit = Math.min(50, Math.max(1, options?.limit ?? 50));
-    const totalRow = this.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt FROM rooms
-         WHERE deleted_at IS NOT NULL OR cleared_at IS NOT NULL`,
-      )
-      .get() as { cnt: number };
-    const totalCount = Number(totalRow?.cnt || 0);
-
     const beforeIso =
       typeof options?.beforeTs === "number" && Number.isFinite(options.beforeTs)
         ? new Date(options.beforeTs).toISOString()
         : null;
 
-    const rows = (
-      beforeIso
-        ? this.db
-            .prepare(
-              `SELECT r.*, COALESCE(r.deleted_at, r.cleared_at, r.updated_at) AS trash_sort_at
-               FROM rooms r
-               WHERE (r.deleted_at IS NOT NULL OR r.cleared_at IS NOT NULL)
-                 AND COALESCE(r.deleted_at, r.cleared_at, r.updated_at) < ?
-               ORDER BY trash_sort_at DESC, r.rowid DESC
-               LIMIT ?`,
-            )
-            .all(beforeIso, limit + 1)
-        : this.db
-            .prepare(
-              `SELECT r.*, COALESCE(r.deleted_at, r.cleared_at, r.updated_at) AS trash_sort_at
-               FROM rooms r
-               WHERE r.deleted_at IS NOT NULL OR r.cleared_at IS NOT NULL
-               ORDER BY trash_sort_at DESC, r.rowid DESC
-               LIMIT ?`,
-            )
-            .all(limit + 1)
-    ) as Record<string, any>[];
+    const allCandidateRows = this.db
+      .prepare(
+        `SELECT r.*, COALESCE(r.deleted_at, r.cleared_at, r.hidden_at, r.updated_at) AS trash_sort_at
+         FROM rooms r
+         WHERE r.deleted_at IS NOT NULL
+            OR r.cleared_at IS NOT NULL
+            OR (r.hidden = 1 AND r.parent_group_id IS NULL)
+         ORDER BY trash_sort_at DESC, r.rowid DESC`,
+      )
+      .all() as Record<string, any>[];
 
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
+    const recoverableRows: Array<{
+      row: Record<string, any>;
+      room: VirtualRoom;
+      trashReason: TrashCharacterItem["trashReason"];
+      trashedAt: string;
+    }> = [];
+
+    for (const row of allCandidateRows) {
+      const room = this.rowToRoom(row);
+      if (!room) continue;
+      const isLegacyHiddenOnly = !row.deleted_at && !row.cleared_at && Boolean(row.hidden);
+      if (isLegacyHiddenOnly && this.isUntouchedSquadSubRoom(room)) {
+        continue;
+      }
+      const trashReason: TrashCharacterItem["trashReason"] = row.deleted_at
+        ? "unfollowed"
+        : row.cleared_at
+          ? "chat_cleared"
+          : "hidden";
+      const trashedAt = String(
+        row.trash_sort_at || row.deleted_at || row.cleared_at || row.hidden_at || row.updated_at,
+      );
+      recoverableRows.push({ row, room, trashReason, trashedAt });
+    }
+
+    const totalCount = recoverableRows.length;
+    const filtered = beforeIso
+      ? recoverableRows.filter((item) => item.trashedAt < beforeIso)
+      : recoverableRows;
+
+    const hasMore = filtered.length > limit;
+    const pageItems = hasMore ? filtered.slice(0, limit) : filtered;
     const countStmt = this.db.prepare(
       "SELECT COUNT(*) AS cnt FROM messages WHERE room_id = ? AND deleted_at IS NULL",
     );
 
-    const deletedRooms: TrashCharacterItem[] = [];
-    for (const row of pageRows) {
-      const room = this.rowToRoom(row);
-      if (!room) continue;
+    const deletedRooms: TrashCharacterItem[] = pageItems.map(({ room, trashReason, trashedAt }) => {
       const msgRow = countStmt.get(room.id) as { cnt: number } | undefined;
-      const trashReason = row.deleted_at ? "unfollowed" : "chat_cleared";
-      const trashedAt = String(row.trash_sort_at || row.deleted_at || row.cleared_at || row.updated_at);
-      deletedRooms.push({
+      return {
         ...room,
         messageCount: Number(msgRow?.cnt || 0),
         trashReason,
         trashedAt,
-      });
-    }
+      };
+    });
 
     const last = deletedRooms[deletedRooms.length - 1];
     const nextBeforeTs = hasMore && last ? Date.parse(last.trashedAt) || null : null;

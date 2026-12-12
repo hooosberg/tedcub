@@ -10,7 +10,8 @@ export type ToolCapability =
   | "bash"
   | "web"
   | "mcp"
-  | "external_directory";
+  | "external_directory"
+  | "orchestrate";
 
 export type PermissionProfilePreset = "readonly" | "workspace" | "full-auto";
 
@@ -64,6 +65,8 @@ export interface PendingApprovalRequest {
   targetPaths?: string[];
   reason: string;
   createdAt: string;
+  /** When false, allow_session / allow_always are demoted to allow_once and nothing is persisted. */
+  rememberable?: boolean;
 }
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";

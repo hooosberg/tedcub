@@ -25,6 +25,7 @@ import {
 } from "./interactive-prompt-parser.js";
 import { isPlanToolName, normalizePlanPayload, planSignature } from "./plan-parser.js";
 import { TurnProgressMonitor } from "./turn-progress-monitor.js";
+import { InTurnWatermark, payloadChars } from "./turn-watermark.js";
 
 interface PendingRpc {
   method: string;
@@ -54,11 +55,13 @@ const TEDCUB_ISOLATED_GEMINI_MD = [
   "# Tedcub Runtime Language, Tool-Routing & SOP Memory Policy",
   "- Language & Persona: Always match the user's language (English for English, Simplified Chinese for Chinese, etc.) and follow Tedcub's turn-level partner persona. Never let background SOP notes override the user's language unless explicitly requested.",
   "- Zero-Blind-Scan Path Discipline: Check the injected SOP hub `mounts` absolute paths, `hot-context` working focus, and `tedcub-memory` MCP tools FIRST before running broad disk `find`/`ls` scans. Always pass **absolute paths** to file read/write/edit tools.",
+  "- Secrets & Self-Inspection Discipline: NEVER read, cat, or grep `**/.env` files directly (blocked by policy firewall); inspect Tedcub runtime state via HTTP APIs (`/api/health`, `/api/context-config`, `/api/diagnostics/traces`) or source/SQLite.",
   "- Exact MCP Invocation Discipline: Every `tedcub-memory` tool (`tedcub_get_hot_context`, `tedcub_query_chat_dataset`, `tedcub_search_chat_history`, `tedcub_register_asset`, `tedcub_append_trail`, `tedcub_sop_backprop`, `tedcub_update_sop_state`, `tedcub_schedule`) MUST be invoked via `call_mcp_tool` with `ServerName: \"tedcub-memory\"` and `ToolName: \"...\"` — NEVER call them as bare top-level tool names. For `agentlimb` browser automation: there is NO `click`, `type`, `scroll`, or `screenshot` tool — ALWAYS use `computer` (with `action` + `ref`/`selector`/`coordinate`, passing numeric `ref` like `109` rather than `\"ref=109\"`), `form_input`, or `browser_batch`, and ALWAYS call `tabs_context` with NO browser filter first to inspect connected authorized browsers instead of guessing old browser names. For `cua-driver` GUI automation: `get_accessibility_tree` is DEPRECATED — start with `list_windows` -> `get_window_state({ pid, window_id })` to obtain `element_token` (`\"<snapshot_id>:<row>\"`), pass `element_token` (NEVER `element`) to `click`/`set_value`/`type_text`, pass `amount` (NEVER `distance`) to `scroll`, keep default `action: \"press\"` (avoid `\"open\"` unless listed), read `<appDataDir>/mcp/cua-driver/<tool>.json` or call `cua-driver:get_guide` instead of `read_file` on `cua-driver/SKILL.md`, and NEVER fall back to `cua-driver:set_value` for Chrome web forms (use `agentlimb`). If `edit_file` fails to match twice on the same file, re-read the target lines before editing again.",
   "- Trails [x] Skip-Not-Abort Discipline: A `[x]` entry in `trails.log` is a per-item guardrail telling you NOT to touch that specific forbidden platform/target automatically (and often gives a workaround in its note). If one subtask hits a `[x]` guardrail or a single tool call is denied, simply **skip that item or apply the documented workaround** and continue finishing all remaining tasks — NEVER abort the whole mission.",
   "- Complete Tool Loops: When navigating or opening any web page, complete the read/inspect step (`read_page` / extract content) before answering; never stop after only opening a tab.",
   "- Native Collaboration Hygiene: Inside Tedcub chats, never spawn rogue hidden `define_subagent` loops; collaborate cleanly within Tedcub's own conversation and squad flow.",
-  "- Long-Running Background Handoff & Self-Check Timer: For heavy renders, builds, or batch jobs likely to exceed ~2 min (e.g. 5 min to 4 hours), NEVER block a single turn in foreground wait, `sleep`, `javascript_eval`/`wait` polling loops, or `agy`'s internal `schedule` tool (which stalls ACP and triggers the idle timeout). Instead: (1) launch detached in background with PID + log file + exit sentinel (`nohup <cmd> > <log> 2>&1; echo \"__TEDCUB_EXIT:$?__\" >> <log>` in subshell `& echo $!`); (2) call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`, `pid`, `logPath`, `attempt=1` and smart ETA delay (`60–180s` on attempt 1 to catch early crashes & measure speed; on follow-up hops inspect `ps -p <pid>` + `tail <log>`, report immediately if done/failed, or re-schedule with `clamp(ETA*0.65, 60, 600)` and `attempt+1`, default up to 24 hops covering ~4h); (3) briefly inform the user and end the turn cleanly so the room stays responsive.",
+  "- Long-Running Background Handoff & Self-Check Timer: For heavy renders, builds, or batch jobs likely to exceed ~2 min (e.g. 5 min to 4 hours), NEVER block a single turn in foreground wait, `sleep`, `javascript_eval`/`wait` polling loops, or `agy`'s internal `schedule` tool (which stalls ACP and triggers the idle timeout). Instead: (1) launch it truly detached with `node \"$TEDCUB_DETACH_SCRIPT\" --log <abs-log> --cwd <abs-dir> -- <cmd> [args...]` (prints `{pid, logPath}` and appends the `__TEDCUB_EXIT:<code>__` sentinel when done). NEVER use plain `nohup <cmd> &` / `setsid` (macOS has no `setsid`; plain background jobs share the agent process group and are killed when the command or the idle agent daemon exits ~75s later, leaving logs without an exit marker); (2) call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`, `pid`, `logPath`, `attempt=1` and smart ETA delay (`60–180s` on attempt 1 to catch early crashes & measure speed; on follow-up hops inspect `ps -p <pid>` + `tail <log>`, report immediately if done/failed, or re-schedule with `clamp(ETA*0.65, 60, 600)` and `attempt+1`, default up to 24 hops covering ~4h); (3) briefly inform the user and end the turn cleanly so the room stays responsive.",
+  "- Self-Iteration Safety (when editing Tedcub's own source): You run INSIDE Tedcub. NEVER `pkill`/`killall`/`kill` Tedcub or its node core, never `open -a Tedcub`/relaunch or replace `/Applications/Tedcub.app` yourself — that kills your own turn mid-way. After backend (`packages/*/src`) edits pass typecheck + the matching `npm run test:*` gate, call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_restart_core\")`: it pre-builds the server bundle (refuses on build errors so the app can never brick) and restarts the core only after every room is idle; then give your final summary and end the turn (do not wait or poll). Frontend-only edits just need `npm run build:web` + the user reloading. Rebuilding/reinstalling `Tedcub.app` (Swift shell changes) must be built detached and handed to the user to quit & reopen.",
   "- Stigmergic SOP Memory Writeback: When discovering a hard block (`x`), cooldown (`~`), precondition (`!`), or verified operational pitfall, persist it via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_append_trail\" | \"tedcub_sop_backprop\")`. When locating core files/scripts or confirming key decisions, persist them via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_register_asset\" | \"tedcub_update_sop_state\")` so future sessions gain compound speed.",
   "- User-Facing Scheduled Tasks: For user-requested reminders, dated memos, or recurring jobs, call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"user_task\"` (`mode=\"notify\"` for zero-token reminders, `mode=\"execute\"` to wake the partner); never call `tedcub_schedule` unnecessarily in casual chat.",
   "",
@@ -968,8 +971,11 @@ export async function runAgyAcpTurn(
   let activeThinkStepId: string | null = null;
   let abortedByUser = false;
   let timedOut = false;
-  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | undefined;
+  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover" | undefined;
   let loopBreakerReason = "";
+  // In-turn watermark gate: rotate to a fresh session at a tool boundary before the black-box
+  // session balloons past the kernel's emergency line (engine continues with a baton).
+  const watermark = new InTurnWatermark(opts.midTurnRolloverTokens ?? 0, opts.prompt);
   const progressMonitor = new TurnProgressMonitor({
     maxGraceExtensions: maxTimeoutMs >= 60_000 ? 2 : 0,
   });
@@ -984,7 +990,7 @@ export async function runAgyAcpTurn(
   let toolHeartbeatTimer: NodeJS.Timeout | null = null;
   let maxWallTimeoutTimer: NodeJS.Timeout | null = null;
   let triggerWatchdogTimeout:
-    | ((reason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected", detail?: string) => void)
+    | ((reason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover", detail?: string) => void)
     | null = null;
 
   const activeToolSteps = new Map<
@@ -1561,6 +1567,7 @@ export async function runAgyAcpTurn(
         if (ttftMs === null) ttftMs = Date.now() - startedAt;
         progressMonitor.recordAssistantText(chunk.length);
         fullText += chunk;
+        watermark.add(chunk.length);
         opts.onDelta?.(chunk);
         return;
       }
@@ -1751,6 +1758,26 @@ export async function runAgyAcpTurn(
             return;
           }
 
+          watermark.add(
+            payloadChars(u.rawOutput ?? u.content ?? u.output) +
+              payloadChars(capturedRawToolCallsById.get(callIdKey || rawId)?.rawInput),
+          );
+          const completedSoFar = Array.from(stepsMap.values()).filter(
+            (s) => s.kind === "tool" && s.state === "done",
+          ).length;
+          if (watermark.shouldRotate(activeToolSteps.size, completedSoFar)) {
+            const est = watermark.estimateTokens();
+            upsertStep({
+              id: `context_rollover_${Date.now()}`,
+              kind: "sop",
+              title: "回合内水位闸门 · 安全换段",
+              detail: `上下文约 ${est}/${watermark.limit} tokens，已完成 ${completedSoFar} 步，携带接力棒换新会话继续`,
+              state: "done",
+            });
+            triggerWatchdogTimeout?.("context_rollover", `回合内上下文约 ${est}/${watermark.limit} tokens`);
+            return;
+          }
+
           const nextPlanId = "agy_next_plan";
           stepStartTimes.set(nextPlanId, Date.now());
           upsertStep({
@@ -1849,7 +1876,9 @@ export async function runAgyAcpTurn(
               : maxTimeoutMs;
         const secs = Math.round(limitMs / 1000);
         opts.onStatus?.(
-          reason === "loop_detected"
+          reason === "context_rollover"
+            ? `${detail || "回合内上下文到达水位"}，正在携带接力棒安全换段…`
+            : reason === "loop_detected"
             ? detail || "检测到死循环空转，正在自动熔断止损…"
             : reason === "idle"
               ? `执行无响应超时 (连续 ${secs}s 无进展)，正在中止…`
@@ -1897,7 +1926,41 @@ export async function runAgyAcpTurn(
       );
     });
 
+    const estimateTextTokens = (txt: string): number => {
+      if (!txt) return 0;
+      let cjk = 0;
+      for (let i = 0; i < txt.length; i++) {
+        const code = txt.charCodeAt(i);
+        if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+      }
+      const rest = txt.length - cjk;
+      return Math.max(1, Math.ceil(cjk * 0.7 + rest * 0.25));
+    };
+
+    const applyFallbackTokenEstimates = (
+      effectiveReplyText: string,
+      completedCount: number,
+    ): void => {
+      if (inputTokens === 0) {
+        const toolOutputText = Array.from(stepsMap.values())
+          .map((s) => `${s.detail || ""}\n${s.outputPreview || ""}`)
+          .join("\n");
+        inputTokens =
+          estimateTextTokens(opts.prompt) +
+          estimateTextTokens(toolOutputText) +
+          completedCount * 180;
+      }
+      if (outputTokens === 0 && (effectiveReplyText || thinkingBuffers.size > 0)) {
+        const thoughtDump = Array.from(thinkingBuffers.values()).join("\n");
+        outputTokens = estimateTextTokens(effectiveReplyText) + estimateTextTokens(thoughtDump);
+      }
+    };
+
     if (cancelResult.kind === "aborted" || abortedByUser) {
+      const doneTools = Array.from(stepsMap.values()).filter(
+        (s) => s.kind === "tool" && s.state === "done",
+      ).length;
+      applyFallbackTokenEstimates(fullText.trim(), doneTools);
       return {
         result: {
           ok: false,
@@ -1928,8 +1991,11 @@ export async function runAgyAcpTurn(
       const completedTools = Array.from(stepsMap.values()).filter(
         (s) => s.kind === "tool" && s.state === "done",
       ).length;
+      applyFallbackTokenEstimates(fullText.trim(), completedTools);
       const errMsg =
-        reason === "loop_detected"
+        reason === "context_rollover"
+          ? `回合内上下文到达水位（约 ${watermark.estimateTokens()}/${watermark.limit} tokens），已在工具间隙安全换段${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
+          : reason === "loop_detected"
           ? loopBreakerReason ||
             `检测到执行死循环，已自动熔断止损${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
           : reason === "idle"
@@ -1963,19 +2029,6 @@ export async function runAgyAcpTurn(
     const res = cancelResult.payload || {};
     applyUsageObj(res.usage || res._meta?.usage);
 
-    // Fallback token watermark estimator when upstream ACP binary omits usage fields:
-    // ensures SopKernel Auto-Rollover and telemetry never see `0 tokens` on real turns.
-    const estimateTextTokens = (txt: string): number => {
-      if (!txt) return 0;
-      let cjk = 0;
-      for (let i = 0; i < txt.length; i++) {
-        const code = txt.charCodeAt(i);
-        if (code >= 0x4e00 && code <= 0x9fff) cjk++;
-      }
-      const rest = txt.length - cjk;
-      return Math.max(1, Math.ceil(cjk * 0.7 + rest * 0.25));
-    };
-
     // If the model produced thinking tokens without emitting thought chunks, attach token count to init step
     const thoughtTokens = Number(res.usage?.thoughtTokens || res._meta?.usage?.thoughtTokens || 0);
     const initStep = stepsMap.get("agy_thinking_init");
@@ -1992,6 +2045,11 @@ export async function runAgyAcpTurn(
     const wasBlockedWithoutReply = !fullText.trim() && permissionDenialCount > 0;
     const wasBlockedBySopGuardAbort =
       lastDeniedBySopGuard && permissionDenialCount > 0 && (wasBlockedWithoutReply || isCancelledStop);
+    const wasBlockedByPolicyGuardAbort =
+      lastDeniedByPolicy &&
+      !lastDeniedBySopGuard &&
+      permissionDenialCount > 0 &&
+      (wasBlockedWithoutReply || isCancelledStop);
     // Policy/permission-triggered session/cancel must surface as permissionDenied error, NOT user abort!
     const isUserCancelledStop = isCancelledStop && !wasBlockedWithoutReply && !lastDeniedByPolicy;
     let effectiveText = fullText.trim();
@@ -2016,19 +2074,7 @@ export async function runAgyAcpTurn(
       opts.onDelta?.(effectiveText);
     }
 
-    if (inputTokens === 0) {
-      const toolOutputText = Array.from(stepsMap.values())
-        .map((s) => `${s.detail || ""}\n${s.outputPreview || ""}`)
-        .join("\n");
-      inputTokens =
-        estimateTextTokens(opts.prompt) +
-        estimateTextTokens(toolOutputText) +
-        completedToolSteps.length * 180;
-    }
-    if (outputTokens === 0 && effectiveText) {
-      const thoughtDump = Array.from(thinkingBuffers.values()).join("\n");
-      outputTokens = estimateTextTokens(effectiveText) + estimateTextTokens(thoughtDump);
-    }
+    applyFallbackTokenEstimates(effectiveText, completedToolSteps.length);
 
     const hasUsableReply = Boolean(effectiveText) || Boolean(capturedInteractivePrompt);
     const finalSteps = finalizeSteps(!isCancelledStop && hasUsableReply);
@@ -2037,11 +2083,15 @@ export async function runAgyAcpTurn(
       result: {
         ok: !isCancelledStop && hasUsableReply,
         aborted: isUserCancelledStop || undefined,
-        permissionDenied: (wasBlockedWithoutReply || wasBlockedBySopGuardAbort) || undefined,
+        permissionDenied:
+          (wasBlockedWithoutReply || wasBlockedBySopGuardAbort || wasBlockedByPolicyGuardAbort) ||
+          undefined,
         sopGuardBlocked: wasBlockedBySopGuardAbort || undefined,
         sopGuardReason: wasBlockedBySopGuardAbort
           ? lastSopGuardReason || lastDeniedReason
           : undefined,
+        policyGuardBlocked: wasBlockedByPolicyGuardAbort || undefined,
+        policyGuardReason: wasBlockedByPolicyGuardAbort ? lastDeniedReason : undefined,
         text: effectiveText,
         sessionId: conversationId,
         resumed,
@@ -2059,8 +2109,8 @@ export async function runAgyAcpTurn(
             ? undefined
             : wasBlockedWithoutReply
               ? lastDeniedByPolicy
-                ? `${lastDeniedReason}。该操作被安全策略直接拦截，可在「设置 → 权限与授权」调整目录与规则。`
-                : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或在「设置 → 权限与授权」调整目录与规则。`
+                ? `${lastDeniedReason}。该操作命中安全策略保护红线，已被直接拦截。`
+                : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
               : "ACP 未返回文本内容",
       },
     };

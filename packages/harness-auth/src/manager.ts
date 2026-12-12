@@ -295,9 +295,11 @@ export class HarnessAuthManager {
     }
   }
 
-  resolveRequest(requestId: string, decision: ApprovalDecision): boolean {
+  resolveRequest(requestId: string, decisionIn: ApprovalDecision): boolean {
     const entry = this.pending.get(requestId);
     if (!entry) return false;
+    const decision: ApprovalDecision =
+      entry.request.rememberable === false && decisionIn !== "deny" ? "allow_once" : decisionIn;
     clearTimeout(entry.timer);
     entry.cleanupAbort?.();
     this.pending.delete(requestId);
@@ -345,6 +347,102 @@ export class HarnessAuthManager {
 
     entry.resolve(decision);
     return true;
+  }
+
+  private awaitUserDecision(
+    request: PendingApprovalRequest,
+    grantKey: string,
+    targetPaths: string[],
+    options?: { signal?: AbortSignal; onPending?: (request: PendingApprovalRequest) => void },
+  ): Promise<ApprovalDecision | "timeout" | "aborted"> {
+    const requestId = request.requestId;
+    return new Promise<ApprovalDecision | "timeout" | "aborted">((resolve) => {
+      if (options?.signal?.aborted) {
+        resolve("aborted");
+        return;
+      }
+
+      const timer = setTimeout(() => {
+        const existing = this.pending.get(requestId);
+        if (existing) {
+          existing.cleanupAbort?.();
+          this.pending.delete(requestId);
+          resolve("timeout");
+        }
+      }, this.approvalTimeoutMs);
+      timer.unref();
+
+      let cleanupAbort: (() => void) | undefined;
+      if (options?.signal) {
+        const onAbort = () => {
+          const existing = this.pending.get(requestId);
+          if (existing) {
+            clearTimeout(existing.timer);
+            this.pending.delete(requestId);
+            resolve("aborted");
+          }
+        };
+        options.signal.addEventListener("abort", onAbort, { once: true });
+        cleanupAbort = () => options.signal?.removeEventListener("abort", onAbort);
+      }
+
+      this.pending.set(requestId, {
+        request,
+        grantKey,
+        targetPaths,
+        resolve,
+        timer,
+        cleanupAbort,
+      });
+
+      options?.onPending?.(request);
+      this.emit({ type: "permission_request", request });
+    });
+  }
+
+  /**
+   * One-shot, non-rememberable human approval for cross-room orchestration (Layer 2B).
+   * Resolves with the user's outcome; never persists any grant (see PendingApprovalRequest.rememberable).
+   */
+  async requestOneShotApproval(input: {
+    roomId?: string;
+    toolName: string;
+    title: string;
+    detail?: string;
+    reason: string;
+    capability?: ToolCapability;
+    onPending?: (request: PendingApprovalRequest) => void;
+  }): Promise<{ allowed: boolean; decision: "allow_once" | "deny_user" | "deny_timeout"; requestId: string }> {
+    const requestId = `perm_${crypto.randomBytes(5).toString("hex")}`;
+    const request: PendingApprovalRequest = {
+      requestId,
+      roomId: input.roomId,
+      source: "mcp",
+      toolName: input.toolName,
+      capability: input.capability ?? "orchestrate",
+      title: input.title,
+      detail: input.detail,
+      reason: input.reason,
+      createdAt: new Date().toISOString(),
+      rememberable: false,
+    };
+    const outcome = await this.awaitUserDecision(request, `mcp:${input.toolName}`, [], {
+      onPending: input.onPending,
+    });
+    const allowed = outcome === "allow_once" || outcome === "allow_session" || outcome === "allow_always";
+    this.emit({
+      type: "permission_resolved",
+      requestId,
+      roomId: input.roomId,
+      allowed,
+      decision: allowed ? "allow_once" : outcome === "timeout" ? "deny_timeout" : "deny_user",
+      reason: allowed ? "用户已批准本次执行" : outcome === "timeout" ? "等待用户确认超时，已自动拒绝" : "用户拒绝了本次操作",
+    });
+    return {
+      allowed,
+      decision: allowed ? "allow_once" : outcome === "timeout" ? "deny_timeout" : "deny_user",
+      requestId,
+    };
   }
 
   async authorize(
@@ -408,48 +506,12 @@ export class HarnessAuthManager {
       createdAt: new Date().toISOString(),
     };
 
-    const userOutcome = await new Promise<ApprovalDecision | "timeout" | "aborted">((resolve) => {
-      if (options?.signal?.aborted) {
-        resolve("aborted");
-        return;
-      }
-
-      const timer = setTimeout(() => {
-        const existing = this.pending.get(requestId);
-        if (existing) {
-          existing.cleanupAbort?.();
-          this.pending.delete(requestId);
-          resolve("timeout");
-        }
-      }, this.approvalTimeoutMs);
-      timer.unref();
-
-      let cleanupAbort: (() => void) | undefined;
-      if (options?.signal) {
-        const onAbort = () => {
-          const existing = this.pending.get(requestId);
-          if (existing) {
-            clearTimeout(existing.timer);
-            this.pending.delete(requestId);
-            resolve("aborted");
-          }
-        };
-        options.signal.addEventListener("abort", onAbort, { once: true });
-        cleanupAbort = () => options.signal?.removeEventListener("abort", onAbort);
-      }
-
-      this.pending.set(requestId, {
-        request,
-        grantKey: evaluated.grantKey,
-        targetPaths: evaluated.targetPaths,
-        resolve,
-        timer,
-        cleanupAbort,
-      });
-
-      options?.onPending?.(request);
-      this.emit({ type: "permission_request", request });
-    });
+    const userOutcome = await this.awaitUserDecision(
+      request,
+      evaluated.grantKey,
+      evaluated.targetPaths,
+      options,
+    );
 
     let result: AuthorizationResult;
     if (userOutcome === "allow_once" || userOutcome === "allow_session" || userOutcome === "allow_always") {

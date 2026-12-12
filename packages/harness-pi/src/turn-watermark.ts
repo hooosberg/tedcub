@@ -1,0 +1,223 @@
+/**
+ * In-Turn Watermark Gate — closes the blind spot of Tedcub's between-turn segmenter.
+ *
+ * `shouldTriggerRollover` (sop-kernel) only runs AFTER a turn. One long agentic turn (e.g. a
+ * self-iteration programmer doing 85–99 tool calls) can inflate a black-box agent session to 250k+
+ * tokens before the segmenter ever gets a say: slow, expensive, and prone to upstream idle stalls.
+ *
+ * One policy (the kernel's emergency watermark, `computeEmergencyWatermark`), one gauge (this file),
+ * two channel actuators — no model-specific logic:
+ *   - external agents (agy / claude / codex / opencode): the runner stops the sub-run at a tool
+ *     boundary with `timeoutReason = "context_rollover"`; the engine continues in a FRESH session
+ *     carrying a structured baton (original request + completed steps + touched files).
+ *   - model APIs (pi runtime): `foldStaleToolResults` is used as `transformContext`, replacing the
+ *     bodies of the oldest tool outputs in the outgoing payload with a re-read hint. The stored
+ *     transcript is untouched (lossless), and folds are monotonic (prefix-cache friendly).
+ */
+
+/** Same CJK-aware estimate family used by the kernel (chars → tokens). */
+export function estimatePayloadTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+  }
+  return Math.ceil(cjk * 0.85 + (text.length - cjk) / 3.5);
+}
+
+export function payloadChars(value: unknown): number {
+  if (value == null) return 0;
+  if (typeof value === "string") return value.length;
+  try {
+    return Math.min(JSON.stringify(value).length, 2_000_000);
+  } catch {
+    return 0;
+  }
+}
+
+export class InTurnWatermark {
+  private readonly baseTokens: number;
+  private streamedChars = 0;
+  private fired = false;
+
+  constructor(
+    private readonly limitTokens: number,
+    promptText: string,
+    /** Never rotate before this many completed tools (protects short turns / warm sessions). */
+    private readonly minCompletedTools = 6,
+  ) {
+    this.baseTokens = estimatePayloadTokens(promptText);
+  }
+
+  /** Feed any context-growing payload (tool inputs/outputs, streamed agent text). */
+  add(chars: number): void {
+    if (chars > 0) this.streamedChars += chars;
+  }
+
+  estimateTokens(): number {
+    return this.baseTokens + Math.ceil(this.streamedChars / 3.5);
+  }
+
+  get limit(): number {
+    return this.limitTokens;
+  }
+
+  /** True exactly once, only at a safe tool boundary (no tool in flight). */
+  shouldRotate(activeTools: number, completedTools: number): boolean {
+    if (this.fired || !(this.limitTokens > 0)) return false;
+    if (activeTools > 0 || completedTools < this.minCompletedTools) return false;
+    if (this.estimateTokens() < this.limitTokens) return false;
+    this.fired = true;
+    return true;
+  }
+}
+
+const FOLD_MARK = "[Tedcub 回合内水位折叠]";
+
+type FoldableMessage = {
+  role?: string;
+  toolName?: string;
+  content?: unknown;
+  [k: string]: unknown;
+};
+
+/**
+ * Model-API actuator. Returns `messages` unchanged while under `limitTokens`; otherwise folds the
+ * oldest tool-result bodies (keeping the most recent `keepRecent`) until the payload fits.
+ */
+export function foldStaleToolResults<T extends FoldableMessage>(
+  messages: T[],
+  limitTokens: number,
+  keepRecent = 6,
+): T[] {
+  if (!(limitTokens > 0) || messages.length === 0) return messages;
+  const sizeOf = (m: FoldableMessage) => estimatePayloadTokens(JSON.stringify(m.content ?? ""));
+  let total = messages.reduce((acc, m) => acc + sizeOf(m), 0);
+  if (total < limitTokens) return messages;
+
+  const toolIdx = messages
+    .map((m, i) => (m.role === "toolResult" ? i : -1))
+    .filter((i) => i >= 0);
+  const foldable = toolIdx.slice(0, Math.max(0, toolIdx.length - keepRecent));
+  if (foldable.length === 0) return messages;
+
+  const out = messages.slice();
+  for (const i of foldable) {
+    if (total < limitTokens) break;
+    const m = out[i];
+    if (JSON.stringify(m.content ?? "").includes(FOLD_MARK)) continue; // already folded → stable
+    const before = sizeOf(m);
+    const chars = payloadChars(m.content);
+    const stub = `${FOLD_MARK} 工具「${m.toolName || "tool"}」较早的输出（约 ${chars} 字符）已从本次请求中折叠以控制上下文；原始记录完整保留，如仍需要请重新调用该工具读取。`;
+    out[i] = { ...m, content: [{ type: "text", text: stub }] } as T;
+    total -= before - sizeOf(out[i]);
+  }
+  return out;
+}
+
+export type RolloverBatonMode = "continue" | "final_continue" | "force_wrapup";
+
+export interface RolloverBatonStep {
+  kind?: string;
+  title?: string;
+  detail?: string;
+  outputPreview?: string;
+  state?: string;
+}
+
+export interface RolloverBatonToolCall {
+  toolName: string;
+  paths?: string[];
+}
+
+/**
+ * Builds a compact, amnesia-proof handoff baton when an external agent rotates to a fresh session
+ * mid-turn. Preserves the agent's latest thinking/root-cause conclusions, already-read files,
+ * modified files, and recent tool outputs so the new session continues instead of re-reading from 0.
+ */
+export function buildInTurnRolloverBaton(params: {
+  steps: RolloverBatonStep[];
+  rawToolCalls?: RolloverBatonToolCall[];
+  partialText?: string;
+  isZh: boolean;
+  mode: RolloverBatonMode;
+}): string {
+  const { steps, rawToolCalls = [], partialText = "", isZh, mode } = params;
+  const completedDoneTools = steps.filter((s) => s.kind === "tool" && s.state === "done");
+
+  // Preserve the AI's own latest reasoning/conclusions (captured from agent_thought_chunk)
+  const thinkingTail = steps
+    .filter((s) => s.kind === "thinking" && typeof s.outputPreview === "string" && s.outputPreview.trim())
+    .slice(-3)
+    .map((s) => s.outputPreview!.trim())
+    .join("\n---\n")
+    .slice(-3200);
+
+  const recent = completedDoneTools
+    .slice(-12)
+    .map((s, idx) => {
+      const preview = (s.outputPreview || "").replace(/\s+/g, " ").trim().slice(0, 140);
+      return `${idx + 1}. ${s.title || "tool"}${s.detail ? ` (${s.detail})` : ""}${preview ? ` → ${preview}` : ""}`;
+    })
+    .join("\n");
+
+  const touched = Array.from(
+    new Set(
+      rawToolCalls
+        .filter((ev) => /write|edit|replace|create|patch|file_change|multi_edit/i.test(ev.toolName))
+        .flatMap((ev) => ev.paths || []),
+    ),
+  ).slice(0, 30);
+
+  const readFiles = Array.from(
+    new Set([
+      ...rawToolCalls
+        .filter((ev) => /read|view|open|cat/i.test(ev.toolName))
+        .flatMap((ev) => ev.paths || []),
+      ...completedDoneTools
+        .filter((s) => /读取文件|read_file|view_file/i.test(s.title || "") && s.detail)
+        .map((s) => s.detail!.trim()),
+    ]),
+  ).slice(0, 25);
+
+  const directiveZh =
+    mode === "force_wrapup"
+      ? "【强制收尾模式】本轮已达到自动换段上限。严禁再调用任何工具（不要读文件、不要搜索、不要跑命令）；请立刻基于上述已查明的分析结论、已完成步骤与已改动文件，直接向用户输出清晰、诚实的阶段性汇报（已定位的问题、已完成修改、剩余待办与下一步建议）。"
+      : mode === "final_continue"
+        ? "【最终接力】这是本轮最后一次自动换段，严禁再从头重复读取上方已读文件或大范围检索；请直接复用上述推理结论，立刻完成核心修改或直接向用户输出最终答复收尾。"
+        : "请以磁盘真实状态和上方已查明的推理结论为准继续完成「当前用户消息」的剩余工作：严禁从头重读已经分析过的文件，直接动手修改或只精读尚未看过的关键片段；剩余工作量大时，优先收尾当前子任务并向用户汇报进度。";
+
+  const directiveEn =
+    mode === "force_wrapup"
+      ? "[Forced Wrap-Up Mode] This turn reached the automatic rollover cap. Do NOT call any more tools (no file reads, searches, or commands); immediately deliver a clear, honest status report to the user based on the findings, completed steps, and touched files above (what was diagnosed, what was changed, and what remains)."
+      : mode === "final_continue"
+        ? "[Final Handoff] This is the last automatic rollover for this turn. Do NOT re-read the files listed above or do broad searches; reuse the reasoning findings above and immediately apply the core fix or deliver your final answer."
+        : "Continue the remaining work of the Current User Message using the real disk state and the reasoning findings above: do NOT re-read already-inspected files from scratch; apply edits directly or read only missing snippets, and wrap up cleanly if much work remains.";
+
+  const header = isZh
+    ? "[系统回合内换段接力] 本轮任务上下文已到达水位，系统在工具间隙把你切到了干净新会话（磁盘上的改动与以下分析成果全部保留）。"
+    : "[System In-Turn Rollover Baton] This turn's context hit the watermark; you were moved to a fresh session at a tool boundary (all disk changes and findings below are preserved).";
+
+  const blocks = isZh
+    ? [
+        header,
+        thinkingTail ? `换段前核心推理与已查明结论（直接复用，勿重查）：\n${thinkingTail}` : "",
+        `已完成 ${completedDoneTools.length} 步，最近操作：\n${recent || "（无）"}`,
+        touched.length > 0 ? `已改动文件：\n${touched.map((p) => `- ${p}`).join("\n")}` : "",
+        readFiles.length > 0 ? `已读取过的文件（勿从头重读）：\n${readFiles.map((p) => `- ${p}`).join("\n")}` : "",
+        partialText.trim() ? `换段前已输出：\n${partialText.trim().slice(-1200)}` : "",
+        directiveZh,
+      ]
+    : [
+        header,
+        thinkingTail ? `Prior reasoning & findings (reuse directly, do not re-investigate):\n${thinkingTail}` : "",
+        `${completedDoneTools.length} steps completed. Recent:\n${recent || "(none)"}`,
+        touched.length > 0 ? `Files touched:\n${touched.map((p) => `- ${p}`).join("\n")}` : "",
+        readFiles.length > 0 ? `Files already read (do not re-read from scratch):\n${readFiles.map((p) => `- ${p}`).join("\n")}` : "",
+        partialText.trim() ? `Output so far:\n${partialText.trim().slice(-1200)}` : "",
+        directiveEn,
+      ];
+
+  return blocks.filter(Boolean).join("\n\n");
+}

@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  EyeOff,
   FileText,
   GitBranch,
   Megaphone,
@@ -1037,17 +1038,17 @@ export function ChatInfoSheet({
               </div>
             </div>
 
-            {/* 5. Danger Action */}
+            {/* 5. Hide / Move to Trash Action */}
             <div className="divide-y divide-slate-100 rounded-2xl bg-white ring-1 ring-slate-200/70">
               <button
                 type="button"
                 onClick={() => {
                   onRequestDeleteRoom(room);
                 }}
-                className="flex w-full items-center justify-center gap-1.5 px-4 py-3 text-[13px] font-medium text-rose-600 transition hover:bg-rose-50/70"
+                className="flex w-full items-center justify-center gap-1.5 px-4 py-3 text-[13px] font-medium text-slate-700 transition hover:bg-slate-50"
               >
-                <Trash2 className="h-3.5 w-3.5" />
-                <span>删除聊天</span>
+                <EyeOff className="h-3.5 w-3.5" />
+                <span>隐藏聊天</span>
               </button>
             </div>
             </div>

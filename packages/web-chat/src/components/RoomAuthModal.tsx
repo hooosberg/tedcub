@@ -115,7 +115,10 @@ export function RoomAuthModal({
   room,
   onOpenChange,
   onRoomUpdated,
+  allRooms,
 }: {
+  /** Used only to show friendly names for `room_read:<id>` (老板 @ 过的房间). */
+  allRooms?: VirtualRoom[];
   open: boolean;
   room: VirtualRoom | null;
   onOpenChange: (open: boolean) => void;
@@ -545,14 +548,37 @@ export function RoomAuthModal({
                       </button>
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {sessionGrants.map((g) => (
-                        <span
-                          key={g}
-                          className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] text-emerald-700 ring-1 ring-emerald-200/80"
-                        >
-                          {g}
-                        </span>
-                      ))}
+                      {sessionGrants.map((g) => {
+                        if (g.startsWith("room_read:")) {
+                          const rid = g.slice("room_read:".length);
+                          const label = allRooms?.find((r) => r.id === rid)?.name || (isZh ? "已删除的房间" : "Deleted chat");
+                          return (
+                            <span
+                              key={g}
+                              className="inline-flex items-center gap-1 rounded-md bg-sky-50 px-2 py-0.5 text-[11px] text-sky-700 ring-1 ring-sky-200/80"
+                            >
+                              {isZh ? `可查看：${label}` : `Can read: ${label}`}
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title={isZh ? "撤销这条授权" : "Revoke"}
+                                onClick={() => void applyPatch({ removeSessionGrant: g })}
+                                className="rounded px-0.5 text-sky-500 hover:bg-sky-100 hover:text-rose-600"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        }
+                        return (
+                          <span
+                            key={g}
+                            className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] text-emerald-700 ring-1 ring-emerald-200/80"
+                          >
+                            {g}
+                          </span>
+                        );
+                      })}
                     </div>
                   </section>
                 )}

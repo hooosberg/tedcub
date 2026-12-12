@@ -12,6 +12,7 @@ import {
   isMutatingToolName,
   isScratchScriptPath,
   parsePersonaInitPayload,
+  computeEmergencyWatermark,
   PersonaInitStreamFilter,
   resolveTurnLocale,
   type AppLocale,
@@ -100,6 +101,10 @@ import {
   type EnhancedSummaryBaton,
   type GenerateSummaryOptions,
 } from "./summary.js";
+import type { WorkspaceHost } from "./workspace-tool.js";
+import type { RuntimeHost } from "./host-tools.js";
+import { buildInTurnRolloverBaton, foldStaleToolResults } from "./turn-watermark.js";
+import { grantHolderRoomId, grantRoomRead, tierOfRoom } from "./room-access.js";
 import { createNativeSopTools, resolveToolProfile } from "./tools.js";
 import { ensureNineRouterRunning, stopNineRouterService } from "./ninerouter.js";
 import { ensureZenGateRunning, stopZenGateService, type ZenGateModelInfo } from "./zengate.js";
@@ -301,7 +306,7 @@ export interface SendMessageResult {
   trace: TurnTrace;
   aborted?: boolean;
   timedOut?: boolean;
-  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected";
+  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover";
   error?: string;
 }
 
@@ -408,8 +413,17 @@ function expandPathForAuth(rawPath: string): string {
 function resolvePiToolCapabilityAndPaths(
   toolName: string,
   args: Record<string, unknown>,
-): { capability: ToolCapability; targetPaths?: string[] } {
+): { capability: ToolCapability; targetPaths?: string[]; command?: string } {
   const rawPath = typeof args.path === "string" && args.path.trim() ? expandPathForAuth(args.path) : undefined;
+  if (toolName === "run_command") {
+    // Same bash gate external CLI agents go through: command rules + sensitive-path firewall + approvals.
+    const cwd = typeof args.cwd === "string" && args.cwd.trim() ? expandPathForAuth(args.cwd) : undefined;
+    return {
+      capability: "bash",
+      command: typeof args.command === "string" ? args.command : "",
+      targetPaths: cwd ? [cwd] : undefined,
+    };
+  }
   if (toolName === "run_channel_action" || toolName === "execute_channel_action") {
     return { capability: "web" };
   }
@@ -417,7 +431,9 @@ function resolvePiToolCapabilityAndPaths(
     toolName === "write_file" ||
     toolName === "edit_file" ||
     toolName === "append_trail" ||
-    toolName === "sop_backprop"
+    toolName === "sop_backprop" ||
+    toolName === "tedcub_append_trail" ||
+    toolName === "tedcub_sop_backprop"
   ) {
     return { capability: "edit", targetPaths: rawPath ? [rawPath] : undefined };
   }
@@ -2419,6 +2435,27 @@ export class ChatSopEngine {
     return this.localMcpEndpoint;
   }
 
+  private workspaceHost: WorkspaceHost | null = null;
+
+  setWorkspaceHost(host: WorkspaceHost | null): void {
+    this.workspaceHost = host;
+  }
+
+  getWorkspaceHost(): WorkspaceHost | null {
+    return this.workspaceHost;
+  }
+
+  private runtimeHost: RuntimeHost | null = null;
+
+  /** Host runtime callbacks for registry host tools; shared by MCP (external agents) and pi (model APIs). */
+  setRuntimeHost(host: RuntimeHost | null): void {
+    this.runtimeHost = host;
+  }
+
+  getRuntimeHost(): RuntimeHost | null {
+    return this.runtimeHost;
+  }
+
   setIosSimulatorPlugin(plugin: IosSimulatorPluginManager | null): void {
     this.iosSimulatorPlugin = plugin;
   }
@@ -3041,6 +3078,15 @@ export class ChatSopEngine {
     };
   }
 
+  /** Number of in-flight engine turns across every entry point (SSE stream, plain POST, scheduler, squad). */
+  getActiveTurnCount(): number {
+    let n = 0;
+    for (const c of this.activeControllers.values()) {
+      if (!c.signal.aborted) n += 1;
+    }
+    return n;
+  }
+
   private createLinkedTurnController(
     key: string,
     externalSignal?: AbortSignal,
@@ -3229,6 +3275,42 @@ export class ChatSopEngine {
     });
   }
 
+  /**
+   * `@名字` typed by the human == "you may read that room" (stored as `room_read:<id>` on the room's authState).
+   * Read-only: never grants wake/dispatch rights. Skipped for managers (already read-all) and for members of the current group.
+   */
+  private readonly pendingMentionGrants = new Map<string, () => void>();
+
+  private flushMentionGrant(roomId: string): void {
+    const fn = this.pendingMentionGrants.get(roomId);
+    if (!fn) return;
+    this.pendingMentionGrants.delete(roomId);
+    fn();
+  }
+
+  private grantMentionReadAccess(
+    roomId: string,
+    room: VirtualRoom,
+    parentGroup: VirtualRoom | null,
+    contributions: Array<{ pluginId: string; meta?: Record<string, unknown> }>,
+  ): void {
+    try {
+      if (tierOfRoom(room) === "sudo") return;
+      const mentions = contributions.find((c) => c.pluginId === "persona-mention-summary")?.meta
+        ?.mentionedPersonas as Array<{ personaId: string; roomId: string; kind: string }> | undefined;
+      if (!mentions || mentions.length === 0) return;
+      const group = room.kind === "group" ? room : parentGroup;
+      const holderId = grantHolderRoomId(this.kernel, roomId);
+      for (const m of mentions) {
+        if (!m.roomId || m.roomId === roomId || m.roomId === holderId) continue;
+        if (m.kind === "direct" && group?.personas.some((p) => p.id === m.personaId)) continue;
+        grantRoomRead(this.kernel, holderId, m.roomId);
+      }
+    } catch (err) {
+      console.warn("[Engine] grantMentionReadAccess failed:", (err as Error).message);
+    }
+  }
+
   async sendMessage(
     roomId: string,
     userText: string,
@@ -3246,6 +3328,10 @@ export class ChatSopEngine {
       llmOverride?: { mode?: EngineMode; model?: string };
       initialAuthPreset?: PermissionProfilePreset;
       preserveRestoreOnAbort?: boolean;
+      /** Set ONLY by the human chat routes. Gates `@`-mention read authorisation (never schedule / dispatch / pipeline turns). */
+      origin?: "user";
+      /** Extra meta persisted on the user message (e.g. dispatch badge: source/fromRoomId/fromPersonaName/reason). */
+      userMessageMeta?: Record<string, unknown>;
     },
   ): Promise<SendMessageResult> {
     const t0 = Date.now();
@@ -3391,6 +3477,7 @@ export class ChatSopEngine {
             skipPersistUserMessage: false,
             fastPath: fastPathCheck.hit,
             fastPathTarget: fastPathCheck.targetPath,
+            userMessageMeta: options?.userMessageMeta,
           });
           persistedEarlyUser = preRes.userMessage;
           currentRoom = preRes.context.room;
@@ -3520,6 +3607,7 @@ export class ChatSopEngine {
       skipPersistUserMessage: options?.skipPersistUserMessage,
       fastPath: fastPathCheck.hit,
       fastPathTarget: fastPathCheck.targetPath,
+      userMessageMeta: options?.userMessageMeta,
     });
     const turnLocale: AppLocale = context.locale ?? uiLocale;
     const isZhTurn = turnLocale === "zh-CN";
@@ -3543,6 +3631,15 @@ export class ChatSopEngine {
           locale: turnLocale,
           disabledPluginIds: options?.disabledContextPlugins,
         });
+    if (options?.origin === "user") {
+      // Deferred to the turn's `finally`: later in-turn saves hold stale room snapshots and would clobber a grant written now.
+      const mentionRoom = context.room;
+      const mentionParent = context.parentGroup ?? null;
+      const mentionContribs = turnContextExtras.contributions;
+      this.pendingMentionGrants.set(roomId, () =>
+        this.grantMentionReadAccess(roomId, mentionRoom, mentionParent, mentionContribs),
+      );
+    }
     for (const contrib of turnContextExtras.contributions) {
       if (contrib.step) {
         emitStep({
@@ -3671,7 +3768,7 @@ export class ChatSopEngine {
     let watermarkOutputTokens = 0;
     let runError: string | undefined;
     let turnTimedOut = false;
-    let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | undefined;
+    let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover" | undefined;
     let turnPermissionDenied = false;
     let assistantText = "";
     let streamedRawText = "";
@@ -4115,8 +4212,18 @@ export class ChatSopEngine {
 
       const resolvedTurnCwd = this.kernel.resolveDefaultWorkDir(roomId, userText);
       const acpMcpServers = this.buildAcpMcpServers(roomId, context.persona.id);
-      const runSelectedCli = (promptStr: string, sessionIdOverride?: string) =>
-        cliProviderMode === "gemini-cli"
+      // Same emergency line as the between-turn segmenter, now enforced inside long agentic turns too.
+      const midTurnRolloverTokens = computeEmergencyWatermark(
+        this.kernel.getContextConfig().rolloverSoftTokenLimit,
+      );
+      const runSelectedCli = (
+        promptStr: string,
+        sessionIdOverride?: string,
+        midTurnRolloverOverride?: number,
+      ) => {
+        const effectiveMidTurnLimit =
+          midTurnRolloverOverride !== undefined ? midTurnRolloverOverride : midTurnRolloverTokens;
+        return cliProviderMode === "gemini-cli"
           ? runAgyCliTurn({
               model: turnLlmConfig.model || "gemini-4-hydrogen-high",
               prompt: promptStr,
@@ -4126,6 +4233,7 @@ export class ChatSopEngine {
               mcpServers: acpMcpServers,
               locale: turnLocale,
               signal: turnSignal,
+              midTurnRolloverTokens: effectiveMidTurnLimit,
               ...cliCallbacks,
             })
           : runExternalCliTurn(cliProviderMode, {
@@ -4136,44 +4244,188 @@ export class ChatSopEngine {
               cwd: resolvedTurnCwd,
               locale: turnLocale,
               signal: turnSignal,
+              midTurnRolloverTokens: effectiveMidTurnLimit,
               ...cliCallbacks,
             });
+      };
       let cliRes = await runSelectedCli(cliPrompt, existingCliSessionId);
 
-      // SOP [x] Skip-and-Continue resilience:
-      // External ACP CLIs (`agy`) abort the current `session/prompt` sub-turn immediately upon receiving `reject_once`.
-      // When that single rejection came strictly from a SOP `[x]` guardrail (the forbidden action was safely prevented),
-      // automatically continue on the SAME CLI session (preserving KV cache & prior work) so the partner skips the
-      // restricted item or applies its documented workaround and finishes the remaining tasks instead of dying mid-mission.
+      // Resilient ACP Single-Break Auto-Continuation:
+      // External ACP CLIs (`agy`) abort the current `session/prompt` sub-turn immediately upon receiving `reject_once`,
+      // and may also stall silently on upstream idle after dozens of completed tools.
+      // Rather than discarding prior tool progress (`55+` or `99` steps), seamlessly continue within bounded caps:
+      // 1) SOP `[x]` guardrail skip-and-continue (max 2)
+      // 2) Policy firewall `deny_policy` skip-and-continue (max 1, e.g. accidental `**/.env` touch)
+      // 3) Upstream `idle` timeout recovery when substantial tool progress was already completed (max 1)
+      // 4) In-turn watermark rollover: fresh session + structured baton (max 2, any external agent)
       let sopGuardContinueCount = 0;
+      let policyGuardContinueCount = 0;
+      let idleTimeoutRecoverCount = 0;
+      let midTurnRolloverCount = 0;
+      let totalContinuations = 0;
       const MAX_SOP_GUARD_CONTINUATIONS = 2;
+      const MAX_POLICY_GUARD_CONTINUATIONS = 1;
+      const MAX_IDLE_TIMEOUT_RECOVERIES = 1;
+      const MAX_MID_TURN_ROLLOVERS = 2;
+      const MAX_TOTAL_ACP_CONTINUATIONS = 5;
+
       while (
         !cliRes.ok &&
-        cliRes.sopGuardBlocked &&
-        cliRes.sessionId &&
         !cliRes.aborted &&
-        !cliRes.timedOut &&
         !turnSignal.aborted &&
-        sopGuardContinueCount < MAX_SOP_GUARD_CONTINUATIONS
+        totalContinuations < MAX_TOTAL_ACP_CONTINUATIONS
       ) {
-        sopGuardContinueCount += 1;
-        const blockedReason = cliRes.sopGuardReason || cliRes.error || "命中 SOP [x] 硬抑制红线";
-        emitStep({
-          id: `sop_guard_continue_${sopGuardContinueCount}`,
-          kind: "sop",
-          title: isZhUi
-            ? `红线单项已拦截跳过 · 自动续跑 (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`
-            : `SOP [x] item skipped · auto-continuing (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`,
-          detail: blockedReason.slice(0, 140),
-          state: "done",
-        });
-        const continuePrompt = isZhUi
-          ? `[系统护栏自动续跑] 上一步单个工具调用因命中 SOP trails [x] 硬抑制红线已被安全拦截（未执行）。\n拦截原因：${blockedReason}\n请严格遵守红线，不要重试该受限操作；直接跳过该单项或采用备注中的替代方案，继续完成用户本轮剩余的全部任务并给出完整答复。`
-          : `[System Guardrail Auto-Continue] The previous single tool call was safely blocked by a SOP trails [x] guardrail (not executed).\nReason: ${blockedReason}\nDo NOT retry that restricted action. Skip this single restricted item (or apply the documented workaround) and continue finishing all remaining user tasks in this turn.`;
+        const completedDoneTools = cliRes.steps.filter(
+          (s) => s.kind === "tool" && s.state === "done",
+        );
+        const canContinueSop =
+          Boolean(cliRes.sopGuardBlocked) &&
+          Boolean(cliRes.sessionId) &&
+          !cliRes.timedOut &&
+          sopGuardContinueCount < MAX_SOP_GUARD_CONTINUATIONS;
+        const canContinuePolicy =
+          !canContinueSop &&
+          Boolean(cliRes.policyGuardBlocked) &&
+          Boolean(cliRes.sessionId) &&
+          !cliRes.timedOut &&
+          policyGuardContinueCount < MAX_POLICY_GUARD_CONTINUATIONS;
+        const canRecoverIdleTimeout =
+          !canContinueSop &&
+          !canContinuePolicy &&
+          Boolean(cliRes.timedOut) &&
+          cliRes.timeoutReason === "idle" &&
+          completedDoneTools.length > 0 &&
+          idleTimeoutRecoverCount < MAX_IDLE_TIMEOUT_RECOVERIES;
+        const canMidTurnRollover =
+          Boolean(cliRes.timedOut) &&
+          cliRes.timeoutReason === "context_rollover" &&
+          midTurnRolloverCount < MAX_MID_TURN_ROLLOVERS;
+
+        if (canMidTurnRollover) {
+          totalContinuations += 1;
+          midTurnRolloverCount += 1;
+          const batonMode =
+            midTurnRolloverCount >= MAX_MID_TURN_ROLLOVERS ? "final_continue" : "continue";
+          emitStep({
+            id: `mid_turn_rollover_${midTurnRolloverCount}`,
+            kind: "sop",
+            title: isZhUi
+              ? `回合内换段续跑 (${midTurnRolloverCount}/${MAX_MID_TURN_ROLLOVERS})`
+              : `In-turn rollover · continuing (${midTurnRolloverCount}/${MAX_MID_TURN_ROLLOVERS})`,
+            detail: isZhUi
+              ? `已完成 ${completedDoneTools.length} 步，携带推理结论与接力棒换新会话继续`
+              : `${completedDoneTools.length} steps done; fresh session with findings baton`,
+            state: "done",
+          });
+          const baton = buildInTurnRolloverBaton({
+            steps: cliRes.steps,
+            rawToolCalls: cliRes.rawToolCalls,
+            partialText: cliRes.text,
+            isZh: isZhUi,
+            mode: batonMode,
+          });
+          this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+          const prevRes = cliRes;
+          const nextRes = await runSelectedCli(`${buildFreshCliPrompt()}\n\n${baton}`, undefined);
+          cliRes = {
+            ...nextRes,
+            text:
+              prevRes.text.trim() && nextRes.text.trim()
+                ? `${prevRes.text.trim()}\n\n${nextRes.text.trim()}`
+                : nextRes.text || prevRes.text,
+            ttftMs: prevRes.ttftMs ?? nextRes.ttftMs,
+            durationMs: prevRes.durationMs + nextRes.durationMs,
+            inputTokens: Math.max(prevRes.inputTokens, nextRes.inputTokens),
+            outputTokens: prevRes.outputTokens + nextRes.outputTokens,
+            cacheReadTokens: prevRes.cacheReadTokens + nextRes.cacheReadTokens,
+            steps: [...prevRes.steps, ...nextRes.steps],
+            rawToolCalls: [...(prevRes.rawToolCalls || []), ...(nextRes.rawToolCalls || [])],
+          };
+          continue;
+        }
+        if (!canContinueSop && !canContinuePolicy && !canRecoverIdleTimeout) {
+          break;
+        }
+
+        totalContinuations += 1;
+        let continuePrompt = "";
+        let preferSessionId = cliRes.sessionId || undefined;
+
+        if (canContinueSop) {
+          sopGuardContinueCount += 1;
+          const blockedReason = cliRes.sopGuardReason || cliRes.error || "命中 SOP [x] 硬抑制红线";
+          emitStep({
+            id: `sop_guard_continue_${sopGuardContinueCount}`,
+            kind: "sop",
+            title: isZhUi
+              ? `红线单项已拦截跳过 · 自动续跑 (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`
+              : `SOP [x] item skipped · auto-continuing (${sopGuardContinueCount}/${MAX_SOP_GUARD_CONTINUATIONS})`,
+            detail: blockedReason.slice(0, 140),
+            state: "done",
+          });
+          continuePrompt = isZhUi
+            ? `[系统护栏自动续跑] 上一步单个工具调用因命中 SOP trails [x] 硬抑制红线已被安全拦截（未执行）。\n拦截原因：${blockedReason}\n请严格遵守红线，不要重试该受限操作；直接跳过该单项或采用备注中的替代方案，继续完成用户本轮剩余的全部任务并给出完整答复。`
+            : `[System Guardrail Auto-Continue] The previous single tool call was safely blocked by a SOP trails [x] guardrail (not executed).\nReason: ${blockedReason}\nDo NOT retry that restricted action. Skip this single restricted item (or apply the documented workaround) and continue finishing all remaining user tasks in this turn.`;
+        } else if (canContinuePolicy) {
+          policyGuardContinueCount += 1;
+          const blockedReason =
+            cliRes.policyGuardReason || cliRes.error || "命中本地安全策略保护规则";
+          emitStep({
+            id: `policy_guard_continue_${policyGuardContinueCount}`,
+            kind: "sop",
+            title: isZhUi
+              ? `安全策略已拦截受限路径 · 跳过续跑 (${policyGuardContinueCount}/${MAX_POLICY_GUARD_CONTINUATIONS})`
+              : `Policy firewall skipped restricted step · auto-continuing (${policyGuardContinueCount}/${MAX_POLICY_GUARD_CONTINUATIONS})`,
+            detail: blockedReason.slice(0, 140),
+            state: "done",
+          });
+          continuePrompt = isZhUi
+            ? `[系统安全策略跳过续跑] 上一步单个操作因命中本地安全策略保护红线已被拦截（未执行）。\n拦截原因：${blockedReason}\n请严禁再次访问该敏感路径（如 **/.env）或执行被禁命令；直接跳过此步或改用安全只读接口（如 HTTP /api/health、/api/context-config、diagnostics）继续完成用户本轮其余任务并正常汇报。若核心任务确实依赖该被禁操作且无法绕过，请直接向用户说明原因与处理方式。`
+            : `[System Policy Auto-Continue] The previous single operation was blocked by the local security policy firewall (not executed).\nReason: ${blockedReason}\nDo NOT retry accessing that sensitive path (such as **/.env) or forbidden command. Skip this step or use safe alternatives to finish the remaining tasks; if the core task cannot bypass it, explain clearly to the user.`;
+        } else {
+          idleTimeoutRecoverCount += 1;
+          const recentSummary = completedDoneTools
+            .slice(-8)
+            .map((s, idx) => `${idx + 1}. ${s.title}${s.detail ? ` (${s.detail})` : ""}`)
+            .join("\n");
+          emitStep({
+            id: `idle_timeout_recover_${idleTimeoutRecoverCount}`,
+            kind: "sop",
+            title: isZhUi
+              ? `上游静默超时 · 自动断点续接 (${idleTimeoutRecoverCount}/${MAX_IDLE_TIMEOUT_RECOVERIES})`
+              : `Upstream idle stall · auto-resuming (${idleTimeoutRecoverCount}/${MAX_IDLE_TIMEOUT_RECOVERIES})`,
+            detail: isZhUi
+              ? `已完成 ${completedDoneTools.length} 次工具操作，保留进度继续收尾`
+              : `${completedDoneTools.length} tools completed; resuming to wrap up`,
+            state: "done",
+          });
+          continuePrompt = isZhUi
+            ? `[系统断流自动续接] 上一轮在成功完成 ${completedDoneTools.length} 次工具操作后，因模型上游响应超时被自动中断。最近已完成操作摘要：\n${recentSummary}\n请基于当前磁盘与会话真实进度继续完成剩余收尾工作或汇总最终结果，切勿重复执行已经成功完成的修改。`
+            : `[System Auto-Resume After Idle Stall] The previous sub-turn completed ${completedDoneTools.length} tool operations before stalling upstream. Recent completed steps:\n${recentSummary}\nContinue directly from current disk/session state to finish remaining steps or deliver the final summary without repeating already completed edits.`;
+        }
+
         const prevRes = cliRes;
-        const nextRes = await runSelectedCli(continuePrompt, prevRes.sessionId);
+        let nextRes = await runSelectedCli(continuePrompt, preferSessionId);
+        // If resuming the prior CLI session failed cleanly with zero output (e.g. daemon tainted on timeout),
+        // seamlessly fall back ONCE to a fresh session carrying lossless sliding-window + continuation context.
+        if (
+          preferSessionId &&
+          !nextRes.ok &&
+          !nextRes.aborted &&
+          !nextRes.timedOut &&
+          !nextRes.permissionDenied &&
+          !nextRes.text.trim() &&
+          !turnSignal.aborted
+        ) {
+          this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+          nextRes = await runSelectedCli(`${buildFreshCliPrompt()}\n\n${continuePrompt}`, undefined);
+        }
         cliRes = {
           ...nextRes,
+          text:
+            prevRes.text.trim() && nextRes.text.trim()
+              ? `${prevRes.text.trim()}\n\n${nextRes.text.trim()}`
+              : nextRes.text || prevRes.text,
           ttftMs: prevRes.ttftMs ?? nextRes.ttftMs,
           durationMs: prevRes.durationMs + nextRes.durationMs,
           inputTokens: prevRes.inputTokens + nextRes.inputTokens,
@@ -4181,6 +4433,51 @@ export class ChatSopEngine {
           cacheReadTokens: prevRes.cacheReadTokens + nextRes.cacheReadTokens,
           steps: [...prevRes.steps, ...nextRes.steps],
           rawToolCalls: [...(prevRes.rawToolCalls || []), ...(nextRes.rawToolCalls || [])],
+        };
+      }
+
+      // If the in-turn rollover cap was exhausted (`context_rollover` triggered on the final sub-turn),
+      // NEVER dump a raw watermark abort error with zero reply: run one 0-tool wrap-up synthesis call
+      // carrying all accumulated findings so the user always gets a clean, actionable progress report.
+      if (
+        !cliRes.ok &&
+        !cliRes.aborted &&
+        !turnSignal.aborted &&
+        cliRes.timedOut &&
+        cliRes.timeoutReason === "context_rollover"
+      ) {
+        emitStep({
+          id: "mid_turn_rollover_wrapup",
+          kind: "sop",
+          title: isZhUi ? "达到换段上限 · 自动整理汇报" : "Rollover cap reached · wrapping up",
+          detail: isZhUi
+            ? "基于已查明结论直接输出阶段性答复，不再继续工具循环"
+            : "Delivering clean status report from accumulated findings",
+          state: "done",
+        });
+        const wrapUpBaton = buildInTurnRolloverBaton({
+          steps: cliRes.steps,
+          rawToolCalls: cliRes.rawToolCalls,
+          partialText: cliRes.text,
+          isZh: isZhUi,
+          mode: "force_wrapup",
+        });
+        this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+        const prevRes = cliRes;
+        const wrapRes = await runSelectedCli(`${buildFreshCliPrompt()}\n\n${wrapUpBaton}`, undefined, 0);
+        cliRes = {
+          ...wrapRes,
+          text:
+            prevRes.text.trim() && wrapRes.text.trim()
+              ? `${prevRes.text.trim()}\n\n${wrapRes.text.trim()}`
+              : wrapRes.text || prevRes.text,
+          ttftMs: prevRes.ttftMs ?? wrapRes.ttftMs,
+          durationMs: prevRes.durationMs + wrapRes.durationMs,
+          inputTokens: Math.max(prevRes.inputTokens, wrapRes.inputTokens),
+          outputTokens: prevRes.outputTokens + wrapRes.outputTokens,
+          cacheReadTokens: prevRes.cacheReadTokens + wrapRes.cacheReadTokens,
+          steps: [...prevRes.steps, ...wrapRes.steps],
+          rawToolCalls: [...(prevRes.rawToolCalls || []), ...(wrapRes.rawToolCalls || [])],
         };
       }
 
@@ -4301,7 +4598,7 @@ export class ChatSopEngine {
             "【交互确认工具】当需求存在关键分叉需要用户从 2–4 个选项中选择、需要「是/否」执行前确认、或在计划模式下需要分步收集多个确认项时，优先调用 `ask_user_question` 工具，调用后简洁说明即可结束本轮等待用户选择。",
             ...(schedulerEnabled
               ? [
-                  '【定时提醒与后台复查工具】1) 用户明确提出提醒/备忘或定时任务时调用 `tedcub_schedule`（`purpose="user_task"`，纯提醒用 `mode="notify"`，要干活用 `mode="execute"`）；2) 若有预计超过 2 分钟的后台渲染/构建/脚本，可将其放后台运行后调用 `tedcub_schedule(purpose="self_check", mode="execute", kind="once", pid=..., logPath=..., delaySeconds=...)` 给自己设复查闹钟（首检 60–180s 抓早崩并测速，后续按进度外推 ETA×0.65 上限 600s）并立即结束本轮；日常对话无需调用。',
+                  '【定时提醒与后台复查工具】1) 用户明确提出提醒/备忘或定时任务时调用 `tedcub_schedule`（`purpose="user_task"`，纯提醒用 `mode="notify"`，要干活用 `mode="execute"`）；2) 若有预计超过 2 分钟的后台渲染/构建/脚本，必须用 `node "$TEDCUB_DETACH_SCRIPT" --log <日志绝对路径> -- <命令>` 脱离启动（勿用裸 `nohup … &`，会随本轮命令结束被整组回收），拿到 pid/logPath 后调用 `tedcub_schedule(purpose="self_check", mode="execute", kind="once", pid=..., logPath=..., delaySeconds=...)` 给自己设复查闹钟（首检 60–180s 抓早崩并测速，后续按进度外推 ETA×0.65 上限 600s）并立即结束本轮；日常对话无需调用。',
                 ]
               : []),
           ].join("\n")
@@ -4384,6 +4681,8 @@ export class ChatSopEngine {
             profile: resolvedToolProfile,
             enableScheduler: schedulerEnabled,
             iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
+            workspaceHost: this.workspaceHost || undefined,
+            runtimeHost: this.runtimeHost || undefined,
           }),
           messages: toPiHistory(
             context.windowMessages,
@@ -4394,6 +4693,13 @@ export class ChatSopEngine {
         },
         getApiKey: useLive ? () => turnLlmConfig.apiKey : undefined,
         streamFn: useLive ? undefined : createDemoStreamFn(context),
+        // In-turn watermark gate (model-API actuator): fold the oldest tool outputs out of the outgoing
+        // payload once a long tool loop crosses the kernel's emergency line. Transcript stays lossless.
+        transformContext: async (messages) =>
+          foldStaleToolResults(
+            messages as unknown as Array<{ role?: string; toolName?: string; content?: unknown }>,
+            computeEmergencyWatermark(this.kernel.getContextConfig().rolloverSoftTokenLimit),
+          ) as unknown as typeof messages,
         beforeToolCall: async ({ toolCall, args }) => {
           // Pure UI/plan-progress & interactive question tools: zero side effects, always auto-allowed without audit spam.
           if (isPlanToolName(toolCall.name) || isInteractivePromptToolName(toolCall.name)) {
@@ -4434,7 +4740,7 @@ export class ChatSopEngine {
             return { block: true, reason: decision.reason };
           }
           const safeArgs = (args ?? {}) as Record<string, unknown>;
-          const { capability: piCapability, targetPaths: piTargetPaths } =
+          const { capability: piCapability, targetPaths: piTargetPaths, command: piCommand } =
             resolvePiToolCapabilityAndPaths(toolCall.name, safeArgs);
           const authDecision = await this.authManager.authorize(
             {
@@ -4443,6 +4749,7 @@ export class ChatSopEngine {
               toolName: toolCall.name,
               capability: piCapability,
               title: toolCall.name,
+              command: piCommand,
               targetPaths: piTargetPaths,
               detail:
                 args && typeof args === "object"
@@ -4867,7 +5174,7 @@ export class ChatSopEngine {
       } else if (lastAssistant) {
         if (lastAssistant.errorMessage) {
           runError = lastAssistant.errorMessage;
-          assistantText = `⚠️ 模型接口返回错误：${lastAssistant.errorMessage}\n\n（可在左下角「设置 → 运行诊断与耗时监控」查看详情，或切换模型引擎。）`;
+          assistantText = `⚠️ 模型接口返回错误：${lastAssistant.errorMessage}\n\n（可在左下角「设置 → 运行诊断与权限体检」查看详情，或切换模型引擎。）`;
         } else {
           assistantText = lastAssistant.content
             .filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -5702,6 +6009,7 @@ export class ChatSopEngine {
         this.abortOptionsByRoom.delete(roomId);
       }
       this.delegatedDirectRoomByGroupRoom.delete(roomId);
+      this.flushMentionGrant(roomId);
       releaseTurn();
     }
   }
@@ -5772,6 +6080,8 @@ export class ChatSopEngine {
       steerContinuation?: boolean;
       llmOverride?: { mode?: EngineMode; model?: string };
       initialAuthPreset?: PermissionProfilePreset;
+      origin?: "user";
+      userMessageMeta?: Record<string, unknown>;
     };
   }): Promise<SendMessageResult> {
     const { groupRoom, targetPersona, userText, turnSignal, onEvent, options } = params;
@@ -5930,6 +6240,8 @@ export class ChatSopEngine {
           llmOverride: effectiveLlmOverride,
           initialAuthPreset: options?.initialAuthPreset,
           preserveRestoreOnAbort: true,
+          origin: options?.origin,
+          userMessageMeta: options?.userMessageMeta,
         },
       );
 

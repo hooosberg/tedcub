@@ -75,6 +75,85 @@ test("buildRoomActivityStatusMap prioritizes live typing/approval over unread an
   assert.equal(afterAcknowledge.room_b, "awaiting_reply");
 });
 
+test("sortSidebarRooms separates pinned/unpinned zones and sorts both by latest activation time", () => {
+  const pinnedEarlierChattedNow = {
+    id: "pin_a",
+    pinned: true,
+    pinnedAt: "2026-12-10T01:00:00Z",
+    updatedAt: "2026-12-12T10:00:00Z",
+  };
+  const pinnedLaterIdle = {
+    id: "pin_b",
+    pinned: true,
+    pinnedAt: "2026-12-11T09:00:00Z",
+    updatedAt: "2026-12-11T09:00:00Z",
+  };
+  const pinnedTypingNow = {
+    id: "pin_c",
+    pinned: true,
+    pinnedAt: "2026-12-09T01:00:00Z",
+    updatedAt: "2026-12-09T01:00:00Z",
+  };
+  const unpinnedNewer = {
+    id: "unpin_a",
+    pinned: false,
+    updatedAt: "2026-12-12T12:00:00Z",
+  };
+  const unpinnedOlderTyping = {
+    id: "unpin_b",
+    pinned: false,
+    updatedAt: "2026-12-12T08:00:00Z",
+  };
+
+  const sorted = sortSidebarRooms(
+    [pinnedLaterIdle, unpinnedNewer, pinnedEarlierChattedNow, unpinnedOlderTyping, pinnedTypingNow],
+    {
+      roomStatusMap: {
+        pin_c: "typing",
+        unpin_b: "typing",
+      },
+      activeStartedAtByRoom: {
+        pin_c: Date.parse("2026-12-12T11:00:00Z"),
+        // Background task started at 08:00, while unpin_a chatted more recently at 12:00
+        unpin_b: Date.parse("2026-12-12T08:00:00Z"),
+      },
+    },
+  );
+
+  assert.deepEqual(
+    sorted.map((r) => r.id),
+    ["pin_c", "pin_a", "pin_b", "unpin_a", "unpin_b"],
+  );
+});
+
+test("sortSidebarRooms keeps newly pinned old room at top until another pinned room activates", () => {
+  const newlyPinned = {
+    id: "pin_new",
+    pinned: true,
+    pinnedAt: "2026-12-12T10:00:00Z",
+    updatedAt: "2026-12-01T00:00:00Z",
+  };
+  const olderPinned = {
+    id: "pin_old",
+    pinned: true,
+    pinnedAt: "2026-12-10T00:00:00Z",
+    updatedAt: "2026-12-12T09:00:00Z",
+  };
+
+  assert.deepEqual(
+    sortSidebarRooms([olderPinned, newlyPinned]).map((r) => r.id),
+    ["pin_new", "pin_old"],
+  );
+
+  // Once olderPinned starts typing / gets a reply after 10:00, it moves above newlyPinned
+  assert.deepEqual(
+    sortSidebarRooms([olderPinned, newlyPinned], {
+      activeStartedAtByRoom: { pin_old: Date.parse("2026-12-12T10:05:00Z") },
+    }).map((r) => r.id),
+    ["pin_old", "pin_new"],
+  );
+});
+
 test("sortSidebarRooms and selectCollapsedPinnedRooms preserve awaiting_reply priority", () => {
   const rooms = [
     { id: "r1", pinned: true, pinnedAt: "2026-12-11T01:00:00Z", updatedAt: "2026-12-11T01:00:00Z" },
@@ -91,16 +170,34 @@ test("sortSidebarRooms and selectCollapsedPinnedRooms preserve awaiting_reply pr
     ["r1", "r2"],
   );
 
-  const sorted = sortSidebarRooms(
+  const sortedFreshTyping = sortSidebarRooms(
     [
       { id: "idle_newer", updatedAt: "2026-12-11T05:00:00Z" },
       { id: "typing_older", updatedAt: "2026-12-11T01:00:00Z" },
     ],
-    { roomStatusMap: { typing_older: "typing" } },
+    {
+      roomStatusMap: { typing_older: "typing" },
+      activeStartedAtByRoom: { typing_older: Date.parse("2026-12-11T06:00:00Z") },
+    },
   );
   assert.deepEqual(
-    sorted.map((r) => r.id),
+    sortedFreshTyping.map((r) => r.id),
     ["typing_older", "idle_newer"],
+  );
+
+  const sortedStaleTyping = sortSidebarRooms(
+    [
+      { id: "idle_newer", updatedAt: "2026-12-11T05:00:00Z" },
+      { id: "typing_older", updatedAt: "2026-12-11T01:00:00Z" },
+    ],
+    {
+      roomStatusMap: { typing_older: "typing" },
+      activeStartedAtByRoom: { typing_older: Date.parse("2026-12-11T01:00:00Z") },
+    },
+  );
+  assert.deepEqual(
+    sortedStaleTyping.map((r) => r.id),
+    ["idle_newer", "typing_older"],
   );
 });
 

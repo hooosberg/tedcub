@@ -14,15 +14,14 @@ import {
   Loader2,
   RefreshCw,
   ScrollText,
-  Sparkles,
 } from "lucide-react";
 import { api, type HealthInfo } from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bridge";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.20";
-const APP_FALLBACK_BUILD = "022";
+const APP_FALLBACK_VERSION = "0.1.21";
+const APP_FALLBACK_BUILD = "029";
 
 const CONTRIBUTORS = [
   {
@@ -87,12 +86,10 @@ export function AboutSettingsPanel({
   health,
   updateState: externalUpdateState,
   onUpdateStateChange,
-  onOpenAiSetup,
 }: {
   health: HealthInfo | null;
   updateState?: AppUpdateState | null;
   onUpdateStateChange?: (next: AppUpdateState | null) => void;
-  onOpenAiSetup?: () => void;
 }) {
   const { language, t } = useAppPreferences();
   const isEn = language === "en";
@@ -383,31 +380,6 @@ export function AboutSettingsPanel({
           {t("about.tagline")}
         </p>
       </section>
-
-      {/* Compact Quick Start Shortcut Row */}
-      {onOpenAiSetup && (
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200/80 bg-white px-4 py-3.5">
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
-              <Sparkles className="h-4 w-4 text-slate-700" />
-              <span>{isEn ? "Quick Model & Auto Setup" : "快速上手与自动体检"}</span>
-            </div>
-            <p className="mt-0.5 text-[11.5px] text-slate-500">
-              {isEn
-                ? "Auto-detect local AI CLIs and free fallback models."
-                : "自动识别本机 AI CLI 并配置免费保底通道。"}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenAiSetup}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-1.5 text-[11.5px] font-medium text-white transition hover:bg-slate-800"
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            <span>{isEn ? "Open Model & Auto Setup" : "打开模型与自动体检"}</span>
-          </button>
-        </section>
-      )}
 
       {/* Contributors */}
       <section className="overflow-hidden rounded-2xl border border-slate-200/80 bg-white">

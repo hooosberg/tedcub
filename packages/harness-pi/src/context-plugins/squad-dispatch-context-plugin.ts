@@ -1,4 +1,5 @@
 import type { Persona, RoomSquadState, SquadTaskNodeStatus } from "@chat-sop/sop-kernel";
+import { isManagerPersona, tierOfRoom } from "../room-access.js";
 import type { TurnContextContribution, TurnContextPlugin, TurnContextPluginInput } from "./types.js";
 
 export const SQUAD_DELEGATE_MARKER = "<!-- tedcub:squad-delegate -->";
@@ -140,6 +141,14 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
       return null;
     }
 
+    // Only Supervisors (sudo) may initiate group creation or squad task pipelines.
+    const actorIsManager =
+      (room.kind === "direct" && !room.deletedAt && tierOfRoom(room) === "sudo") ||
+      isManagerPersona(kernel, activePersona.id);
+    if (!actorIsManager) {
+      return null;
+    }
+
     const effectiveGroup =
       room.kind === "group"
         ? room
@@ -194,6 +203,11 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
           (p) => p.id !== activePersona.id && !p.id.startsWith("persona_host_"),
         )
       : [];
+    const otherManagers = inGroup
+      ? otherGroupMembers.filter((p) => isManagerPersona(kernel, p.id))
+      : [];
+    const hasOtherManagers = otherManagers.length > 0;
+    const otherManagerNames = otherManagers.map((p) => p.name).join(input.locale === "en" ? ", " : "、");
 
     if (!isZh) {
       const rosterText =
@@ -210,6 +224,10 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
           ? `Lead (you): ${activePersona.name} (coordinate & summarize only — NEVER put yourself in \`delegates\`). Existing teammates: ${rosterText}. Reuse existing teammates by exact name; add new roles only if genuinely missing.`
           : `Lead (you): ${activePersona.name} (main-line coordinator — NEVER put yourself in \`angles\` or \`delegates\`). Existing teammates in this manual group: ${rosterText}. ALWAYS reuse existing teammates by exact name without inventing duplicate roles.`
         : "You decide whether this task genuinely needs a multi-role workflow with 2-4 distinct specialists (name format: `Name · Role`, e.g. `Alex Chen · Frontend Engineer`). If a solo reply is enough and the user did not ask for a workflow, just answer normally without a code block.";
+
+      const peerManagerRule = hasOtherManagers
+        ? `PEER-MANAGER RULE: Fellow manager(s) (${otherManagerNames}) are equal peers in this group — NEVER put another manager into \`delegates\` as a subordinate task node. Use \`tedcub-review\` for parallel peer input or let the user @ them directly; only employees/specialists may go into \`delegates\`.`
+        : "";
 
       const mergeRules = isActiveSquadGroup
         ? [
@@ -238,7 +256,9 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
               "}",
               "```",
               "Only include relevant teammates in `angles` (omit unrelated ones to save tokens). After they reply in parallel, the system automatically returns to YOU to deliver the consolidated report.",
-              "3. **Task Pipeline (`tedcub-squad`, opens Task Map)**: Use this ONLY when the user wants teammates to actually execute deliverables/edits/workflows. Reuse existing teammates by exact name (never clone duplicates), optionally declare `\"dependsOn\": [\"Upstream Name\"]` for wave parallelism, and set `\"autoExecute\": true` when the user clearly wants execution to start right away.",
+              hasOtherManagers
+                ? "3. **Task Pipeline (`tedcub-squad`, opens Task Map)**: Use this ONLY when the user explicitly wants non-manager employees/specialists to execute deliverables. NEVER put fellow managers into `delegates`, and leave `autoExecute` false so the user confirms first."
+                : "3. **Task Pipeline (`tedcub-squad`, opens Task Map)**: Use this ONLY when the user wants teammates to actually execute deliverables/edits/workflows. Reuse existing teammates by exact name (never clone duplicates), optionally declare `\"dependsOn\": [\"Upstream Name\"]` for wave parallelism, and set `\"autoExecute\": true` when the user clearly wants execution to start right away.",
             ]
           : [];
 
@@ -252,6 +272,7 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
           : "As the user's main-line partner, you judge whether to reply solo, run a lightweight focused discussion (`tedcub-review`), or launch a structured Task Map workflow (`tedcub-squad`).",
         "CRITICAL RULE: NEVER call internal runtime tools like `define_subagent`, `invoke_subagent`, `swarm`, or `run_workflow` for team collaboration. In Tedcub, team members live as visible chat participants and are dispatched EXCLUSIVELY via ```tedcub-review or ```tedcub-squad blocks.",
         existingMembersHint,
+        ...(peerManagerRule ? [peerManagerRule] : []),
         ...mergeRules,
         ...reviewChoiceSection,
         "",
@@ -262,7 +283,7 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
         "{",
         ...(isActiveSquadGroup
           ? ['  "mode": "merge",', '  "autoExecute": false,']
-          : inGroup
+          : inGroup && !hasOtherManagers
             ? ['  "autoExecute": true,']
             : []),
         '  "projectTitle": "Short project title",',
@@ -319,6 +340,10 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
         : `当前主控（你自己）：${activePersona.name}（用户的单线主控，负责统筹与最后汇总汇报，绝不要把自己放进 \`angles\` 或 \`delegates\`）。本群现有其他成员：${rosterText}。请**直接复用现有成员的精确原名**，不要另捏同岗位新人。`
       : "你可自主判断当前任务是否真正需要拉起多角色工作流（2～4 位职责不重叠的成员，命名如「林书瑶 · 文案策划」）；如果用户没要求建工作流且你一个人就能直接搞定，就正常回复，不必强行附派单卡。";
 
+    const peerManagerRule = hasOtherManagers
+      ? `平级主管协作红线：同群的另一位主管（${otherManagerNames}）与你是平等会商关系，**严禁**将其他主管放进 \`delegates\` 当作下属流水线节点派单。需要大家分别发表意见请用 \`tedcub-review\`，或由老板直接 @ 对方；\`delegates\` 只能包含普通员工或临时专员。`
+      : "";
+
     const mergeRules = isActiveSquadGroup
       ? [
           "增量需求合并与任务脑图重排铁律（本群已有分工结构）：",
@@ -346,7 +371,9 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
             "}",
             "```",
             "注意：只把与本议题真正相关的成员列入 `angles`（无关成员不点名以省 Token）。大家按各自焦点并行发表完看法后，系统会**自动回到你（主控）这里统一向用户汇总汇报**。",
-            "3. **任务性 / 流程工作分配（`tedcub-squad`，自动拉起任务脑图）**：仅当需要成员真正分头落地干活、产出修改/文件/结果并跟踪进度时，输出 ```tedcub-squad JSON 块。手拉群里已有现成搭档时，**必须直接复用现有成员原名、绝不捏新人**；若部分成员可并行、下游需等待上游，可用 `\"dependsOn\": [\"前置成员原名\"]` 声明波次；若用户明确要开始推进或 `@所有人` 派活，直接设 `\"autoExecute\": true` 立即开跑。",
+            hasOtherManagers
+              ? "3. **任务性 / 流程工作分配（`tedcub-squad`，任务脑图）**：仅当需要普通员工或新建临时专员分头落地干活时才使用；**严禁将同群其他主管列入 `delegates`**，且保持 `\"autoExecute\": false` 等待老板点击确认卡后再启动。"
+              : "3. **任务性 / 流程工作分配（`tedcub-squad`，自动拉起任务脑图）**：仅当需要成员真正分头落地干活、产出修改/文件/结果并跟踪进度时，输出 ```tedcub-squad JSON 块。手拉群里已有现成搭档时，**必须直接复用现有成员原名、绝不捏新人**；若部分成员可并行、下游需等待上游，可用 `\"dependsOn\": [\"前置成员原名\"]` 声明波次；若用户明确要开始推进或 `@所有人` 派活，直接设 `\"autoExecute\": true` 立即开跑。",
           ]
         : [];
 
@@ -360,6 +387,7 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
         : "作为用户在群里的单线主控，你自行判断本轮是直接回答、发起轻量聚焦讨论（`tedcub-review`），还是直接复用现有成员拉起任务脑图工作流（`tedcub-squad`）。",
       "重要硬规：严禁调用底层 `define_subagent`、`invoke_subagent`、`swarm` 或 `run_workflow` 工具去私下开隐藏子代理。在 Tedcub 中，所有分工讨论或派单都必须通过末尾输出 ```tedcub-review 或 ```tedcub-squad 代码块交由可见群聊界面执行。",
       existingMembersHint,
+      ...(peerManagerRule ? [peerManagerRule] : []),
       ...mergeRules,
       ...reviewChoiceSection,
       "",
@@ -370,7 +398,7 @@ export const squadDispatchContextPlugin: TurnContextPlugin = {
       "{",
       ...(isActiveSquadGroup
         ? ['  "mode": "merge",', '  "autoExecute": false,']
-        : inGroup
+        : inGroup && !hasOtherManagers
           ? ['  "autoExecute": true,']
           : []),
       '  "projectTitle": "简短项目/群名称",',

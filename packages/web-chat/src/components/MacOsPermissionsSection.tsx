@@ -156,11 +156,7 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
       <div className="flex items-center justify-between gap-2">
         <h3 className="flex items-center gap-1.5 font-semibold text-slate-800">
           <Lock className="h-3.5 w-3.5 text-slate-500" />
-          <span>
-            {isZh
-              ? "macOS 系统级权限体检（桌面壳 TCC）"
-              : "macOS System Permissions (Native Shell)"}
-          </span>
+          <span>{isZh ? "macOS 系统权限" : "macOS Permissions"}</span>
         </h3>
         <div className="flex items-center gap-1.5">
           {shellInfo?.isNativeDesktop && (
@@ -196,11 +192,7 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
           <div className="space-y-2.5">
             <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
               <span>
-                {isZh ? "原生 macOS 桌面壳（Bundle: " : "Native macOS Shell (Bundle: "}
-                <code className="font-mono text-slate-700">
-                  {shellInfo.bundleId || "com.hooosberg.tedcub"}
-                </code>
-                {isZh ? "）" : ")"}
+                {isZh ? "原生 macOS 桌面壳" : "Native macOS Shell"}
               </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 {!shellInfo.isInApplications && (
@@ -276,25 +268,9 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
                     className="h-5 w-5 rounded-[5px] border border-slate-300/70"
                   />
                   <span>
-                    {isZh
-                      ? "原生拖拽图标授权（无需去访达翻找）"
-                      : "Native Drag-to-Authorize Assistant"}
+                    {isZh ? "快捷授权助手" : "Quick Authorization"}
                   </span>
                 </div>
-                <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600">
-                  {isZh ? (
-                    <>
-                      苹果禁止应用自动写入「完全磁盘访问权限」列表。点击下方按钮会弹出置顶浮窗并自动打开系统设置——
-                      <strong>按住浮窗里的图标直接拖进列表并打开开关</strong>即可。
-                    </>
-                  ) : (
-                    <>
-                      macOS requires manual Full Disk Access approval. Click below to open a
-                      floating icon next to System Settings, then drag it into the list and toggle
-                      it on.
-                    </>
-                  )}
-                </p>
                 <div className="mt-2.5 flex flex-wrap gap-2">
                   <button
                     type="button"
@@ -303,9 +279,7 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
                   >
                     <GripVertical className="h-3.5 w-3.5" />
                     <span>
-                      {isZh
-                        ? "打开拖拽授权浮窗（完全磁盘访问）"
-                        : "Open Drag Assistant (Full Disk Access)"}
+                      {isZh ? "拖拽授权完全磁盘访问" : "Drag to Grant Full Disk Access"}
                     </span>
                   </button>
                   <button
@@ -318,11 +292,11 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
                     <span>
                       {requestingOsPerm
                         ? isZh
-                          ? "正在唤起系统弹窗…"
-                          : "Prompting macOS…"
+                          ? "正在唤起…"
+                          : "Prompting…"
                         : isZh
-                          ? "唤起常用目录授权弹窗"
-                          : "Prompt Standard Folders"}
+                          ? "唤起目录授权弹窗"
+                          : "Prompt Folders"}
                     </span>
                   </button>
                 </div>
@@ -330,18 +304,10 @@ export function MacOsPermissionsSection({ active = true }: { active?: boolean })
             )}
           </div>
         ) : (
-          <div className="text-[11px] leading-relaxed text-slate-600">
-            {isZh ? (
-              <>
-                当前在普通浏览器中运行，浏览器无法直接探测 macOS TCC 系统权限。打开原生{" "}
-                <strong>Tedcub.app</strong> 桌面窗口即可在此查看与一键授权。
-              </>
-            ) : (
-              <>
-                Running in a standard web browser. Launch the native <strong>Tedcub.app</strong>{" "}
-                desktop window to inspect and grant macOS TCC permissions.
-              </>
-            )}
+          <div className="text-[11px] text-slate-500">
+            {isZh
+              ? "需在原生 Tedcub.app 桌面窗口中检测与授权"
+              : "Available in native Tedcub.app desktop window"}
           </div>
         )}
       </div>

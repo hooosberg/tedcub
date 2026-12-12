@@ -198,7 +198,7 @@ export function createDemoStreamFn(workingContext: WorkingContext): StreamFn {
         const call = {
           type: "toolCall" as const,
           id: `call_search_${Date.now()}`,
-          name: "search_chat_history",
+          name: "tedcub_search_chat_history",
           arguments: { query: query || "SOP", limit: 6 },
         };
         msg.content = [call];

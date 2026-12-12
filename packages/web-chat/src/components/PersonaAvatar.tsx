@@ -2,6 +2,7 @@ import React, { useMemo } from "react";
 import { createAvatar } from "@dicebear/core";
 import * as pixelArt from "@dicebear/pixel-art";
 import { Shuffle } from "lucide-react";
+import { MANAGER_RING_COLOR, useIsManagerName } from "../utils/manager-registry";
 import {
   buildPixelAvatarUri,
   createRandomPixelAvatar,
@@ -106,13 +107,19 @@ export function PersonaAvatar({
   unknown = false,
   className = "h-9 w-9 rounded-xl",
   emojiClassName = "text-lg",
+  hideManagerRing = false,
 }: {
   avatar?: string;
   name?: string;
   unknown?: boolean;
   className?: string;
   emojiClassName?: string;
+  /** Tiny mosaic tiles (group grid) skip the red 主管 ring. */
+  hideManagerRing?: boolean;
 }) {
+  const isManager = useIsManagerName(hideManagerRing ? undefined : name);
+  // 主管 = red ring (inline box-shadow wins over any caller-supplied ring-* utility, drawn outside overflow-hidden).
+  const managerStyle = isManager ? { boxShadow: `0 0 0 2px ${MANAGER_RING_COLOR}` } : undefined;
   const isMystery = unknown || !avatar || avatar.trim() === UNKNOWN_PERSONA_AVATAR;
   const pixelDataUri = useMemo(() => {
     if (isMystery || !avatar || !isPixelAvatar(avatar)) return null;
@@ -122,6 +129,8 @@ export function PersonaAvatar({
   if (isMystery) {
     return (
       <div
+        title={isManager ? "主管" : undefined}
+        style={managerStyle}
         className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
       >
         <MysteryPixelSvg />
@@ -132,6 +141,8 @@ export function PersonaAvatar({
   if (pixelDataUri) {
     return (
       <div
+        title={isManager ? "主管" : undefined}
+        style={managerStyle}
         className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
       >
         <img
@@ -148,6 +159,8 @@ export function PersonaAvatar({
   // Backward compatibility for legacy Emoji avatars & group icons
   return (
     <div
+      title={isManager ? "主管" : undefined}
+      style={managerStyle}
       className={`relative flex shrink-0 items-center justify-center overflow-hidden bg-slate-100 ring-1 ring-slate-200/70 ${className}`}
     >
       <span className={`leading-none select-none ${emojiClassName}`}>{avatar}</span>
@@ -183,6 +196,7 @@ export function GroupAvatarGrid({
           unknown={p.profileInitialized === false}
           className="h-full w-full rounded-[3px] ring-0"
           emojiClassName="text-[10px]"
+          hideManagerRing
         />
       ))}
     </div>

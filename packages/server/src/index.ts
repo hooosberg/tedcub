@@ -38,6 +38,7 @@ import {
   createInflightTurnHooks,
   reconcileInterruptedTurns,
 } from "./inflight-recovery.js";
+import { createWorkspaceHost } from "./workspace-host.js";
 import { SchedulerRunner } from "./scheduler-runner.js";
 import { SleepGuard } from "./sleep-guard.js";
 import { SquadPipelineRunner } from "./squad-runner.js";
@@ -51,8 +52,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.20";
-  let build = "022";
+  let version = "0.1.21";
+  let build = "029";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -117,6 +118,12 @@ const serverStartedAtMs = Date.now();
 const serverBootCodeMtimeMs = computeBackendCodeMtimeMs(prototypeRoot);
 
 const appVersionMeta = readAppVersionMeta();
+// Zero-path-leak handle for agents: `node "$TEDCUB_DETACH_SCRIPT" --log <file> -- <cmd>` launches long jobs
+// in their own session so they survive the agy daemon's process-group cleanup (macOS has no `setsid`).
+if (!process.env.TEDCUB_DETACH_SCRIPT) {
+  const detachScript = path.join(prototypeRoot, "scripts", "detach.mjs");
+  if (fs.existsSync(detachScript)) process.env.TEDCUB_DETACH_SCRIPT = detachScript;
+}
 const defaultDataDir = process.env.TEDCUB_DATA_DIR?.trim()
   ? path.resolve(process.env.TEDCUB_DATA_DIR.trim())
   : path.resolve(prototypeRoot, "../data");
@@ -270,15 +277,29 @@ const activeTurnHub = new ActiveTurnHub(createInflightTurnHooks(kernel));
 const squadRunner = new SquadPipelineRunner({ kernel, engine, activeTurnHub });
 reconcileInterruptedTurns(kernel);
 const schedulerRunner = new SchedulerRunner({ kernel, engine, activeTurnHub });
-const roomUpdateListeners = new Set<(room: VirtualRoom) => void>();
-function emitRoomUpdated(room: VirtualRoom): void {
-  for (const fn of Array.from(roomUpdateListeners)) {
+function emitListenerSet<T>(listeners: Set<(payload: T) => void>, payload: T): void {
+  for (const fn of Array.from(listeners)) {
     try {
-      fn(room);
+      fn(payload);
     } catch {
-      roomUpdateListeners.delete(fn);
+      listeners.delete(fn);
     }
   }
+}
+
+const roomUpdateListeners = new Set<(room: VirtualRoom) => void>();
+function emitRoomUpdated(room: VirtualRoom): void {
+  emitListenerSet(roomUpdateListeners, room);
+}
+
+const roomDeleteListeners = new Set<(roomId: string) => void>();
+function emitRoomDeleted(roomId: string): void {
+  emitListenerSet(roomDeleteListeners, roomId);
+}
+
+const roomMessagesUpdateListeners = new Set<(ev: { roomId: string; room?: VirtualRoom }) => void>();
+function emitRoomMessagesUpdated(roomId: string, room?: VirtualRoom): void {
+  emitListenerSet(roomMessagesUpdateListeners, { roomId, room });
 }
 
 const sleepGuard = new SleepGuard({
@@ -326,6 +347,8 @@ app.use(
         : undefined,
   }),
 );
+
+let workspaceHost: ReturnType<typeof createWorkspaceHost> | null = null;
 
 /**
  * Immediately terminates all background execution (turn controller, pending approvals,
@@ -491,6 +514,8 @@ function streamAttachedRunResponse(
     let unsubScheduleTriggered: (() => void) | null = null;
     let unsubPluginOpenPane: (() => void) | null = null;
     let unsubRoomUpdated: (() => void) | null = null;
+    let unsubRoomDeleted: (() => void) | null = null;
+    let unsubRoomMessagesUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -504,6 +529,10 @@ function streamAttachedRunResponse(
       unsubPluginOpenPane = null;
       unsubRoomUpdated?.();
       unsubRoomUpdated = null;
+      unsubRoomDeleted?.();
+      unsubRoomDeleted = null;
+      unsubRoomMessagesUpdated?.();
+      unsubRoomMessagesUpdated = null;
       resolveDone();
     };
 
@@ -928,6 +957,7 @@ app.post("/api/personas/:id/unfollow", (c) => {
       force: true,
       clearSessionGrants: true,
     });
+    emitRoomDeleted(rid);
   }
   reconcileAllWithWhitelist("persona_unfollowed");
   return c.json(res);
@@ -1510,6 +1540,7 @@ app.post("/api/archive/rooms/:id/restore", (c) => {
   const roomId = c.req.param("id");
   const res = kernel.restoreRoom(roomId);
   if (!res.room) return c.json({ error: "Deleted room not found" }, 404);
+  emitRoomUpdated(res.room);
   const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
   return c.json({
     ...res,
@@ -1590,7 +1621,11 @@ app.post("/api/archive/clear-all-chats", (c) => {
       clearSessionGrants: true,
     });
     const res = kernel.clearRoomChat(room.id);
-    if (res.cleared) clearedCount += 1;
+    if (res.cleared) {
+      clearedCount += 1;
+      if (res.room) emitRoomUpdated(res.room);
+      else emitRoomDeleted(room.id);
+    }
   }
 
   // 2. Clear remaining active direct chats (preserves saved Contacts & moves history to Trash)
@@ -1601,7 +1636,11 @@ app.post("/api/archive/clear-all-chats", (c) => {
       clearSessionGrants: true,
     });
     const res = kernel.clearRoomChat(room.id);
-    if (res.cleared) clearedCount += 1;
+    if (res.cleared) {
+      clearedCount += 1;
+      if (res.room) emitRoomUpdated(res.room);
+      else emitRoomDeleted(room.id);
+    }
   }
 
   const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
@@ -1671,6 +1710,7 @@ app.post("/api/rooms", async (c) => {
       updatedAt: new Date().toISOString(),
     },
   });
+  emitRoomUpdated(room);
   return c.json({ room }, 201);
 });
 
@@ -1690,6 +1730,7 @@ app.post("/api/groups", async (c) => {
         updatedAt: new Date().toISOString(),
       },
     });
+    emitRoomUpdated(room);
     return c.json({ room, rooms: kernel.listRooms() }, 201);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -1724,6 +1765,8 @@ app.get("/api/rooms/turn-events", (c) => {
     let unsubScheduleTriggered: (() => void) | null = null;
     let unsubPluginOpenPane: (() => void) | null = null;
     let unsubRoomUpdated: (() => void) | null = null;
+    let unsubRoomDeleted: (() => void) | null = null;
+    let unsubRoomMessagesUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -1737,6 +1780,10 @@ app.get("/api/rooms/turn-events", (c) => {
       unsubPluginOpenPane = null;
       unsubRoomUpdated?.();
       unsubRoomUpdated = null;
+      unsubRoomDeleted?.();
+      unsubRoomDeleted = null;
+      unsubRoomMessagesUpdated?.();
+      unsubRoomMessagesUpdated = null;
       resolveDone();
     };
 
@@ -1823,6 +1870,30 @@ app.get("/api/rooms/turn-events", (c) => {
         unsubRoomUpdated = () => {
           roomUpdateListeners.delete(onRoomUpdated);
         };
+        const onRoomDeleted = (roomId: string) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "room_deleted",
+              data: JSON.stringify({ type: "room_deleted", roomId }),
+            }),
+          );
+        };
+        roomDeleteListeners.add(onRoomDeleted);
+        unsubRoomDeleted = () => {
+          roomDeleteListeners.delete(onRoomDeleted);
+        };
+        const onRoomMessagesUpdated = (ev: { roomId: string; room?: VirtualRoom }) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "room_messages_updated",
+              data: JSON.stringify({ type: "room_messages_updated", roomId: ev.roomId, room: ev.room }),
+            }),
+          );
+        };
+        roomMessagesUpdateListeners.add(onRoomMessagesUpdated);
+        unsubRoomMessagesUpdated = () => {
+          roomMessagesUpdateListeners.delete(onRoomMessagesUpdated);
+        };
         await donePromise;
       }
     } finally {
@@ -1837,6 +1908,10 @@ app.get("/api/rooms/turn-events", (c) => {
       unsubPluginOpenPane = null;
       unsubRoomUpdated?.();
       unsubRoomUpdated = null;
+      unsubRoomDeleted?.();
+      unsubRoomDeleted = null;
+      unsubRoomMessagesUpdated?.();
+      unsubRoomMessagesUpdated = null;
       if (reqSignal) {
         reqSignal.removeEventListener("abort", closeSubscriber);
       }
@@ -1870,6 +1945,8 @@ app.get("/api/squads/events", (c) => {
     let unsubScheduleTriggered: (() => void) | null = null;
     let unsubPluginOpenPane: (() => void) | null = null;
     let unsubRoomUpdated: (() => void) | null = null;
+    let unsubRoomDeleted: (() => void) | null = null;
+    let unsubRoomMessagesUpdated: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -1883,6 +1960,10 @@ app.get("/api/squads/events", (c) => {
       unsubPluginOpenPane = null;
       unsubRoomUpdated?.();
       unsubRoomUpdated = null;
+      unsubRoomDeleted?.();
+      unsubRoomDeleted = null;
+      unsubRoomMessagesUpdated?.();
+      unsubRoomMessagesUpdated = null;
       resolveDone();
     };
 
@@ -2074,6 +2155,7 @@ app.patch("/api/rooms/:id", async (c) => {
         ? { cancelPendingResetRoomIds: [roomId] }
         : undefined,
     );
+    emitRoomUpdated(room);
     return c.json({ room, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
@@ -2090,6 +2172,8 @@ app.post("/api/rooms/:id/clear-chat", (c) => {
     force: true,
     clearSessionGrants: true,
   });
+  if (res.room) emitRoomUpdated(res.room);
+  else emitRoomDeleted(roomId);
   return c.json(res);
 });
 
@@ -2103,6 +2187,7 @@ app.delete("/api/rooms/:id", (c) => {
     force: true,
     clearSessionGrants: true,
   });
+  emitRoomDeleted(roomId);
   return c.json(res);
 });
 
@@ -2114,6 +2199,11 @@ app.post("/api/groups/:id/dissolve", (c) => {
       force: true,
       clearSessionGrants: true,
     });
+    emitRoomDeleted(groupId);
+    for (const rid of res.releasedRoomIds || []) {
+      const released = res.rooms.find((r) => r.id === rid);
+      if (released) emitRoomUpdated(released);
+    }
     return c.json({ ...res, personas: kernel.listPersonas() });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -2241,6 +2331,7 @@ app.post("/api/rooms/:id/members", async (c) => {
   if (!personaId) return c.json({ error: "personaId is required" }, 400);
   try {
     const res = kernel.addOrMergePersonaIntoRoom(roomId, personaId);
+    emitRoomUpdated(res.room);
     return c.json({
       ...res,
       rooms: kernel.listRooms(),
@@ -2255,6 +2346,7 @@ app.delete("/api/rooms/:id/members/:personaId", (c) => {
   const personaId = c.req.param("personaId");
   try {
     const room = kernel.removePersonaFromGroup(roomId, personaId);
+    emitRoomUpdated(room);
     return c.json({ room, rooms: kernel.listRooms() });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -2483,6 +2575,7 @@ app.post("/api/rooms/:id/messages", async (c) => {
       autoHostIfUnspecified,
       locale,
       skipPersistUserMessage,
+      origin: "user",
     });
     return c.json(result);
   } catch (err) {
@@ -2560,6 +2653,7 @@ app.post("/api/rooms/:id/messages/stream", async (c) => {
           disabledContextPlugins,
           skipPersistUserMessage,
           steerContinuation,
+          origin: "user",
           signal: run.abortController.signal,
         })
         .catch((err) => {
@@ -3000,6 +3094,74 @@ app.post("/api/hot-context/pin", async (c) => {
   return c.json({ project, hotContext: kernel.getHotContext() }, 201);
 });
 
+workspaceHost = createWorkspaceHost({
+  kernel,
+  engine,
+  activeTurnHub,
+  terminateRoomBackgroundWork,
+  emitRoomUpdated,
+  emitRoomDeleted,
+  emitRoomMessagesUpdated,
+});
+engine.setWorkspaceHost(workspaceHost);
+
+// ==================== Self-iteration safe core restart ====================
+// An AI editing Tedcub's own backend must never kill/relaunch the app from inside its own turn.
+// Instead it asks for a deferred restart: pre-build first (refuse on errors → never brick the app),
+// then exit with code 75 once every room has been idle for 3s; the native shell respawns the core.
+const CORE_RESTART_EXIT_CODE = 75;
+const coreShellSupervised = process.env.TEDCUB_SHELL_SUPERVISED === "1";
+let coreRestartTimer: NodeJS.Timeout | null = null;
+
+function runServerPrebuild(): Promise<{ ok: boolean; output: string }> {
+  const script = path.join(prototypeRoot, "scripts", "build-server.mjs");
+  if (prototypeRoot.includes(".app/Contents/") || !fs.existsSync(script)) {
+    return Promise.resolve({ ok: true, output: "embedded core: prebuild skipped" });
+  }
+  return new Promise((resolve) => {
+    execFile(
+      process.execPath,
+      [script],
+      { cwd: prototypeRoot, timeout: 180_000, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        resolve({ ok: !err, output: `${stdout || ""}\n${stderr || ""}`.trim() });
+      },
+    );
+  });
+}
+
+const runtimeHost = coreShellSupervised
+  ? {
+      async requestRestartWhenIdle(requestedByRoomId?: string) {
+        if (coreRestartTimer) {
+          return { ok: true, text: "核心重启已在排队：本轮结束、全部房间空闲后自动生效。请直接给出本轮总结并结束，不要等待或轮询。" };
+        }
+        const build = await runServerPrebuild();
+        if (!build.ok) {
+          return {
+            ok: false,
+            text: `预构建失败，已取消重启（当前核心照常运行，未受影响）。请先修复以下错误再调用：\n${build.output.slice(-1500)}`,
+          };
+        }
+        let idleStreak = 0;
+        coreRestartTimer = setInterval(() => {
+          const busy = activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount();
+          idleStreak = busy === 0 ? idleStreak + 1 : 0;
+          if (idleStreak >= 3) {
+            if (coreRestartTimer) clearInterval(coreRestartTimer);
+            console.log(`[SelfRestart] all rooms idle; restarting core (requested by ${requestedByRoomId || "unknown"})`);
+            handleGracefulShutdown("self_restart", CORE_RESTART_EXIT_CODE);
+          }
+        }, 1_000);
+        return {
+          ok: true,
+          text: "预构建通过，已排队重启：本轮结束且全部房间空闲 3 秒后，核心自动重启（约 5 秒，界面会自动刷新），新代码随即生效。请现在直接给出本轮总结并结束，不要等待、轮询或自行重启。",
+        };
+      },
+    }
+  : null;
+engine.setRuntimeHost(runtimeHost);
+
 // Streamable HTTP MCP endpoint for local `agy acp` / external agents (Bearer-token gated, localhost only)
 app.post("/api/mcp", async (c) => {
   const authHeader = c.req.header("Authorization") || "";
@@ -3018,6 +3180,8 @@ app.post("/api/mcp", async (c) => {
     defaultRoomId,
     defaultPersonaId,
     iosSimulatorPlugin,
+    workspaceHost,
+    runtimeHost,
   });
   if (res.status === 202 || !res.body) {
     return c.body(null, 202);
@@ -3831,7 +3995,7 @@ if ("timeout" in httpServer) {
 }
 
 let shutdownStarted = false;
-function handleGracefulShutdown(signal: string): void {
+function handleGracefulShutdown(signal: string, exitCode = 0): void {
   if (shutdownStarted) return;
   shutdownStarted = true;
   stopPeriodicWhitelistReaper();
@@ -3858,7 +4022,7 @@ function handleGracefulShutdown(signal: string): void {
   } catch {
     // ignore
   }
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 process.once("SIGINT", () => handleGracefulShutdown("SIGINT"));

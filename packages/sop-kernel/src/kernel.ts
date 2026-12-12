@@ -1534,6 +1534,12 @@ export class SopKernel {
    *   and only assigns `parentGroupId` if unset or pointing to a non-existent group — never steals
    *   from another active group or unarchives on a read.
    */
+  private isSupervisorDirectRoom(room: VirtualRoom | null | undefined): boolean {
+    if (!room || room.kind !== "direct") return false;
+    const o = room.authState?.capabilities?.orchestrate;
+    return o === "allow" || o === "ask";
+  }
+
   ensureDirectRoomForPersona(
     personaId: string,
     parentGroupId?: string,
@@ -1551,6 +1557,19 @@ export class SopKernel {
 
     const now = new Date().toISOString();
     if (existing) {
+      if (this.isSupervisorDirectRoom(existing)) {
+        // Supervisor workspaces must stay top-level and NEVER be packed/hidden under a group.
+        if (existing.parentGroupId || existing.archived) {
+          existing.parentGroupId = undefined;
+          if (existing.archived) {
+            existing.archived = false;
+            existing.archivedAt = undefined;
+            existing.updatedAt = now;
+          }
+          this.storage.saveRoom(existing);
+        }
+        return existing;
+      }
       if (parentGroupId && !options?.skipRepack) {
         const currentParentValid = Boolean(
           existing.parentGroupId &&
@@ -1798,7 +1817,11 @@ export class SopKernel {
             g.personas.some((p) => p.id === pid),
         )
       : undefined;
-    directRoom.parentGroupId = otherGroup ? otherGroup.id : undefined;
+    directRoom.parentGroupId = this.isSupervisorDirectRoom(directRoom)
+      ? undefined
+      : otherGroup
+        ? otherGroup.id
+        : undefined;
     if (!otherGroup && !directRoom.userInitiatedDirect) {
       const persona = pid
         ? this.getPersona(pid) || directRoom.personas.find((p) => p.id === pid)
@@ -3276,6 +3299,8 @@ export class SopKernel {
       skipPersistUserMessage?: boolean;
       fastPath?: boolean;
       fastPathTarget?: string;
+      /** Extra meta merged onto the persisted user message (e.g. dispatch badge). */
+      userMessageMeta?: Record<string, unknown>;
     },
   ): { userMessage: ChatMessage; context: WorkingContext; speakerChanged: boolean } {
     let room = this.requireRoom(roomId);
@@ -3384,6 +3409,7 @@ export class SopKernel {
         kind: "normal",
         ...(options?.model ? { model: options.model } : {}),
         ...(options?.provider ? { provider: options.provider } : {}),
+        ...((options?.userMessageMeta || {}) as Record<string, never>),
       },
     };
 
@@ -4383,7 +4409,12 @@ export class SopKernel {
         dirty = true;
         unarchived = true;
       }
-      if (targetGroupId && !room.userInitiatedDirect && room.parentGroupId !== targetGroupId) {
+      if (
+        targetGroupId &&
+        !room.userInitiatedDirect &&
+        !this.isSupervisorDirectRoom(room) &&
+        room.parentGroupId !== targetGroupId
+      ) {
         room.parentGroupId = targetGroupId;
         dirty = true;
       }

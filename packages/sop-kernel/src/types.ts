@@ -269,6 +269,16 @@ export interface ChatMessage {
     model?: string;
     /** Provider/runtime mode active when this message was sent or generated */
     provider?: string;
+    /** Cross-room dispatch badge on the receiving user message ("📨 X 派单"). */
+    source?: "dispatch";
+    fromRoomId?: string;
+    fromPersonaName?: string;
+    reason?: string;
+    /** Manager-room bookkeeping lines written by tedcub_workspace (zero-token, never wake an AI). */
+    workspaceEvent?: "dispatch_out" | "dispatch_receipt" | "workspace_result";
+    /** Room the event relates to (the worker room for dispatch_out / receipt). */
+    targetRoomId?: string;
+    targetName?: string;
   };
 }
 
@@ -361,7 +371,9 @@ export type RoomAuthCapability =
   | "bash"
   | "web"
   | "mcp"
-  | "external_directory";
+  | "external_directory"
+  /** Cross-room orchestration (UI name: 主管). Only meaningful on direct rooms; default deny. */
+  | "orchestrate";
 
 export interface RoomAuthState {
   preset: RoomAuthPreset;
@@ -521,7 +533,7 @@ export interface ChatArchiveStats {
   newestMessageAt: string | null;
 }
 
-export type TrashCharacterReason = "unfollowed" | "chat_cleared";
+export type TrashCharacterReason = "unfollowed" | "chat_cleared" | "hidden";
 
 export interface TrashCharacterItem extends VirtualRoom {
   messageCount: number;
@@ -765,7 +777,7 @@ export interface SquadPendingApprovalSnapshot {
   roomId?: string;
   source: "harness-pi" | "agy-acp" | "mcp" | "external-agent";
   toolName: string;
-  capability: "read" | "edit" | "bash" | "web" | "mcp" | "external_directory";
+  capability: "read" | "edit" | "bash" | "web" | "mcp" | "external_directory" | "orchestrate";
   title: string;
   detail?: string;
   command?: string;

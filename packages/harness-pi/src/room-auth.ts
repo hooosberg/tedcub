@@ -33,6 +33,8 @@ export interface RoomAuthPatchInput {
   removeDirectory?: string;
   autoBindFocusDir?: boolean;
   clearSessionGrants?: boolean;
+  /** Remove a single remembered grant (e.g. `room_read:<roomId>`). */
+  removeSessionGrant?: string;
   reset?: boolean;
 }
 
@@ -200,11 +202,18 @@ export function updateRoomAuthState(
   const defaultPolicy = authManager.getPolicy();
   const now = new Date().toISOString();
 
+  if (patch.capabilities && "orchestrate" in patch.capabilities && room.kind !== "direct") {
+    throw new Error("只有单聊搭档可以被任命为主管（群聊不可）");
+  }
+
   if (patch.reset) {
     authManager.clearSessionGrants(roomId);
+    // Reset restores safe defaults but never silently demotes a manager (promotion is a separate boss decision).
+    const keepOrchestrate = room.authState?.capabilities?.orchestrate;
     const updated = kernel.updateRoom(roomId, {
       authState: {
         preset: patch.preset || defaultPolicy.preset,
+        ...(keepOrchestrate ? { capabilities: { orchestrate: keepOrchestrate } } : {}),
         autoBindFocusDir: true,
         updatedAt: now,
       },
@@ -218,9 +227,12 @@ export function updateRoomAuthState(
   const presetChanged = Boolean(patch.preset && patch.preset !== (base?.preset || defaultPolicy.preset));
 
   const nextPreset: RoomAuthPreset = patch.preset || base?.preset || defaultPolicy.preset;
+  const keptOrchestrate = base?.capabilities?.orchestrate;
   let nextCapabilities: Partial<Record<RoomAuthCapability, RoomAuthAction>> | undefined =
     presetChanged
-      ? undefined
+      ? keptOrchestrate
+        ? { orchestrate: keptOrchestrate }
+        : undefined
       : base?.capabilities
         ? { ...base.capabilities }
         : undefined;
@@ -255,6 +267,9 @@ export function updateRoomAuthState(
   let nextGrants = patch.clearSessionGrants
     ? []
     : [...(base?.sessionGrants || [])];
+  if (patch.removeSessionGrant) {
+    nextGrants = nextGrants.filter((g) => g !== patch.removeSessionGrant);
+  }
   if (patch.clearSessionGrants) {
     authManager.clearSessionGrants(roomId);
   }

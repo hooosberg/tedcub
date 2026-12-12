@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
   AlertTriangle,
@@ -710,6 +711,7 @@ export function ArchiveManagerDialog({
             <div className="space-y-2">
               {visibleTrashItems.map((room) => {
                 const isChatCleared = room.trashReason === "chat_cleared";
+                const isHidden = room.trashReason === "hidden";
                 const isSelected = selectedTrashIds.has(room.id);
                 return (
                   <div
@@ -772,14 +774,16 @@ export function ArchiveManagerDialog({
                           </span>
                           <span
                             className={`shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                              isChatCleared
+                              isChatCleared || isHidden
                                 ? "bg-amber-50 text-amber-700 ring-1 ring-amber-200/70"
                                 : "bg-slate-100 text-slate-600"
                             }`}
                           >
-                            {isChatCleared
-                              ? t("archive.badge.chatCleared")
-                              : t("archive.badge.unfollowed")}
+                            {isHidden
+                              ? t("archive.badge.hidden")
+                              : isChatCleared
+                                ? t("archive.badge.chatCleared")
+                                : t("archive.badge.unfollowed")}
                           </span>
                         </div>
                         <div className="mt-0.5 truncate text-[11px] text-slate-400">
@@ -839,7 +843,8 @@ export function ArchiveManagerDialog({
 
   const overlays = (
     <>
-      {trashContextMenu && (
+      {trashContextMenu &&
+        createPortal(
         <div
           role="menu"
           style={{ left: `${trashContextMenu.x}px`, top: `${trashContextMenu.y}px` }}
@@ -891,8 +896,9 @@ export function ArchiveManagerDialog({
             <Trash2 className="h-3.5 w-3.5" />
             <span>{language === "en" ? "Delete permanently" : "彻底删除"}</span>
           </button>
-        </div>
-      )}
+        </div>,
+          document.body,
+        )}
 
       <Dialog.Root
         open={Boolean(confirmAction)}

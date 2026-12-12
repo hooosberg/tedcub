@@ -83,7 +83,7 @@ export interface RoomTurnStatusEvent {
   type: "turn_status";
   roomId: string;
   runId: string;
-  source?: "chat" | "schedule";
+  source?: "chat" | "schedule" | "dispatch";
   status: RoomTurnGlobalStatus;
   startedAt?: number;
   room?: VirtualRoom;
@@ -104,7 +104,7 @@ export interface ActiveTurnHubHooks {
 
 export interface ActiveTurnRun {
   kind: "chat" | "group_review";
-  source?: "chat" | "schedule";
+  source?: "chat" | "schedule" | "dispatch";
   runId: string;
   roomId: string | null;
   startedAt: number;
@@ -172,7 +172,7 @@ export class ActiveTurnHub {
     model?: string,
     options?: {
       kind?: "chat" | "group_review";
-      source?: "chat" | "schedule";
+      source?: "chat" | "schedule" | "dispatch";
       runId?: string;
       initialReview?: ActiveGroupReviewState;
     },

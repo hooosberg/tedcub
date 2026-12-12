@@ -5,6 +5,7 @@ import type {
   ScheduledTaskPurpose,
   SopKernel,
 } from "@chat-sop/sop-kernel";
+import { canRead, canWake, tierOf } from "./room-access.js";
 
 export interface TedcubScheduleParams {
   action?: string;
@@ -59,19 +60,41 @@ export function executeTedcubScheduleTool(
   defaultPersonaId?: string,
 ): { ok: boolean; text: string; data?: Record<string, unknown> } {
   const action = String(params.action || "list").trim().toLowerCase();
+  // The acting room is the MCP/tool identity (never AI-supplied); no silent fallback to "the first room" (F12).
+  const actorRoomId = (defaultRoomId && defaultRoomId.trim()) || undefined;
   const targetRoomId =
-    (typeof params.roomId === "string" && params.roomId.trim()) ||
-    (defaultRoomId && defaultRoomId.trim()) ||
-    kernel.listRooms()[0]?.id ||
-    "";
+    (typeof params.roomId === "string" && params.roomId.trim()) || actorRoomId || "";
+
+  // Cross-room gate (F2/F11): only a manager may point a schedule at another room; everyone may always target self.
+  const deny = (reason: string) => ({ ok: false as const, text: reason });
+  if (
+    (action === "create" || action === "update") &&
+    typeof params.roomId === "string" &&
+    params.roomId.trim() &&
+    params.roomId.trim() !== actorRoomId
+  ) {
+    const wake = canWake(kernel, actorRoomId, params.roomId.trim());
+    if (!wake.ok) return deny(wake.reason || "无权为其他房间设置定时任务。");
+  }
+  if (["pause", "resume", "update", "delete"].includes(action)) {
+    const owned = params.taskId ? kernel.getScheduledTask(String(params.taskId).trim()) : null;
+    if (owned && owned.roomId !== actorRoomId) {
+      const wake = canWake(kernel, actorRoomId, owned.roomId);
+      if (!wake.ok) return deny("该定时任务不属于本房间，无权操作。");
+    }
+  }
   const targetPersonaId =
     (typeof params.personaId === "string" && params.personaId.trim()) ||
     (defaultPersonaId && defaultPersonaId.trim()) ||
     undefined;
 
   if (action === "list") {
+    if (targetRoomId && targetRoomId !== actorRoomId && !canRead(kernel, actorRoomId, targetRoomId)) {
+      return deny("无权查看其他房间的定时任务（需老板 @ 授权）。");
+    }
+    const wantAll = Boolean(params.allRooms) && tierOf(kernel, actorRoomId) !== "user";
     const tasks = kernel.listScheduledTasks(
-      params.allRooms ? undefined : targetRoomId ? { roomId: targetRoomId } : undefined,
+      wantAll ? undefined : targetRoomId ? { roomId: targetRoomId } : undefined,
     );
     if (tasks.length === 0) {
       return {

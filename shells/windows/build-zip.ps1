@@ -11,8 +11,8 @@ $StageDir = Join-Path $RootDir "dist\windows-portable"
 
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
 $ServerPkg = Get-Content (Join-Path $RootDir "packages\server\package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.20" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "022" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.21" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "029" }
 
 Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable Windows x64 archive..."
 
@@ -99,6 +99,11 @@ if (Test-Path (Join-Path $RootDir "vendor\sop-md")) {
 
 if (Test-Path (Join-Path $RootDir "skills")) {
   Copy-Item (Join-Path $RootDir "skills") (Join-Path $AppDir "skills") -Recurse -Force
+}
+
+if (Test-Path (Join-Path $RootDir "scripts\detach.mjs")) {
+  New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "scripts") | Out-Null
+  Copy-Item (Join-Path $RootDir "scripts\detach.mjs") (Join-Path $AppDir "scripts\detach.mjs") -Force
 }
 
 # Create lean production-only package.json for server.mjs external runtime dependencies

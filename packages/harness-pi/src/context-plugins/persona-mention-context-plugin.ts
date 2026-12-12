@@ -227,13 +227,13 @@ export const personaMentionContextPlugin: TurnContextPlugin = {
     const promptBlock = [
       "=== 轻量化跨会话搭档/群聊摘要接入（由 @ 触发 · 无需压缩上下文） ===",
       "用户在当前消息中通过 @ 引入了以下已有搭档或协作群的基本信息与近期摘要。",
-      "请直接基于这些一手摘要内容承接回答或协作（不要说“看不到该搭档动态”或“会话隔离”）；若摘要未覆盖更细的原始文件细节，再坦诚说明或按需查证。",
+      "老板这次 @ 即授权本房按需查看以上对象的原始聊天（可用 tedcub_query_chat_dataset / tedcub_search_chat_history 带 roomId 翻原话，授权可在聊天详情里撤销）。请直接基于这些一手摘要内容承接回答或协作（不要说“看不到该搭档动态”或“会话隔离”）；摘要不够细时再去翻原话。",
       "",
       ...blocks.map((b) => `${b}\n`),
       "=== 轻量化搭档/群聊摘要结束 ===",
     ].join("\n");
 
-    const title = `轻量化接入 ${labels.join("、")} 的对话摘要`;
+    const title = `接入并授权查看 ${labels.join("、")}`;
     const detail = `已接入 ${blocks.length} 个对象（覆盖 ${totalMsgs} 条历史记录 · 无损直连）`;
 
     return {

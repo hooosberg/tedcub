@@ -1,3 +1,5 @@
+import { isManagerRoom, requestToggleManager } from "../utils/manager-registry";
+import { createPortal } from "react-dom";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Calendar,
@@ -6,6 +8,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  EyeOff,
   Loader2,
   MessageSquareText,
   Pin,
@@ -106,6 +109,7 @@ function cleanSubtitle(raw: string | undefined): string {
 
 const SidebarRoomItem = React.memo(function SidebarRoomItem({
   room,
+  displayUpdatedAt,
   active,
   activityStatus = "idle",
   multiSelectMode = false,
@@ -117,6 +121,7 @@ const SidebarRoomItem = React.memo(function SidebarRoomItem({
   onDelete,
 }: {
   room: VirtualRoom;
+  displayUpdatedAt?: string;
   active: boolean;
   activityStatus?: RoomActivityStatus;
   multiSelectMode?: boolean;
@@ -201,7 +206,7 @@ const SidebarRoomItem = React.memo(function SidebarRoomItem({
             )}
           </div>
           <span className="shrink-0 text-[10.5px] text-slate-400 group-hover:hidden group-focus-within:hidden">
-            {formatSidebarListTime(room.updatedAt, language)}
+            {formatSidebarListTime(displayUpdatedAt || room.updatedAt, language)}
           </span>
         </div>
         {activityStatus === "typing" ? (
@@ -290,9 +295,9 @@ const SidebarRoomItem = React.memo(function SidebarRoomItem({
             }}
             title={t("sidebar.delete")}
             aria-label={t("sidebar.delete")}
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-700"
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <EyeOff className="h-3.5 w-3.5" />
           </button>
         </div>
       )}
@@ -563,10 +568,15 @@ export const Sidebar = React.memo(function Sidebar({
   const renderSidebarRoom = (room: VirtualRoom) => {
     const activityStatus: RoomActivityStatus =
       roomStatusMap?.[room.id] ?? (typingRoomSet.has(room.id) ? "typing" : "idle");
+    const activeTs = activeTurnStartedAtByRoom?.[room.id] ?? 0;
+    const roomUpdatedMs = Date.parse(room.updatedAt || "") || 0;
+    const displayUpdatedAt =
+      activeTs > roomUpdatedMs ? new Date(activeTs).toISOString() : room.updatedAt;
     return (
       <SidebarRoomItem
         key={room.id}
         room={room}
+        displayUpdatedAt={displayUpdatedAt}
         active={!draftMode && room.id === activeRoomId}
         activityStatus={activityStatus}
         multiSelectMode={multiSelectMode}
@@ -1183,11 +1193,12 @@ export const Sidebar = React.memo(function Sidebar({
 
       {/* Right-Click Context Menu */}
       {contextMenu && (
+        createPortal(
         <div
           role="menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
           onMouseDown={(e) => e.stopPropagation()}
-          className="fixed z-50 w-40 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
+          className="fixed z-50 w-44 rounded-xl border border-slate-200/90 bg-white/95 p-1 shadow-xl"
         >
           <button
             type="button"
@@ -1224,6 +1235,32 @@ export const Sidebar = React.memo(function Sidebar({
             )}
             <span>{contextMenu.room.pinned ? t("sidebar.unpin") : t("sidebar.pin")}</span>
           </button>
+          {(contextMenu.room.kind || "direct") === "direct" && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                const target = contextMenu.room;
+                setContextMenu(null);
+                requestToggleManager(target);
+              }}
+              className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100"
+            >
+              <span
+                className="h-3.5 w-3.5 shrink-0 rounded-full border-2"
+                style={{ borderColor: isManagerRoom(contextMenu.room) ? "#94a3b8" : "#ef4444" }}
+              />
+              <span className="whitespace-nowrap">
+                {isManagerRoom(contextMenu.room)
+                  ? language === "en"
+                    ? "Demote to employee"
+                    : "降为员工"
+                  : language === "en"
+                    ? "Promote to manager"
+                    : "升为主管"}
+              </span>
+            </button>
+          )}
           <div className="my-1 h-px bg-slate-100" />
           <button
             type="button"
@@ -1233,12 +1270,14 @@ export const Sidebar = React.memo(function Sidebar({
               setContextMenu(null);
               onRequestDeleteRoom(target);
             }}
-            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-rose-600 transition hover:bg-rose-50"
+            className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-700 transition hover:bg-slate-100"
           >
-            <Trash2 className="h-3.5 w-3.5" />
-            <span>{language === "en" ? "Delete chat" : "删除聊天"}</span>
+            <EyeOff className="h-3.5 w-3.5" />
+            <span>{t("sidebar.delete")}</span>
           </button>
-        </div>
+        </div>,
+        document.body,
+      )
       )}
 
       {/* Bottom Settings Button (shown only on mobile overlay when ActivityRail is hidden) */}

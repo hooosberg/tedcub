@@ -28,6 +28,7 @@ export function DraftStage({
   onAttachmentsChange,
   onSend,
   onStop,
+  onRequestStopByEsc,
   onSelectModel,
   onOpenModelSettings,
   draftAuthPreset = null,
@@ -59,6 +60,7 @@ export function DraftStage({
   ) => void;
   onSend: (overrideText?: string) => void;
   onStop?: () => void;
+  onRequestStopByEsc?: () => void;
   onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
   onOpenModelSettings?: () => void;
   draftAuthPreset?: PermissionProfilePreset | null;
@@ -276,6 +278,7 @@ export function DraftStage({
             onAttachmentsChange={onAttachmentsChange}
             onSubmit={() => onSend()}
             onStop={onStop}
+            onRequestStopByEsc={onRequestStopByEsc}
             onSelectModel={onSelectModel}
             onOpenModelSettings={onOpenModelSettings}
             draftAuthPreset={draftAuthPreset}

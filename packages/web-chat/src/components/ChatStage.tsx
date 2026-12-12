@@ -54,7 +54,6 @@ import {
   type InteractivePromptSubmitDetail,
 } from "./InteractivePromptTray";
 import { TaskPlanTray, type LiveTaskPlanState } from "./TaskPlanTray";
-import { classifyExecutionPhase, getPhasePhrases } from "../utils/execution-status";
 import {
   extractArtifactsFromMessage,
   isLikelyLocalFilePath,
@@ -78,6 +77,7 @@ import {
 } from "../plugins/squad-board";
 import type { AppLanguage } from "../i18n";
 import { useAppPreferences } from "../preferences";
+import { requestOpenRoom } from "../utils/manager-registry";
 import {
   formatBubbleTimestamp,
   formatClockTime,
@@ -134,6 +134,7 @@ interface ChatStageProps {
   ) => void;
   onSend: () => void;
   onStop: () => void;
+  onRequestStopByEsc?: () => void;
   onResolveApproval?: (requestId: string, decision: ApprovalDecision) => Promise<void>;
   onRewindToMessage: (msg: ChatMessage, mode: "after" | "before") => void;
   onContinueAborted: (msg: ChatMessage) => void;
@@ -799,6 +800,33 @@ const ChatMessageList = React.memo(function ChatMessageList({
                     : "flex-1 items-start"
                 }`}
               >
+                {/* 派单胶囊 / 派单·回执跳转 */}
+                {(msg.meta?.source === "dispatch" && msg.meta.fromRoomId) ||
+                (msg.meta?.workspaceEvent && msg.meta.targetRoomId) ? (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      requestOpenRoom(
+                        (msg.meta?.source === "dispatch" ? msg.meta.fromRoomId : msg.meta?.targetRoomId) || "",
+                      )
+                    }
+                    title="点击跳转到对应聊天"
+                    className="mb-1 inline-flex max-w-full items-center gap-1 self-start rounded-full border border-rose-200/80 bg-rose-50/80 px-2 py-0.5 text-[10.5px] font-medium text-rose-700 transition hover:bg-rose-100/80"
+                    style={isUser ? { alignSelf: "flex-end" } : undefined}
+                  >
+                    <span className="truncate">
+                      {msg.meta?.source === "dispatch"
+                        ? `📨 ${msg.meta.fromPersonaName || "主管"} 派单`
+                        : msg.meta?.workspaceEvent === "dispatch_out"
+                          ? `📨 派单 · ${msg.meta.targetName || ""}`
+                          : msg.meta?.workspaceEvent === "dispatch_receipt"
+                            ? `📬 回执 · ${msg.meta.targetName || ""}`
+                            : `🗂 ${msg.meta?.targetName || "工作区操作"}`}
+                    </span>
+                    <span>↗</span>
+                  </button>
+                ) : null}
+
                 {/* Name Row (only show in group or for review cards) */}
                 {!isUser && (isGroup || isReviewOpinion) && (
                   <div className="mb-1 flex max-w-full items-center gap-1.5 px-0.5 text-[11px] text-slate-400">
@@ -1065,6 +1093,7 @@ export function ChatStage({
   onAttachmentsChange,
   onSend,
   onStop,
+  onRequestStopByEsc,
   onResolveApproval,
   onRewindToMessage,
   onContinueAborted,
@@ -2349,24 +2378,7 @@ export function ChatStage({
               }
               placeholder={
                 sending || reviewRunning
-                  ? (() => {
-                      const livePhaseLabel = reviewRunning
-                        ? language === "en"
-                          ? "Parallel review in progress"
-                          : "并行交叉审核中"
-                        : getPhasePhrases(
-                            classifyExecutionPhase({
-                              live: true,
-                              hasStartedText: Boolean(streamingText),
-                              hasPendingApproval: pendingApprovals.length > 0,
-                              steps: streamingSteps,
-                            }),
-                            language,
-                          )[0];
-                      return language === "en"
-                        ? `${livePhaseLabel}… type to append & merge mid-flight, or press Esc to stop`
-                        : `${livePhaseLabel}… 可直接输入追加想法点击发送（断点续传），或按 Esc 停止`;
-                    })()
+                  ? t("chat.composerStreamingPlaceholder")
                   : isGroup
                     ? !defaultGroupSpeaker?.isPipelineCoordinated && defaultGroupSpeaker?.persona
                       ? language === "en"
@@ -2379,6 +2391,7 @@ export function ChatStage({
               onAttachmentsChange={onAttachmentsChange}
               onSubmit={handleComposerSend}
               onStop={onStop}
+              onRequestStopByEsc={onRequestStopByEsc}
               onSelectModel={onSelectModel}
               onOpenModelSettings={onOpenModelSettings}
               onSelectAuthPreset={onSelectAuthPreset}

@@ -11,6 +11,7 @@ import {
   type RawAgyToolCallEvent,
 } from "./gemini-cli.js";
 import { extractRawPathsFromToolInput } from "./agy-acp-client.js";
+import { InTurnWatermark } from "./turn-watermark.js";
 import {
   killProcessTree,
   probeProcessTreeActivity,
@@ -558,9 +559,12 @@ export async function runExternalCliTurn(
   let sawStructuredEvent = false;
   let aborted = false;
   let timedOut = false;
-  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | undefined;
+  let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "context_rollover" | undefined;
   let lastActivityAt = Date.now();
   let activeTools = 0;
+  // Black-box in-turn watermark: every structured line a stream-json CLI emits (tool inputs/results,
+  // assistant text) is context its session now carries.
+  const watermark = new InTurnWatermark(opts.midTurnRolloverTokens ?? 0, opts.prompt);
 
   const upsertStep = (step: ExecutionStep) => {
     const existing = stepMap.get(step.id);
@@ -881,7 +885,25 @@ export async function runExternalCliTurn(
       lineBuf += chunk.toString("utf8");
       const lines = lineBuf.split(/\r?\n/);
       lineBuf = lines.pop() ?? "";
-      for (const l of lines) handleJsonLine(l);
+      for (const l of lines) {
+        handleJsonLine(l);
+        watermark.add(l.length);
+      }
+      if (!timedOut && !aborted) {
+        const completed = steps.filter((s) => s.kind === "tool" && s.state === "done").length;
+        if (watermark.shouldRotate(activeTools, completed)) {
+          timedOut = true;
+          timeoutReason = "context_rollover";
+          upsertStep({
+            id: `context_rollover_${Date.now()}`,
+            kind: "sop",
+            title: isZh ? "回合内水位闸门 · 安全换段" : "In-turn watermark · safe rollover",
+            detail: `~${watermark.estimateTokens()}/${watermark.limit} tokens · ${completed} tools`,
+            state: "done",
+          });
+          if (child.pid) void killProcessTree(child.pid, { graceMs: 400 });
+        }
+      }
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
@@ -935,7 +957,11 @@ export async function runExternalCliTurn(
               ? "已手动中止执行"
               : "Turn aborted by user"
             : timedOut
-              ? isZh
+              ? timeoutReason === "context_rollover"
+                ? isZh
+                  ? `回合内上下文到达水位（约 ${watermark.estimateTokens()}/${watermark.limit} tokens），已安全换段`
+                  : `In-turn context watermark reached; rolled over safely`
+                : isZh
                 ? `${label} 执行超时，已安全中止`
                 : `${label} timed out`
               : errMsg ||

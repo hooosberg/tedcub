@@ -39,7 +39,7 @@ function collectRecentMentionTargets(
 
     const updatedTs = Date.parse(room.updatedAt || room.createdAt || "") || 0;
     const isPinned = Boolean(room.pinned);
-    const pinnedTs = Date.parse(room.pinnedAt || "") || updatedTs;
+    const pinnedTs = Math.max(updatedTs, Date.parse(room.pinnedAt || "") || 0);
     // Only mark live streaming/active turns as `运行中` (not stale SOP runState.status)
     const isRunning = runningSet.has(room.id);
 

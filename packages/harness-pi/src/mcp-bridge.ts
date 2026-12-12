@@ -1,4 +1,16 @@
+import {
+  executeWorkspaceTool,
+  TEDCUB_WORKSPACE_TOOL,
+  type WorkspaceHost,
+  type WorkspaceToolParams,
+} from "./workspace-tool.js";
+import {
+  canRead,
+  READ_DENIED_HINT,
+  tierOf,
+} from "./room-access.js";
 import path from "node:path";
+import { executeHostTool, listHostTools, type HostToolContext, type RuntimeHost } from "./host-tools.js";
 import { buildRecentChatsSummary, type SopKernel, type TrailSign } from "@chat-sop/sop-kernel";
 import { executeTedcubScheduleTool, type TedcubScheduleParams } from "./schedule-tool.js";
 import type {
@@ -32,7 +44,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_query_chat_dataset",
     description:
-      "Search Tedcub's local SQLite chat archive (chat.db) across ALL rooms/partners by keyword, roomId, or ISO time window (~8ms). Use this instead of scanning disk or external host histories when recalling prior conversations.",
+      "Search Tedcub's local SQLite chat archive (chat.db) by keyword (employees see only their own room plus rooms the boss authorised by @-mentioning them; managers see all), roomId, or ISO time window (~8ms). Use this instead of scanning disk or external host histories when recalling prior conversations.",
     inputSchema: {
       type: "object",
       properties: {
@@ -61,7 +73,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_get_hot_context",
     description:
-      "Read the shared cross-client working-focus ledger (hot-context.yaml: active project roots, reusable scripts, recent decisions), expanded SOP hub mounts, AND recentChats (top recent visible rooms sorted strictly by updatedAt with roomId, name, topic, and lastPreview so you can selectively inspect neighbor chats via tedcub_query_chat_dataset).",
+      "Read the shared cross-client working-focus ledger (hot-context.yaml: active project roots, reusable scripts, recent decisions), expanded SOP hub mounts, AND recentChats (top recent visible rooms sorted strictly by updatedAt with roomId, name, topic, and lastPreview (directory only; reading another room's raw chat requires the boss to @-mention that partner first)).",
     inputSchema: {
       type: "object",
       properties: {},
@@ -185,7 +197,7 @@ export const TEDCUB_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_schedule",
     description:
-      "On-demand persistent local scheduler (survives restarts). Supports two purposes: (1) user-requested reminders/schedules (`purpose=\"user_task\"`, with `mode=\"notify\"` for 0-token alerts or `mode=\"execute\"` to run work); (2) AI autonomous background-job check-ins (`purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`) when launching >2 min detached scripts/renders/builds so the current turn exits cleanly without timing out and wakes up at an adaptive ETA to inspect PID/log.",
+      "On-demand persistent local scheduler (survives restarts). Supports two purposes: (1) user-requested reminders/schedules (`purpose=\"user_task\"`, with `mode=\"notify\"` for 0-token alerts or `mode=\"execute\"` to run work); (2) AI autonomous background-job check-ins (`purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`) when launching >2 min detached scripts/renders/builds (start them with `node \\\"$TEDCUB_DETACH_SCRIPT\\\" --log <file> -- <cmd>`, never plain nohup) so the current turn exits cleanly without timing out and wakes up at an adaptive ETA to inspect PID/log.",
     inputSchema: {
       type: "object",
       properties: {
@@ -439,8 +451,22 @@ function resolveRoomId(kernel: SopKernel, explicitRoomId?: unknown, headerRoomId
   if (headerRoomId && headerRoomId.trim()) {
     return headerRoomId.trim();
   }
-  const rooms = kernel.listRooms();
-  return rooms[0]?.id || null;
+  // No silent fallback to "the first room": an unidentified caller must never write into a random room (F12).
+  return null;
+}
+
+/** Write-class tools may only touch the caller's own room (F10). Returns an error text when violated. */
+function ownRoomWriteViolation(
+  explicitRoomId: string,
+  headerRoomId: string | undefined,
+): string | null {
+  if (explicitRoomId && headerRoomId && explicitRoomId !== headerRoomId) {
+    return "无权修改其他房间的状态；只能操作当前房间（总管请用 tedcub_workspace 整理其他房间）。";
+  }
+  if (explicitRoomId && !headerRoomId) {
+    return "缺少房间身份，拒绝写入指定房间。";
+  }
+  return null;
 }
 
 /**
@@ -512,15 +538,33 @@ export function handleTedcubMcpRequest(
           const limit = Math.max(1, Math.min(30, Number(args.limit) || 12));
           const queryArg = pickStringArg(args, ["query", "keyword", "q", "term", "search"]);
           const roomArg = pickStringArg(args, ["roomId", "room_id"]);
-          const records = kernel.queryChatDataset({
+          const actorRoomId = context?.defaultRoomId;
+          const restricted = tierOf(kernel, actorRoomId) === "user";
+          if (roomArg && !canRead(kernel, actorRoomId, roomArg)) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, READ_DENIED_HINT, actorRoomId),
+            );
+          }
+          let records = kernel.queryChatDataset({
             query: queryArg || undefined,
             roomId: roomArg || undefined,
             since: typeof args.since === "string" ? args.since : undefined,
             until: typeof args.until === "string" ? args.until : undefined,
-            limit,
+            limit: restricted && !roomArg ? Math.min(200, limit * 8) : limit,
           });
+          if (restricted && !roomArg) {
+            records = records.filter((r) => canRead(kernel, actorRoomId, r.roomId)).slice(0, limit);
+          }
           if (records.length === 0) {
-            return jsonRpcResult(req.id, toolOk("未在本地 chat.db 中查到匹配记录。"));
+            return jsonRpcResult(
+              req.id,
+              toolOk(
+                restricted && !roomArg
+                  ? "未在本房间与已授权房间中查到匹配记录（其他房间需老板 @ 授权后才能查看）。"
+                  : "未在本地 chat.db 中查到匹配记录。",
+              ),
+            );
           }
           const text = records
             .map(
@@ -528,7 +572,14 @@ export function handleTedcubMcpRequest(
                 `[${r.createdAt.replace("T", " ").slice(0, 19)}] [${r.roomName} (${r.roomId})] ${r.role === "user" ? "用户" : r.personaName || "助手"}: ${r.content.slice(0, 280)}`,
             )
             .join("\n");
-          return jsonRpcResult(req.id, toolOk(text));
+          return jsonRpcResult(
+            req.id,
+            toolOk(
+              restricted && !roomArg
+                ? `${text}\n（仅检索了本房间与已授权房间；其他房间需老板 @ 授权。）`
+                : text,
+            ),
+          );
         }
 
         case "tedcub_search_chat_history":
@@ -549,6 +600,12 @@ export function handleTedcubMcpRequest(
             return jsonRpcResult(
               req.id,
               logAndReturnToolErr(kernel, toolName, args, "No active room found", context?.defaultRoomId),
+            );
+          }
+          if (!canRead(kernel, context?.defaultRoomId, targetRoomId)) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, READ_DENIED_HINT, context?.defaultRoomId),
             );
           }
           const limit = Math.max(1, Math.min(20, Number(args.limit) || 8));
@@ -600,11 +657,15 @@ export function handleTedcubMcpRequest(
         case "tedcub_register_logical_asset":
         case "register_logical_asset":
         case "register_asset": {
-          const targetRoomId = resolveRoomId(
-            kernel,
-            pickStringArg(args, ["roomId", "room_id"]),
-            context?.defaultRoomId,
-          );
+          const assetRoomArg = pickStringArg(args, ["roomId", "room_id"]);
+          const assetViolation = ownRoomWriteViolation(assetRoomArg, context?.defaultRoomId);
+          if (assetViolation) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, assetViolation, context?.defaultRoomId),
+            );
+          }
+          const targetRoomId = resolveRoomId(kernel, assetRoomArg, context?.defaultRoomId);
           const rawItems: Record<string, unknown>[] = Array.isArray(args.assets)
             ? args.assets.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === "object"))
             : [args];
@@ -676,11 +737,15 @@ export function handleTedcubMcpRequest(
 
         case "tedcub_update_sop_state":
         case "update_sop_state": {
-          const targetRoomId = resolveRoomId(
-            kernel,
-            pickStringArg(args, ["roomId", "room_id"]),
-            context?.defaultRoomId,
-          );
+          const sopRoomArg = pickStringArg(args, ["roomId", "room_id"]);
+          const sopViolation = ownRoomWriteViolation(sopRoomArg, context?.defaultRoomId);
+          if (sopViolation) {
+            return jsonRpcResult(
+              req.id,
+              logAndReturnToolErr(kernel, toolName, args, sopViolation, context?.defaultRoomId),
+            );
+          }
+          const targetRoomId = resolveRoomId(kernel, sopRoomArg, context?.defaultRoomId);
           if (!targetRoomId || !kernel.getRoom(targetRoomId)) {
             return jsonRpcResult(
               req.id,
@@ -853,6 +918,65 @@ export function handleTedcubMcpRequest(
   return jsonRpcError(req.id, -32601, `Method not found: ${method}`);
 }
 
+/** Per-call context for the Tedcub tool surface (identical for every access channel). */
+export interface TedcubToolSurfaceContext {
+  defaultRoomId?: string;
+  defaultPersonaId?: string;
+  iosSimulatorPlugin?: IosSimulatorPluginManager | null;
+  /** Host callbacks for tedcub_workspace (manager-only tool; hidden from every other room). */
+  workspaceHost?: WorkspaceHost | null;
+  /** Host runtime callbacks shared with every channel via the host tool registry. */
+  runtimeHost?: RuntimeHost | null;
+}
+
+/**
+ * THE Tedcub tool surface — single source of truth for what any external brain (CLI agent over MCP,
+ * or model API through the in-process runtime) can ask the Tedcub host to do. Channels are just
+ * transports over this list; they must never hand-maintain their own copies.
+ */
+export function listTedcubToolSurface(
+  kernel: SopKernel,
+  context?: TedcubToolSurfaceContext,
+): McpToolDefinition[] {
+  const simEnabled = Boolean(context?.iosSimulatorPlugin?.isEnabled());
+  const isManagerCaller =
+    Boolean(context?.workspaceHost) && tierOf(kernel, context?.defaultRoomId) === "sudo";
+  const base = simEnabled ? [...TEDCUB_MCP_TOOLS, ...IOS_SIMULATOR_MCP_TOOLS] : [...TEDCUB_MCP_TOOLS];
+  // Zero extra tokens for everyone who is not a manager: the tool simply does not exist for them.
+  const withManager = isManagerCaller ? [...base, TEDCUB_WORKSPACE_TOOL] : base;
+  const hostTools: McpToolDefinition[] = listHostTools({
+    kernel,
+    roomId: context?.defaultRoomId,
+    personaId: context?.defaultPersonaId,
+    runtimeHost: context?.runtimeHost ?? null,
+  }).map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema }));
+  return [...withManager, ...hostTools];
+}
+
+/** Executes one Tedcub tool through the same code path every channel uses. */
+export async function callTedcubTool(
+  kernel: SopKernel,
+  name: string,
+  args: Record<string, unknown>,
+  context?: TedcubToolSurfaceContext,
+): Promise<{ ok: boolean; text: string }> {
+  const res = await handleTedcubMcpRequestAsync(
+    kernel,
+    { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } },
+    context,
+  );
+  const body = (res.body || {}) as {
+    result?: { content?: Array<{ type?: string; text?: string }>; isError?: boolean };
+    error?: { message?: string };
+  };
+  if (body.error) return { ok: false, text: body.error.message || `工具 ${name} 调用失败` };
+  const text = (body.result?.content || [])
+    .map((c) => (typeof c.text === "string" ? c.text : ""))
+    .filter(Boolean)
+    .join("\n");
+  return { ok: body.result?.isError !== true, text };
+}
+
 /**
  * Async MCP handler extending `handleTedcubMcpRequest` with conditionally mounted external plugins
  * (e.g., `ios-simulator`: 0 tools exposed when disabled, 3 compact tools when enabled).
@@ -860,11 +984,7 @@ export function handleTedcubMcpRequest(
 export async function handleTedcubMcpRequestAsync(
   kernel: SopKernel,
   payload: unknown,
-  context?: {
-    defaultRoomId?: string;
-    defaultPersonaId?: string;
-    iosSimulatorPlugin?: IosSimulatorPluginManager | null;
-  },
+  context?: TedcubToolSurfaceContext,
 ): Promise<McpHttpResult> {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     return jsonRpcError(null, -32600, "Invalid JSON-RPC request object");
@@ -875,11 +995,18 @@ export async function handleTedcubMcpRequestAsync(
   const simPlugin = context?.iosSimulatorPlugin ?? null;
   const simEnabled = Boolean(simPlugin?.isEnabled());
 
+  const isManagerCaller =
+    Boolean(context?.workspaceHost) && tierOf(kernel, context?.defaultRoomId) === "sudo";
+
+  const hostCtx: HostToolContext = {
+    kernel,
+    roomId: context?.defaultRoomId,
+    personaId: context?.defaultPersonaId,
+    runtimeHost: context?.runtimeHost ?? null,
+  };
+
   if (method === "tools/list") {
-    const tools = simEnabled
-      ? [...TEDCUB_MCP_TOOLS, ...IOS_SIMULATOR_MCP_TOOLS]
-      : TEDCUB_MCP_TOOLS;
-    return jsonRpcResult(req.id, { tools });
+    return jsonRpcResult(req.id, { tools: listTedcubToolSurface(kernel, context) });
   }
 
   if (method === "tools/call") {
@@ -888,6 +1015,28 @@ export async function handleTedcubMcpRequestAsync(
       arguments?: Record<string, unknown>;
     };
     const toolName = String(params.name || "").trim();
+    const hostRes = await executeHostTool(
+      toolName,
+      hostCtx,
+      (params.arguments && typeof params.arguments === "object" ? params.arguments : {}) as Record<string, unknown>,
+    );
+    if (hostRes) {
+      return jsonRpcResult(req.id, hostRes.ok ? toolOk(hostRes.text) : toolErr(hostRes.text));
+    }
+    if (toolName === "tedcub_workspace") {
+      if (!isManagerCaller || !context?.workspaceHost) {
+        return jsonRpcResult(req.id, toolErr("权限不足：只有被老板任命为「主管」的搭档才能使用 tedcub_workspace。"));
+      }
+      const wsArgs = (params.arguments && typeof params.arguments === "object"
+        ? params.arguments
+        : {}) as WorkspaceToolParams;
+      try {
+        const res = await executeWorkspaceTool(kernel, context.defaultRoomId, wsArgs, context.workspaceHost);
+        return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+      } catch (err) {
+        return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      }
+    }
     if (
       toolName === "tedcub_ios_sim_device" ||
       toolName === "tedcub_ios_sim_control" ||
@@ -896,7 +1045,7 @@ export async function handleTedcubMcpRequestAsync(
       if (!simPlugin || !simEnabled) {
         return jsonRpcResult(
           req.id,
-          toolErr("iOS 模拟器插件当前未安装或未启用，请先在「设置 → 插件」中安装并开启。"),
+          toolErr("iOS 模拟器插件当前未安装或未启用，请先在「设置 → 插件与架构透视」中安装并开启。"),
         );
       }
       const args = (params.arguments && typeof params.arguments === "object"

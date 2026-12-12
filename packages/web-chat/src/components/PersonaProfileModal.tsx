@@ -9,6 +9,7 @@ import {
 import { isEphemeralSquadPersona } from "../plugins/squad-board";
 import { useAppPreferences } from "../preferences";
 import { PersonaAvatar, PixelAvatarEditor } from "./PersonaAvatar";
+import { MANAGER_PRIVILEGE_LINE, useIsManagerName } from "../utils/manager-registry";
 
 function cleanBio(persona: Persona): string {
   const raw = (persona.bio || "").trim();
@@ -48,6 +49,7 @@ export function PersonaProfileModal({
   const [name, setName] = useState("");
   const [avatar, setAvatar] = useState("");
   const [bio, setBio] = useState("");
+  const isManagerPersona = useIsManagerName(persona?.name);
   const [saving, setSaving] = useState(false);
   const [togglingContacts, setTogglingContacts] = useState(false);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
@@ -265,6 +267,13 @@ export function PersonaProfileModal({
                   className="w-full resize-none rounded-xl border border-slate-200 px-3 py-2 text-xs leading-relaxed text-slate-800 outline-none focus:border-slate-400"
                 />
               </div>
+
+              {persona && isManagerPersona && (
+                <div className="rounded-xl border border-rose-200/80 bg-rose-50/70 px-3 py-2 text-[11.5px] leading-relaxed text-rose-700">
+                  <span className="font-semibold">主管特权</span>
+                  <span className="ml-1.5">{MANAGER_PRIVILEGE_LINE}</span>
+                </div>
+              )}
 
               {inlineNotice && (
                 <p role="status" className="text-[11.5px] leading-relaxed text-slate-500">

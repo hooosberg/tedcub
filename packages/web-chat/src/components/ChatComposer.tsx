@@ -39,6 +39,7 @@ import {
 } from "../composer";
 import { useAppPreferences } from "../preferences";
 import { shellBridge, type NativePickedLocalPathItem } from "../shell-bridge";
+import { computeScrollIntoContainerTop } from "../utils/room-status";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const MAX_TEXTAREA_HEIGHT_PX = 180;
@@ -214,6 +215,7 @@ export function ChatComposer({
   onAttachmentsChange,
   onSubmit,
   onStop,
+  onRequestStopByEsc,
   onSelectModel,
   onOpenModelSettings,
   onSelectAuthPreset,
@@ -251,6 +253,7 @@ export function ChatComposer({
   ) => void;
   onSubmit: () => void;
   onStop?: () => void;
+  onRequestStopByEsc?: () => void;
   onSelectModel?: (modelId: string, mode?: LlmProviderMode) => Promise<void> | void;
   onOpenModelSettings?: () => void;
   onSelectAuthPreset?: (preset: PermissionProfilePreset) => Promise<void> | void;
@@ -749,11 +752,23 @@ export function ChatComposer({
   useEffect(() => {
     if (!activeTrigger || suggestions.length === 0) return;
     const container = mentionListRef.current;
-    if (!container) return;
+    if (!container || container.clientHeight <= 0) return;
     const target = container.querySelector<HTMLElement>(
       `[data-suggestion-idx="${activeSuggestionIdx}"]`,
     );
-    target?.scrollIntoView({ block: "nearest" });
+    if (!target) return;
+    const containerRect = container.getBoundingClientRect();
+    const targetRect = target.getBoundingClientRect();
+    const nextTop = computeScrollIntoContainerTop({
+      scrollTop: container.scrollTop,
+      containerTop: containerRect.top,
+      containerBottom: containerRect.bottom,
+      itemTop: targetRect.top,
+      itemBottom: targetRect.bottom,
+    });
+    if (nextTop !== null) {
+      container.scrollTop = nextTop;
+    }
   }, [activeTrigger, suggestions.length, activeSuggestionIdx]);
 
   return (
@@ -1074,12 +1089,14 @@ export function ChatComposer({
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (activeTrigger && e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setActiveCaret(null);
                 return;
               }
-              if (e.key === "Escape" && streaming && onStop) {
+              if (e.key === "Escape" && streaming && (onRequestStopByEsc || onStop)) {
                 e.preventDefault();
-                onStop();
+                e.stopPropagation();
+                (onRequestStopByEsc || onStop)!();
                 return;
               }
               if (activeTrigger && suggestions.length > 0) {
@@ -1650,9 +1667,9 @@ export function ChatComposer({
                 }}
                 title={
                   language === "en"
-                    ? "Send & merge into current task (Enter · Esc to stop)"
+                    ? "Send follow-up into current task (Enter · Esc to stop)"
                     : isZh
-                      ? "断点追加发送，合并到当前任务继续推进 (Enter · 按 Esc 仅停止)"
+                      ? "发送追问，合并到当前任务继续 (Enter · 按 Esc 停止)"
                       : "Send follow-up to steer current task (Enter · Esc to stop)"
                 }
                 className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-full bg-blue-600 px-3 text-xs font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"

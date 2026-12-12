@@ -194,6 +194,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var window: NSWindow!
     private var webView: WKWebView!
     private var spawnedServerProcess: Process?
+    private var isAppTerminating = false
+    private var forceDistNextSpawn = false
+    private var lastSpawnUsedTsx = false
     private let permissionPanel = PermissionDragPanelController()
     private var appearanceObservation: NSKeyValueObservation?
     private var lastReportedSystemAppearance: String?
@@ -362,6 +365,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        isAppTerminating = true
         DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         appearanceObservation?.invalidate()
@@ -855,9 +859,22 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }
     }
 
-    private func spawnAndWaitForCore() {
+    private func spawnAndWaitForCore(allowDistFallback: Bool = true) {
         if self.spawnLocalCoreServer() {
             self.waitForHealth(attemptsLeft: 40) { ready in
+                if !ready, allowDistFallback, self.lastSpawnUsedTsx, let root = self.findPrototypeRoot(),
+                   FileManager.default.fileExists(atPath: (root as NSString).appendingPathComponent("packages/server/dist/server.mjs")) {
+                    // Brick guard: freshly edited source failed to boot via tsx → fall back to the last good bundle.
+                    NSLog("[Tedcub] Core failed to boot from source; falling back to prebuilt dist bundle.")
+                    if let proc = self.spawnedServerProcess, proc.isRunning {
+                        self.terminateProcessTree(rootPid: proc.processIdentifier)
+                    }
+                    self.forceDistNextSpawn = true
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                        self.spawnAndWaitForCore(allowDistFallback: false)
+                    }
+                    return
+                }
                 DispatchQueue.main.async {
                     if ready {
                         self.webView.load(URLRequest(url: self.targetAppURL))
@@ -1252,10 +1269,13 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         }()
         let sourceMtimeMs = computeExpectedBackendSourceMtimeMs(rootDir: root)
         let canUsePrebuiltDist = distExists && (
+            forceDistNextSpawn ||
             isEmbeddedRoot ||
             !fm.fileExists(atPath: tsxCli) ||
             distMtimeMs + 1000.0 >= sourceMtimeMs
         )
+        forceDistNextSpawn = false
+        lastSpawnUsedTsx = !canUsePrebuiltDist
 
         let launchArgs: [String]
         if canUsePrebuiltDist {
@@ -1269,7 +1289,10 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let logDir = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/Tedcub")
         try? fm.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logFile = (logDir as NSString).appendingPathComponent("core.log")
-        fm.createFile(atPath: logFile, contents: nil)
+        // Append, never truncate: crash evidence from the previous core run must survive respawns.
+        if !fm.fileExists(atPath: logFile) {
+            fm.createFile(atPath: logFile, contents: nil)
+        }
         let logHandle = FileHandle(forWritingAtPath: logFile)
         logHandle?.seekToEndOfFile()
 
@@ -1301,6 +1324,8 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             migrateLegacyDevDataIfNeeded(prototypeRoot: root, targetDataDir: appSupportData)
         }
         env["TEDCUB_DATA_DIR"] = appSupportData
+        // Lets the core offer the self-iteration `tedcub_restart_core` tool (exit 75 → shell respawns it).
+        env["TEDCUB_SHELL_SUPERVISED"] = "1"
         if (env["TEDCUB_USER_DOCUMENTS_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let docsUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             env["TEDCUB_USER_DOCUMENTS_DIR"] = docsUrl.path
@@ -1310,6 +1335,19 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         if let handle = logHandle {
             proc.standardOutput = handle
             proc.standardError = handle
+        }
+
+        proc.terminationHandler = { [weak self] finished in
+            guard let self = self else { return }
+            // Exit code 75 = core asked for a deferred self-restart after all rooms went idle.
+            guard finished.terminationStatus == 75, !self.isAppTerminating else { return }
+            NSLog("[Tedcub] Core requested self-restart (exit 75); respawning.")
+            DispatchQueue.main.async {
+                self.loadStartupSplash(subtitle: "内核已更新，正在重启本地核心服务…")
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.8) {
+                self.spawnAndWaitForCore()
+            }
         }
 
         do {

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from "react";
 import { ArrowRight, ArrowUp, CheckCircle2, Loader2, Megaphone, AlertCircle } from "lucide-react";
 import type { ChatMessage, Persona, VirtualRoom } from "../api";
+import { formatDurationCompact } from "../utils/execution-status";
 import { MarkdownRenderer } from "./MarkdownRenderer";
 import { PersonaAvatar } from "./PersonaAvatar";
 
@@ -198,7 +199,7 @@ export function GroupReviewStage({
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-emerald-700">
                               <CheckCircle2 className="h-3 w-3" />
                               {op.meta?.durationMs
-                                ? `${(op.meta.durationMs / 1000).toFixed(1)}s`
+                                ? formatDurationCompact(op.meta.durationMs)
                                 : "已完成"}
                             </span>
                           )}
@@ -287,7 +288,7 @@ export function GroupReviewStage({
                             : m.status === "error"
                               ? "异常"
                               : m.durationMs
-                                ? `${(m.durationMs / 1000).toFixed(1)}s`
+                                ? formatDurationCompact(m.durationMs)
                                 : "已完成"}
                       </span>
                     </div>

@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import React, { useEffect, useMemo, useState } from "react";
 import { Check, CheckSquare, ChevronDown, ChevronUp, Plus, Search, Trash2, Users, X } from "lucide-react";
 import { createRandomPixelAvatar, type Persona, type VirtualRoom } from "../api";
@@ -609,6 +610,7 @@ export const ContactsSidebar = React.memo(function ContactsSidebar({
 
       {/* Right-Click Context Menu */}
       {contextMenu && (
+        createPortal(
         <div
           role="menu"
           style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
@@ -667,7 +669,9 @@ export const ContactsSidebar = React.memo(function ContactsSidebar({
                   : "移出通讯录"}
             </span>
           </button>
-        </div>
+        </div>,
+        document.body,
+      )
       )}
     </aside>
   );

@@ -5,6 +5,7 @@ import {
   buildDoneSummary,
   classifyExecutionPhase,
   classifyToolStepPhase,
+  formatDurationCompact,
   formatExecutionStepTitle,
   getPhasePhrases,
 } from "./execution-status";
@@ -207,4 +208,24 @@ test("getPhasePhrases & buildDoneSummary & formatExecutionStepTitle produce bili
     language: "en",
   });
   assert.equal(doneThinkOnly, "Thought for 2.1s");
+});
+
+test("formatDurationCompact rolls over cleanly from ms to s, m, and h", () => {
+  assert.equal(formatDurationCompact(0), "0ms");
+  assert.equal(formatDurationCompact(450), "450ms");
+  assert.equal(formatDurationCompact(2100), "2.1s");
+  assert.equal(formatDurationCompact(59_900), "59.9s");
+  assert.equal(formatDurationCompact(59_960), "1m 00s");
+  assert.equal(formatDurationCompact(60_000), "1m 00s");
+  assert.equal(formatDurationCompact(65_000), "1m 05s");
+  assert.equal(formatDurationCompact(3_599_000), "59m 59s");
+  assert.equal(formatDurationCompact(3_600_000), "1h 00m 00s");
+  assert.equal(formatDurationCompact(3_665_000), "1h 01m 05s");
+
+  const doneLong = buildDoneSummary({
+    steps: [{ id: "1", kind: "thinking", title: "深度推理中", state: "done" }],
+    totalDurationMs: 3_665_000,
+    language: "zh-CN",
+  });
+  assert.equal(doneLong, "已思考 1h 01m 05s");
 });

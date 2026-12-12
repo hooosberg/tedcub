@@ -343,7 +343,7 @@ export interface SegmentResponse {
 
 export type TrashCharacterItem = VirtualRoom & {
   messageCount: number;
-  trashReason?: "unfollowed" | "chat_cleared";
+  trashReason?: "unfollowed" | "chat_cleared" | "hidden";
   trashedAt?: string;
 };
 
@@ -591,7 +591,7 @@ export interface RoomTurnStatusEvent {
   type: "turn_status";
   roomId: string;
   runId: string;
-  source?: "chat" | "schedule";
+  source?: "chat" | "schedule" | "dispatch";
   status: "running" | "waiting_approval" | "completed" | "aborted" | "error";
   startedAt?: number;
   room?: VirtualRoom;
@@ -656,6 +656,8 @@ export interface GlobalTurnEventsHandlers {
   onSchedulerTriggered?: (ev: SchedulerTriggeredEvent) => void;
   onPluginOpenPane?: (ev: PluginOpenPaneEvent) => void;
   onRoomUpdated?: (room: VirtualRoom) => void;
+  onRoomDeleted?: (roomId: string) => void;
+  onRoomMessagesUpdated?: (ev: { roomId: string; room?: VirtualRoom }) => void;
 }
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -1442,12 +1444,34 @@ export const api = {
         // Ignore malformed frame
       }
     };
+    const onRoomDeleted = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as { roomId?: string };
+        if (data?.roomId) {
+          handlers.onRoomDeleted?.(data.roomId);
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
+    const onRoomMessagesUpdated = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as { roomId?: string; room?: VirtualRoom };
+        if (data?.roomId) {
+          handlers.onRoomMessagesUpdated?.({ roomId: data.roomId, room: data.room });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
     es.addEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
     es.addEventListener("turn_status", onTurnStatus as EventListener);
     es.addEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
     es.addEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
     es.addEventListener("plugin_open_pane", onPluginOpenPane as EventListener);
     es.addEventListener("room_updated", onRoomUpdated as EventListener);
+    es.addEventListener("room_deleted", onRoomDeleted as EventListener);
+    es.addEventListener("room_messages_updated", onRoomMessagesUpdated as EventListener);
     return () => {
       es.removeEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
       es.removeEventListener("turn_status", onTurnStatus as EventListener);
@@ -1455,6 +1479,8 @@ export const api = {
       es.removeEventListener("scheduler_triggered", onSchedulerTriggered as EventListener);
       es.removeEventListener("plugin_open_pane", onPluginOpenPane as EventListener);
       es.removeEventListener("room_updated", onRoomUpdated as EventListener);
+      es.removeEventListener("room_deleted", onRoomDeleted as EventListener);
+      es.removeEventListener("room_messages_updated", onRoomMessagesUpdated as EventListener);
       es.close();
     };
   },
@@ -1924,6 +1950,7 @@ export const api = {
       removeDirectory?: string;
       autoBindFocusDir?: boolean;
       clearSessionGrants?: boolean;
+      removeSessionGrant?: string;
       reset?: boolean;
     },
   ) =>

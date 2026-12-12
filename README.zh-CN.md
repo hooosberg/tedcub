@@ -46,7 +46,9 @@
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.20）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.21）</strong></summary>
+
+- **v0.1.21 — 三层跨房权限、双通道工具单一真源、回合内水位接力、回收站统一与零隐私发版硬门**：新增唯一跨房权限闸门（`room-access.ts`，老板 Root / 主管 Sudo / 员工 User 三层）并由 MCP 与原生工具双通道共用，新增主管专用 `tedcub_workspace` 单向派单、多主管平等会商护栏、主管红框头像与升降职、侧栏统一激活排序及深色模式 75 处补全；合并 `mcp-bridge.ts` 与直连 `tools.ts` 为唯一 `tedcub_*` 工具面并补齐受控 `run_command`；落地回合内水位接力（`turn-watermark.ts` 携带推理结论与已读/已改文件清单换段、触顶 0-工具收尾汇报）、有界防中断续跑、`tedcub_restart_core` 空闲平滑自重启与 `scripts/detach.mjs` 独立后台脱离器；统一聊天隐藏与回收站三层机制（批量 `trash`/`restore` 与温和提示文案），修复 `@` 浮层滚动穿透，新增 `Esc` 中止二次确认与 `ms → s → Xm XXs → Xh XXm XXs` 耗时进位；同时焊死全链路零隐私硬门（公开 DMG 强制匿名 Ad-hoc 签名 + `build-dmg.sh` 自动化验尸门 + `export-oss.mjs` 证书/密钥防火墙 + 设置页隐藏原始 Bundle ID）。
 
 - **v0.1.20 — 默认保底工作目录、定时状态徽标与独立产品单向导流**：新增跨平台默认保底工作目录解析（优先系统「文稿/Tedcub」，遇 macOS TCC 权限拦截时静默退回 `~/Tedcub`），保持按房权限收敛与 System 前缀 KV 缓存零抖动；定时插件新增当天/过期状态徽标并过滤已完成内部 `self_check` 噪声；精简通用设置与插件弹窗文案，并在关于页、欢迎引导底栏与双语 README 补齐同作者 Mac 效率工具单向导流与 UTM 归因。
 

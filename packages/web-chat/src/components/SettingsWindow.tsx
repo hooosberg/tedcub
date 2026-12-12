@@ -256,9 +256,6 @@ export function SettingsWindow({
               <Dialog.Title className="text-[14px] font-semibold tracking-tight text-slate-900">
                 {t("settings.title")}
               </Dialog.Title>
-              <div className="mt-0.5 truncate font-mono text-[10.5px] text-slate-400">
-                {health?.llm.model || "Tedcub"}
-              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto px-3 py-0.5">
@@ -357,31 +354,15 @@ export function SettingsWindow({
               </div>
               </div>
             </div>
-
-            {(health?.app?.displayVersion || health?.sopCore?.version) && (
-              <div className="mx-3 mt-2 space-y-0.5 border-t border-slate-200/70 px-2 pt-2.5 font-mono text-[10.5px] text-slate-400">
-                {health?.app?.displayVersion && (
-                  <div>Tedcub {health.app.displayVersion}</div>
-                )}
-                {health?.sopCore?.version && (
-                  <div>SOP Core v{health.sopCore.version}</div>
-                )}
-              </div>
-            )}
           </nav>
 
           {/* Right Content Stage */}
           <div className="flex min-w-0 flex-1 flex-col overflow-hidden bg-white">
-            {/* Clean Panel Header */}
-            <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-6 py-4">
-              <div className="min-w-0">
-                <h2 className="truncate text-[15px] font-semibold text-slate-900">
-                  {t(activeMeta.labelKey)}
-                </h2>
-                <p className="mt-0.5 truncate text-[11.5px] text-slate-500">
-                  {t(activeMeta.subtitleKey)}
-                </p>
-              </div>
+            {/* Minimalist Single-Row Panel Header */}
+            <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-6 py-3.5">
+              <h2 className="min-w-0 truncate text-[15px] font-semibold text-slate-900">
+                {t(activeMeta.labelKey)}
+              </h2>
               <Dialog.Close asChild>
                 <button
                   type="button"
@@ -498,7 +479,6 @@ export function SettingsWindow({
                   health={health}
                   updateState={appUpdateState}
                   onUpdateStateChange={onAppUpdateStateChange}
-                  onOpenAiSetup={() => onTabChange("model")}
                 />
               )}
             </div>

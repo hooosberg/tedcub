@@ -481,9 +481,23 @@ export function getPhasePhrases(phase: ExecutionPhase, language: AppLanguage): s
 }
 
 export function formatDurationCompact(ms?: number): string {
-  if (ms === undefined || ms === null) return "";
-  if (ms < 1000) return `${ms}ms`;
-  return `${(ms / 1000).toFixed(1)}s`;
+  if (ms === undefined || ms === null || !Number.isFinite(ms)) return "";
+  const safeMs = Math.max(0, ms);
+  if (safeMs < 1000) return `${Math.round(safeMs)}ms`;
+  const totalTenths = Math.round(safeMs / 100);
+  if (totalTenths < 600) {
+    return `${(totalTenths / 10).toFixed(1)}s`;
+  }
+  const totalSec = safeMs < 60_000 ? 60 : Math.floor(safeMs / 1000);
+  if (totalSec < 3600) {
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${String(secs).padStart(2, "0")}s`;
+  }
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return `${hours}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
 }
 
 export function buildDoneSummary(params: {

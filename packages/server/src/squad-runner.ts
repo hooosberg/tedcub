@@ -18,7 +18,12 @@ import {
   type TaskPlanStep,
   type VirtualRoom,
 } from "@chat-sop/sop-kernel";
-import type { ChatSopEngine } from "@chat-sop/harness-pi";
+import {
+  isManagerPersona,
+  tierOf,
+  tierOfRoom,
+  type ChatSopEngine,
+} from "@chat-sop/harness-pi";
 import type { ActiveTurnHub } from "./active-turns.js";
 
 export type SquadStreamEvent =
@@ -1210,6 +1215,23 @@ export class SquadPipelineRunner {
         : undefined,
     );
 
+    // Only Supervisors (sudo) may initiate group creation or squad task pipelines.
+    if (sourceRoom.kind === "direct") {
+      if (tierOfRoom(sourceRoom) !== "sudo") {
+        throw new Error(
+          isEn
+            ? "Only managers can create groups or start squad pipelines; regular employees cannot."
+            : "只有「主管」才能发起建群派单，普通员工无权建群。",
+        );
+      }
+    } else if (!leadPersona || !isManagerPersona(this.deps.kernel, leadPersona.id)) {
+      throw new Error(
+        isEn
+          ? "Only a manager Lead can run a squad pipeline in a group."
+          : "只有「主管」担任主控时才能在群内发起任务脑图派单。",
+      );
+    }
+
     // Halt any prior in-flight flow on this room cleanly
     await this.stopFlowByRoom(sourceRoom.id, "group", {
       reason: "superseded_by_new_squad",
@@ -1383,6 +1405,14 @@ export class SquadPipelineRunner {
           (baseTarget.length >= 1 && normalizePersonBaseName(p.name) === baseTarget));
       const existing = sourceRoom.personas.find(matchFn) || latestPersonas.find(matchFn);
 
+      if (existing && isManagerPersona(this.deps.kernel, existing.id)) {
+        throw new Error(
+          isEn
+            ? `Cannot assign fellow manager "${existing.name}" as a squad pipeline delegate. Use a peer group (@ or tedcub-review) instead.`
+            : `不能将另一位「主管」（${existing.name}）拉入任务流水线节点派单；主管之间请使用平等会商群或直接 @ 协作。`,
+        );
+      }
+
       if (existing) {
         resolvedPersonas.push(existing);
         newlyResolvedDelegates.push(existing);
@@ -1468,11 +1498,30 @@ export class SquadPipelineRunner {
         ...(leadPersona ? [leadPersona.id] : []),
         ...newlyResolvedDelegates.map((p) => p.id),
       ];
+      const inheritedAuthState = sourceRoom.authState
+        ? {
+            preset: sourceRoom.authState.preset,
+            ...(sourceRoom.authState.capabilities
+              ? {
+                  capabilities: {
+                    ...sourceRoom.authState.capabilities,
+                    orchestrate: "deny" as const,
+                  },
+                }
+              : {}),
+            ...(sourceRoom.authState.allowedDirectories
+              ? { allowedDirectories: [...sourceRoom.authState.allowedDirectories] }
+              : {}),
+            autoBindFocusDir: sourceRoom.authState.autoBindFocusDir,
+            updatedAt: new Date().toISOString(),
+          }
+        : undefined;
       groupRoom = this.deps.kernel.createGroupFromPersonas({
         name: plan.projectTitle,
         goal: plan.mainBrief,
         leadPersonaId: leadPersona?.id,
         personaIds: memberIds,
+        ...(inheritedAuthState ? { authState: inheritedAuthState } : {}),
       });
       groupRoom = this.deps.kernel.updateRoom(groupRoom.id, {
         sharedBrief: plan.mainBrief,
@@ -1958,8 +2007,15 @@ export class SquadPipelineRunner {
             }
           }
 
-          if (!p || !subRoomId) {
-            const errMsg = isEn ? "Member workspace unavailable" : "未找到该成员的工作会话";
+          const isBlockedManagerTarget = Boolean(subRoomId && tierOf(this.deps.kernel, subRoomId) === "sudo");
+          if (!p || !subRoomId || isBlockedManagerTarget) {
+            const errMsg = isBlockedManagerTarget
+              ? isEn
+                ? "Cannot dispatch to another manager room as a squad node"
+                : "不能唤醒其他主管房间作为任务流水线节点"
+              : isEn
+                ? "Member workspace unavailable"
+                : "未找到该成员的工作会话";
             record.members[i] = {
               ...mState,
               status: "error",

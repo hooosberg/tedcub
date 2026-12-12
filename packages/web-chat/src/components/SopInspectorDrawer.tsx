@@ -107,9 +107,13 @@ export function SopInspectorDrawer({
   if (!open) return null;
 
   const activeSegment = room?.segments.find((s) => s.segmentId === room.activeSegmentId);
-  const softLimit = health?.kernelConfig.rolloverSoftTokenLimit ?? 12000;
+  const softLimit = health?.kernelConfig.rolloverSoftTokenLimit ?? 60000;
   const segTokens = activeSegment?.estimatedTokens ?? 0;
-  const meterPercent = Math.min(100, Math.round((segTokens / softLimit) * 100));
+  const meterPercent = Math.min(100, Math.round((segTokens / Math.max(1, softLimit)) * 100));
+  const latestRoomTrace = room
+    ? traces.find((tr) => tr.roomId === room.id && tr.segmentId === room.activeSegmentId) ||
+      traces.find((tr) => tr.roomId === room.id)
+    : undefined;
 
   const handleSync = async (source: "local" | "upstream") => {
     setSyncing(source);
@@ -274,28 +278,43 @@ export function SopInspectorDrawer({
                   </div>
                 </div>
 
-                <div className="space-y-2 rounded-xl border border-slate-200/80 bg-white p-3">
-                  <div className="flex items-center justify-between">
+                <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-white p-3">
+                  <div className="flex items-center justify-between gap-2">
                     <span className="font-medium text-slate-700">
-                      无感切段水位 · {room.activeSegmentId}
+                      切段估算计数 · {room.activeSegmentId}
                     </span>
-                    <span className="font-mono text-[11px] text-slate-500">
-                      {segTokens} / {softLimit} tok
+                    <span className="font-mono text-[11px] tabular-nums text-slate-500">
+                      ~{segTokens.toLocaleString()} / {softLimit.toLocaleString()} tok
                     </span>
                   </div>
-                  <div className="h-2 overflow-hidden rounded-full bg-slate-100">
+                  <div className="h-1.5 overflow-hidden rounded-full bg-slate-100">
                     <div
                       className="h-full rounded-full bg-slate-900 transition-[width] duration-200"
                       style={{ width: `${meterPercent}%` }}
                     />
                   </div>
-                  <div className="flex items-center justify-between pt-1 text-[11px] text-slate-500">
-                    <span>
-                      已完整归档 {room.segments.length} 段
-                      {activeSegment?.cliSessionId
-                        ? ` · CLI ${activeSegment.cliSessionId.slice(0, 8)}`
-                        : ""}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-500">
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10.5px]">
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                        {room.segments.length} 段
+                      </span>
+                      {activeSegment?.cliSessionId && (
+                        <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                          CLI {activeSegment.cliSessionId.slice(0, 8)}
+                        </span>
+                      )}
+                      {latestRoomTrace &&
+                        (latestRoomTrace.contextStats.inputTokens > 0 ||
+                          latestRoomTrace.contextStats.outputTokens > 0) && (
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 text-slate-600">
+                            末轮 in:{latestRoomTrace.contextStats.inputTokens.toLocaleString()}
+                            {latestRoomTrace.contextStats.cacheReadTokens
+                              ? ` cache:${latestRoomTrace.contextStats.cacheReadTokens.toLocaleString()}`
+                              : ""}
+                            {" "}out:{latestRoomTrace.contextStats.outputTokens.toLocaleString()}
+                          </span>
+                        )}
+                    </div>
                     <button
                       type="button"
                       onClick={async () => {
@@ -318,7 +337,7 @@ export function SopInspectorDrawer({
                   <div className="text-[11px] font-medium text-slate-400">关联逻辑资产</div>
                   {room.assets.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-slate-200 p-3 text-slate-400">
-                      不绑物理目录；对话触及文件或工具时自动登记索引
+                      暂无
                     </div>
                   ) : (
                     room.assets.map((a) => (
@@ -403,7 +422,7 @@ export function SopInspectorDrawer({
                 )}
                 {health?.sopCore.driftDetected && (
                   <div className="rounded-lg bg-amber-50 px-2 py-1 text-[11px] text-amber-800 ring-1 ring-amber-200/70">
-                    检测到本地 SOP.md 内核有新变化（当前对话已热生效，可随时点下方按钮刷新内置镜像）
+                    本地内核有未同步变动
                   </div>
                 )}
               </div>
@@ -460,8 +479,8 @@ export function SopInspectorDrawer({
                   }`}
                 >
                   {updateCheck.updateAvailable
-                    ? `发现上游新提交 ${updateCheck.remoteCommitSha}（当前镜像 ${updateCheck.vendorCommitSha || "-"}），可点击上方「同步 GitHub 上游」升级。`
-                    : `已是最新 SOP.md 上游版本（${updateCheck.remoteCommitSha || updateCheck.vendorCommitSha || "-"}）。`}
+                    ? `上游新提交 ${updateCheck.remoteCommitSha}（镜像 ${updateCheck.vendorCommitSha || "-"}）`
+                    : `已最新（${updateCheck.remoteCommitSha || updateCheck.vendorCommitSha || "-"}）`}
                 </div>
               )}
               {graphValidation && (
@@ -563,7 +582,7 @@ export function SopInspectorDrawer({
               onSubmit={handleAppendTrail}
               className="space-y-2 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3"
             >
-              <div className="font-medium text-slate-700">写入新痕量 (`cmd_trail`)</div>
+              <div className="font-medium text-slate-700">新增痕量</div>
               <div className="flex gap-1.5">
                 <select
                   value={trailSign}
@@ -607,7 +626,7 @@ export function SopInspectorDrawer({
                     onChange={(e) => setTrailTargetHub(e.target.checked)}
                     className="h-3.5 w-3.5 accent-slate-900"
                   />
-                  <span>写入个人全局中枢（默认仅写本地沙盒 `data/trails.log`）</span>
+                  <span>同步至全局中枢</span>
                 </label>
               )}
               <button
@@ -618,8 +637,8 @@ export function SopInspectorDrawer({
                 {submittingTrail
                   ? "写入中…"
                   : hub?.connected && trailTargetHub
-                    ? "沉淀到个人全局中枢 trails.log"
-                    : "沉淀到本地沙盒 trails.log"}
+                    ? "写入全局中枢"
+                    : "写入本地痕量"}
               </button>
             </form>
 
@@ -658,10 +677,7 @@ export function SopInspectorDrawer({
               <div className="space-y-2 rounded-xl border border-rose-200/80 bg-rose-50/45 p-3">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-semibold text-rose-800">
-                    工具与 MCP 异常日志（{toolErrors.length}）
-                  </span>
-                  <span className="font-mono text-[10px] text-rose-500">
-                    data/diagnostics/tool-errors.jsonl
+                    工具与 MCP 异常（{toolErrors.length}）
                   </span>
                 </div>
                 <div className="max-h-44 space-y-1.5 overflow-y-auto pr-0.5">
@@ -692,8 +708,8 @@ export function SopInspectorDrawer({
 
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-mono text-[11px] text-slate-400">
-                  data/diagnostics/traces.jsonl
+                <span className="font-medium text-slate-600">
+                  运行轨迹（{traces.length}）
                 </span>
                 <div className="flex items-center gap-1.5">
                   <button
@@ -731,9 +747,7 @@ export function SopInspectorDrawer({
                 if (visibleTraces.length === 0) {
                   return (
                     <div className="py-8 text-center text-slate-400">
-                      {diagOnlyErrors
-                        ? "当前运行轨迹中没有异常或拦截记录"
-                        : "发送消息后这里会记录 SOP 激活耗时、TTFT 与模型延迟"}
+                      {diagOnlyErrors ? "暂无异常记录" : "暂无运行轨迹"}
                     </div>
                   );
                 }

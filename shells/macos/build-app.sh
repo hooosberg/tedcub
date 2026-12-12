@@ -69,6 +69,8 @@ if [[ "${TEDCUB_EMBED_SERVER:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "
   fi
   for pkg in sop-kernel harness-auth provider-plugins harness-pi server; do
     rsync -a --exclude 'verify-*.ts' --exclude 'monkey-ablation-runner.ts' --exclude '*.log' --exclude 'node_modules' \
+      --exclude '.env' --exclude '.env.*' --exclude '*.db' --exclude '*.db-*' --exclude '*.sqlite*' \
+      --exclude 'data' --exclude 'runs' --exclude '.tedcub' \
       "${PROTOTYPE_DIR}/packages/${pkg}/" "${EMBED_DIR}/packages/${pkg}/"
   done
   mkdir -p "${EMBED_DIR}/packages/web-chat"
@@ -81,6 +83,9 @@ if [[ "${TEDCUB_EMBED_SERVER:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "
     rsync -a --exclude '.cache' --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
       "${PROTOTYPE_DIR}/skills/" "${EMBED_DIR}/skills/"
   fi
+  # Long-job detach launcher exposed to agents as $TEDCUB_DETACH_SCRIPT
+  mkdir -p "${EMBED_DIR}/scripts"
+  cp "${PROTOTYPE_DIR}/scripts/detach.mjs" "${EMBED_DIR}/scripts/detach.mjs"
   # Copy runtime node_modules (excluding dev/frontend-only build caches)
   rsync -a --exclude '.cache' "${PROTOTYPE_DIR}/node_modules/" "${EMBED_DIR}/node_modules/"
 else
@@ -88,16 +93,28 @@ else
   rm -rf "${EMBED_DIR}"
 fi
 
-# Prefer local Apple Development signing identity (stable Team+BundleID for macOS TCC memory across rebuilds);
-# fall back cleanly to ad-hoc signing with explicit identifier when no Apple Development cert is present.
+# Public standalone DMG / stripped builds MUST use ad-hoc signing (`--sign -`) so no personal Apple ID
+# name or TeamIdentifier leaks into distributed binaries.
+# Local dev builds still prefer Apple Development signing identity for stable macOS TCC memory across rebuilds.
 BUNDLE_ID="com.hooosberg.tedcub"
+FORCE_ADHOC_SIGN=0
+if [[ "${TEDCUB_ADHOC_SIGN:-0}" == "1" || "${TEDCUB_STRIP_LOCAL_PATH:-0}" == "1" || "${TEDCUB_EMBED_SERVER:-0}" == "1" ]]; then
+  FORCE_ADHOC_SIGN=1
+fi
 if command -v codesign >/dev/null 2>&1; then
-  DEV_SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk '{print $2}' || true)"
+  DEV_SIGN_ID=""
+  if [[ "${FORCE_ADHOC_SIGN}" != "1" ]]; then
+    DEV_SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | grep "Apple Development" | head -n 1 | awk '{print $2}' || true)"
+  fi
   if [[ -n "${DEV_SIGN_ID}" ]]; then
-    echo "[Tedcub macOS] Signing with Apple Development identity (stable TCC identity)..."
+    echo "[Tedcub macOS] Signing with Apple Development identity (stable local TCC identity)..."
     codesign --force --deep --sign "${DEV_SIGN_ID}" --identifier "${BUNDLE_ID}" --options runtime "${APP_BUNDLE}"
   else
-    echo "[Tedcub macOS] No Apple Development cert found; falling back to ad-hoc signing..."
+    if [[ "${FORCE_ADHOC_SIGN}" == "1" ]]; then
+      echo "[Tedcub macOS] Public/standalone build: signing anonymously with ad-hoc signature (--sign -)..."
+    else
+      echo "[Tedcub macOS] No Apple Development cert found; falling back to ad-hoc signing..."
+    fi
     codesign --force --deep --sign - --identifier "${BUNDLE_ID}" "${APP_BUNDLE}"
   fi
   codesign --verify --deep --strict "${APP_BUNDLE}"

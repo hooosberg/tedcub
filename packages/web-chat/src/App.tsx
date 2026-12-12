@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { AlertTriangle, FolderOpen, RotateCcw, Users } from "lucide-react";
+import { AlertTriangle, EyeOff, FolderOpen, RotateCcw, Users } from "lucide-react";
 import { Toaster, toast } from "sonner";
 import {
   api,
@@ -123,6 +123,15 @@ import {
   formatFontScalePercent,
   useAppPreferences,
 } from "./preferences";
+import {
+  findDirectRoomForPersona,
+  isManagerRoom,
+  MANAGER_PROMOTE_HINT,
+  OPEN_ROOM_EVENT,
+  primaryPersonaOf,
+  registerManagerToggle,
+  syncManagerNames,
+} from "./utils/manager-registry";
 import { playNotificationSlotSound } from "./audio";
 import {
   buildRoomActivityStatusMap,
@@ -430,6 +439,8 @@ export default function App() {
       highlightTimerRef.current = null;
     }, 3200);
   }, []);
+  const [confirmPromoteRoom, setConfirmPromoteRoom] = useState<VirtualRoom | null>(null);
+  const [confirmStopTask, setConfirmStopTask] = useState<boolean>(false);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState<VirtualRoom | null>(null);
   const [deleteRoomError, setDeleteRoomError] = useState<string | null>(null);
   const [deletingRoom, setDeletingRoom] = useState<boolean>(false);
@@ -1119,7 +1130,8 @@ export default function App() {
     (tab: SettingsTabId) => {
       if (tab === "sop" || tab === "trails") {
         void refreshSopStatus();
-      } else if (tab === "diag") {
+      }
+      if (tab === "diag" || tab === "sop") {
         api
           .listTraces()
           .then((r) => setTraces(r.traces))
@@ -1465,11 +1477,7 @@ export default function App() {
         }
       },
       onRoomUpdated: (updatedRoom) => {
-        setRooms((prev) =>
-          prev.some((r) => r.id === updatedRoom.id)
-            ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
-            : [updatedRoom, ...prev],
-        );
+        latestUiActionsRef.current.applyExternalRoomUpdated(updatedRoom);
       },
       onGroupMessagesUpdated: (groupRoomId) => {
         invalidateRoomMessagesCache(groupRoomId);
@@ -1817,11 +1825,23 @@ export default function App() {
         }
       },
       onRoomUpdated: (updatedRoom) => {
-        setRooms((prev) =>
-          prev.some((r) => r.id === updatedRoom.id)
-            ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
-            : [updatedRoom, ...prev],
-        );
+        latestUiActionsRef.current.applyExternalRoomUpdated(updatedRoom);
+      },
+      onRoomDeleted: (roomId) => {
+        latestUiActionsRef.current.applyExternalRoomDeleted(roomId);
+      },
+      onRoomMessagesUpdated: ({ roomId, room }) => {
+        if (room) {
+          latestUiActionsRef.current.applyExternalRoomUpdated(room);
+        }
+        invalidateRoomMessagesCache(roomId);
+        const isViewingNow =
+          activeRailRef.current === "chats" &&
+          !draftModeRef.current &&
+          activeRoomIdRef.current === roomId;
+        if (isViewingNow && !nextSegIdRef.current) {
+          void loadRoomMessages(roomId).catch(() => {});
+        }
       },
       onStatus: (ev) => {
         if (ev.room) {
@@ -1856,12 +1876,16 @@ export default function App() {
             prev[ev.roomId] === liveState ? prev : { ...prev, [ev.roomId]: liveState },
           );
           setLiveRoomStartedAt((prev) => {
-            const nextTs =
-              typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt)
-                ? ev.startedAt
-                : isNewRun || !(ev.roomId in prev)
-                  ? ev.timestamp
-                  : prev[ev.roomId];
+            const candidateTs =
+              ev.status === "waiting_approval"
+                ? ev.timestamp
+                : typeof ev.startedAt === "number" && Number.isFinite(ev.startedAt)
+                  ? ev.startedAt
+                  : isNewRun || !(ev.roomId in prev)
+                    ? ev.timestamp
+                    : prev[ev.roomId];
+            const prevTs = prev[ev.roomId] ?? 0;
+            const nextTs = Math.max(prevTs, candidateTs);
             return prev[ev.roomId] === nextTs ? prev : { ...prev, [ev.roomId]: nextTs };
           });
           setBackgroundRunningRoomIds((prev) =>
@@ -2925,6 +2949,7 @@ export default function App() {
     setRightDrawerExpanded(false);
   };
 
+  const handleSelectRoomRef = useRef<((roomId: string) => void) | null>(null);
   const handleSelectRoom = (roomId: string) => {
     if (roomId === activeRoomId && !draftMode) {
       setActiveRail("chats");
@@ -3099,16 +3124,34 @@ export default function App() {
     finalizeLiveTaskPlan,
   ]);
 
-  // Global Esc shortcut to stop AI thinking/generation immediately
+  // Secondary confirmation gate before Esc aborts a running task
+  const handleRequestStopWithConfirm = useCallback(() => {
+    if ((!sending && !reviewRunning && !activeSquadLiveFlow) || stopping) return;
+    setConfirmStopTask(true);
+  }, [sending, reviewRunning, activeSquadLiveFlow, stopping]);
+
+  // Auto-close the stop-task confirmation if the running task settles on its own
+  useEffect(() => {
+    if (!confirmStopTask) return;
+    if (!sending && !reviewRunning && !activeSquadLiveFlow) {
+      setConfirmStopTask(false);
+    }
+  }, [confirmStopTask, sending, reviewRunning, activeSquadLiveFlow]);
+
+  // Global Esc shortcut opens confirmation before stopping an active task
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
+      if (e.defaultPrevented) return;
       if (!sending && !reviewRunning && !activeSquadLiveFlow) return;
       if (
         Boolean(profilePersona) ||
         showSummaryBaton ||
         showSettingsWindow ||
         showSearch ||
+        showRoomAuthModal ||
+        Boolean(confirmPromoteRoom) ||
+        Boolean(confirmStopTask) ||
         Boolean(confirmDeleteRoom) ||
         Boolean(confirmRewind) ||
         Boolean(confirmDissolveGroup) ||
@@ -3119,7 +3162,7 @@ export default function App() {
         return;
       }
       e.preventDefault();
-      handleStopGeneration();
+      handleRequestStopWithConfirm();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
@@ -3131,13 +3174,16 @@ export default function App() {
     showSummaryBaton,
     showSettingsWindow,
     showSearch,
+    showRoomAuthModal,
+    confirmPromoteRoom,
+    confirmStopTask,
     confirmDeleteRoom,
     confirmRewind,
     confirmDissolveGroup,
     confirmBatchDeleteRooms,
     confirmBatchCreateGroup,
     confirmBatchCleanContacts,
-    handleStopGeneration,
+    handleRequestStopWithConfirm,
   ]);
 
   const runParallelGroupReview = async (
@@ -3163,6 +3209,12 @@ export default function App() {
       prev[groupRoom.id] === "typing" ? prev : { ...prev, [groupRoom.id]: "typing" },
     );
     markLiveRoomTurnStarted(groupRoom.id);
+    const optimisticGroupUpdatedAt = new Date().toISOString();
+    setRooms((prev) =>
+      prev.map((r) =>
+        r.id === groupRoom.id ? { ...r, updatedAt: optimisticGroupUpdatedAt } : r,
+      ),
+    );
     setBackgroundRunningRoomIds((prev) =>
       prev.includes(groupRoom.id) ? prev : [...prev, groupRoom.id],
     );
@@ -3753,6 +3805,12 @@ export default function App() {
           : { ...prev, [targetRoomForTurn.id]: "typing" },
       );
       markLiveRoomTurnStarted(targetRoomForTurn.id);
+      const optimisticUpdatedAt = new Date().toISOString();
+      setRooms((prev) =>
+        prev.map((r) =>
+          r.id === targetRoomForTurn.id ? { ...r, updatedAt: optimisticUpdatedAt } : r,
+        ),
+      );
       setBackgroundRunningRoomIds((prev) =>
         prev.includes(targetRoomForTurn.id) ? prev : [...prev, targetRoomForTurn.id],
       );
@@ -4093,9 +4151,22 @@ export default function App() {
         if (uiPlugins["squad-board"] && isGroup && res.assistantMessage?.content) {
           const parsedAuto = extractSquadPlanFromMessage(res.assistantMessage.content, language);
           const autoKey = `${res.room.id}:${res.assistantMessage.id}`;
+          const speakerPersonaId =
+            res.assistantMessage.personaId || res.room.activePersonaId || explicitLeadPersonaId;
+          const latestRooms = roomsRef.current;
+          const speakerIsManager = Boolean(
+            speakerPersonaId && isManagerRoom(findDirectRoomForPersona(latestRooms, speakerPersonaId)),
+          );
+          const hasOtherManagersInGroup = res.room.personas.some(
+            (p) =>
+              p.id !== speakerPersonaId &&
+              isManagerRoom(findDirectRoomForPersona(latestRooms, p.id)),
+          );
           if (
             parsedAuto.plan &&
             parsedAuto.plan.autoExecute &&
+            speakerIsManager &&
+            !hasOtherManagersInGroup &&
             !getSquadDispatchRecord(autoKey)
           ) {
             pendingAutoExecuteSquadRef.current = {
@@ -4471,6 +4542,48 @@ export default function App() {
 
   // ==================== WeChat Actions ====================
 
+  // 升职 / 降职（主管 ⇄ 员工）：老板专属手动动作；降职立即生效，升职先确认。
+  const applyManagerRank = useCallback(async (room: VirtualRoom, promote: boolean) => {
+    try {
+      const res = await api.updateRoomAuth(room.id, {
+        capabilities: { orchestrate: promote ? "allow" : null },
+      });
+      if (res.room) {
+        const updated = res.room;
+        setRooms((curr) => curr.map((r) => (r.id === updated.id ? updated : r)));
+      }
+    } catch (err) {
+      appendSystemNotice(`${promote ? "升职" : "降职"}失败：${(err as Error).message}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    registerManagerToggle((room) => {
+      if (isManagerRoom(room)) {
+        void applyManagerRank(room, false);
+      } else {
+        setConfirmPromoteRoom(room);
+      }
+    });
+    return () => registerManagerToggle(null);
+  }, [applyManagerRank]);
+
+  useEffect(() => {
+    syncManagerNames(rooms);
+  }, [rooms]);
+
+  useEffect(() => {
+    const onOpen = (ev: Event) => {
+      const id = (ev as CustomEvent<{ roomId?: string }>).detail?.roomId;
+      if (id) handleSelectRoomRef.current?.(id);
+    };
+    window.addEventListener(OPEN_ROOM_EVENT, onOpen);
+    return () => window.removeEventListener(OPEN_ROOM_EVENT, onOpen);
+  }, []);
+  useEffect(() => {
+    handleSelectRoomRef.current = handleSelectRoom;
+  });
+
   const handleTogglePin = async (room: VirtualRoom) => {
     try {
       const res = await api.updateRoom(room.id, { pinned: !room.pinned });
@@ -4498,6 +4611,113 @@ export default function App() {
     [],
   );
 
+  const cleanupRemovedRoomState = useCallback(
+    (roomId: string) => {
+      invalidateRoomMessagesCache(roomId);
+      clearLastRewindForRoom(roomId);
+      clearUnreadRoomStatus(roomId);
+      clearLiveRoomTurnStatus(roomId);
+      delete liveRoomRunIdsRef.current[roomId];
+      delete pendingRoomNoticesRef.current[roomId];
+      clearComposerDraftForKey(roomId);
+    },
+    [
+      invalidateRoomMessagesCache,
+      clearLastRewindForRoom,
+      clearUnreadRoomStatus,
+      clearLiveRoomTurnStatus,
+      clearComposerDraftForKey,
+    ],
+  );
+
+  const evacuateRemovedRoomsIfActive = useCallback(
+    (removedIds: Set<string>, remainingRooms: VirtualRoom[]) => {
+      const currentActiveRoomId = activeRoomIdRef.current;
+      if (removedIds.has(currentActiveRoomId) || removedIds.has(activeTurnRoomIdRef.current)) {
+        clearForegroundTurnState();
+      }
+      if (removedIds.has(currentActiveRoomId) && !draftModeRef.current) {
+        const next = pickFirstVisibleRoom(remainingRooms, currentActiveRoomId);
+        if (next) {
+          clearUnreadRoomStatus(next.id);
+          setActiveRoomId(next.id);
+          setDraftMode(false);
+          setDraftNotices([]);
+          loadComposerDraftForKey(next.id);
+        } else {
+          handleStartDraft("", { skipDetach: true });
+        }
+      }
+    },
+    [
+      clearForegroundTurnState,
+      pickFirstVisibleRoom,
+      clearUnreadRoomStatus,
+      loadComposerDraftForKey,
+      handleStartDraft,
+    ],
+  );
+
+  const applyExternalRoomUpdated = useCallback(
+    (updatedRoom: VirtualRoom) => {
+      const prevRooms = roomsRef.current;
+      const prevRoom = prevRooms.find((r) => r.id === updatedRoom.id) || null;
+      const nextRooms = prevRooms.some((r) => r.id === updatedRoom.id)
+        ? prevRooms.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+        : [updatedRoom, ...prevRooms];
+      setRooms((prev) =>
+        prev.some((r) => r.id === updatedRoom.id)
+          ? prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r))
+          : [updatedRoom, ...prev],
+      );
+      if (updatedRoom.personas.length > 0) {
+        setPersonas((prev) => {
+          const byId = new Map(prev.map((p) => [p.id, p]));
+          for (const p of updatedRoom.personas) byId.set(p.id, p);
+          return Array.from(byId.values());
+        });
+      }
+      if (updatedRoom.clearedTs && updatedRoom.clearedTs !== prevRoom?.clearedTs) {
+        invalidateRoomMessagesCache(updatedRoom.id);
+      }
+      if (updatedRoom.archived && !prevRoom?.archived) {
+        cleanupRemovedRoomState(updatedRoom.id);
+        evacuateRemovedRoomsIfActive(new Set([updatedRoom.id]), nextRooms);
+      }
+    },
+    [invalidateRoomMessagesCache, cleanupRemovedRoomState, evacuateRemovedRoomsIfActive],
+  );
+
+  const applyExternalRoomDeleted = useCallback(
+    (roomId: string) => {
+      const prevRooms = roomsRef.current;
+      const deletedRoom = prevRooms.find((r) => r.id === roomId) || null;
+      const nextRooms = prevRooms.filter((r) => r.id !== roomId);
+      setRooms((prev) => (prev.some((r) => r.id === roomId) ? prev.filter((r) => r.id !== roomId) : prev));
+      if (deletedRoom) {
+        const deletedPersonaIds = new Set<string>();
+        if (deletedRoom.primaryPersonaId) deletedPersonaIds.add(deletedRoom.primaryPersonaId);
+        for (const p of deletedRoom.personas) deletedPersonaIds.add(p.id);
+        if (deletedPersonaIds.size > 0) {
+          const stillReferenced = new Set<string>();
+          for (const r of nextRooms) {
+            if (r.primaryPersonaId) stillReferenced.add(r.primaryPersonaId);
+            for (const p of r.personas) stillReferenced.add(p.id);
+          }
+          setPersonas((prev) => {
+            const filtered = prev.filter(
+              (p) => !deletedPersonaIds.has(p.id) || p.inContacts === true || stillReferenced.has(p.id),
+            );
+            return filtered.length === prev.length ? prev : filtered;
+          });
+        }
+      }
+      cleanupRemovedRoomState(roomId);
+      evacuateRemovedRoomsIfActive(new Set([roomId]), nextRooms);
+    },
+    [cleanupRemovedRoomState, evacuateRemovedRoomsIfActive],
+  );
+
   const handleConfirmDeleteRoom = async () => {
     if (!confirmDeleteRoom || deletingRoom) return;
     const target = confirmDeleteRoom;
@@ -4509,29 +4729,8 @@ export default function App() {
       setDeleteRoomError(null);
       setRooms(res.rooms);
       setPersonas(res.personas);
-      invalidateRoomMessagesCache(target.id);
-      clearLastRewindForRoom(target.id);
-      clearUnreadRoomStatus(target.id);
-      clearLiveRoomTurnStatus(target.id);
-      delete liveRoomRunIdsRef.current[target.id];
-      delete pendingRoomNoticesRef.current[target.id];
-      clearComposerDraftForKey(target.id);
-      const currentActiveRoomId = activeRoomIdRef.current;
-      if (currentActiveRoomId === target.id || activeTurnRoomIdRef.current === target.id) {
-        clearForegroundTurnState();
-      }
-      if (currentActiveRoomId === target.id) {
-        const next = pickFirstVisibleRoom(res.rooms, target.id);
-        if (next) {
-          clearUnreadRoomStatus(next.id);
-          setActiveRoomId(next.id);
-          setDraftMode(false);
-          setDraftNotices([]);
-          loadComposerDraftForKey(next.id);
-        } else {
-          handleStartDraft("", { skipDetach: true });
-        }
-      }
+      cleanupRemovedRoomState(target.id);
+      evacuateRemovedRoomsIfActive(new Set([target.id]), res.rooms);
     } catch (err) {
       setDeleteRoomError(
         language === "en"
@@ -4565,30 +4764,9 @@ export default function App() {
       }
       setRooms(latestRooms);
       for (const rid of deletedIds) {
-        invalidateRoomMessagesCache(rid);
-        clearLastRewindForRoom(rid);
-        clearUnreadRoomStatus(rid);
-        clearLiveRoomTurnStatus(rid);
-        delete liveRoomRunIdsRef.current[rid];
-        delete pendingRoomNoticesRef.current[rid];
-        clearComposerDraftForKey(rid);
+        cleanupRemovedRoomState(rid);
       }
-      const currentActiveRoomId = activeRoomIdRef.current;
-      if (deletedIds.has(currentActiveRoomId) || deletedIds.has(activeTurnRoomIdRef.current)) {
-        clearForegroundTurnState();
-      }
-      if (deletedIds.has(currentActiveRoomId)) {
-        const next = pickFirstVisibleRoom(latestRooms, currentActiveRoomId);
-        if (next) {
-          clearUnreadRoomStatus(next.id);
-          setActiveRoomId(next.id);
-          setDraftMode(false);
-          setDraftNotices([]);
-          loadComposerDraftForKey(next.id);
-        } else {
-          handleStartDraft("", { skipDetach: true });
-        }
-      }
+      evacuateRemovedRoomsIfActive(deletedIds, latestRooms);
       setConfirmBatchDeleteRooms(null);
       onDone?.();
     } finally {
@@ -6276,9 +6454,20 @@ export default function App() {
         const aPin = a.pinned ? 1 : 0;
         const bPin = b.pinned ? 1 : 0;
         if (aPin !== bPin) return bPin - aPin;
+        const aTs = Math.max(
+          Date.parse(a.updatedAt || "") || 0,
+          projectedLiveTurnStartedAt[a.id] ?? 0,
+          a.pinned ? Date.parse(a.pinnedAt || "") || 0 : 0,
+        );
+        const bTs = Math.max(
+          Date.parse(b.updatedAt || "") || 0,
+          projectedLiveTurnStartedAt[b.id] ?? 0,
+          b.pinned ? Date.parse(b.pinnedAt || "") || 0 : 0,
+        );
+        if (bTs !== aTs) return bTs - aTs;
         return b.updatedAt.localeCompare(a.updatedAt);
       });
-  }, [rooms, roomStatusMap]);
+  }, [rooms, roomStatusMap, projectedLiveTurnStartedAt]);
 
   const attentionCount = attentionRooms.length;
 
@@ -6300,6 +6489,8 @@ export default function App() {
     handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
+    applyExternalRoomUpdated,
+    applyExternalRoomDeleted,
   });
   latestUiActionsRef.current = {
     isPreviewOpen,
@@ -6317,6 +6508,8 @@ export default function App() {
     handleOpenIosSimulator,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
+    applyExternalRoomUpdated,
+    applyExternalRoomDeleted,
   };
 
   const handleSelectRailStable = useCallback((nextRail: RailSectionId) => {
@@ -6683,6 +6876,7 @@ export default function App() {
                     onAttachmentsChange={handleAttachmentsChange}
                     onSend={(override) => void handleSend(override)}
                     onStop={handleStopGeneration}
+                    onRequestStopByEsc={handleRequestStopWithConfirm}
                     onSelectModel={handleQuickSelectModel}
                     onOpenModelSettings={() => openSettingsWindow("model")}
                     draftAuthPreset={draftAuthPreset}
@@ -6782,6 +6976,7 @@ export default function App() {
                     onAttachmentsChange={handleAttachmentsChange}
                     onSend={() => void handleSend()}
                     onStop={handleStopGeneration}
+                    onRequestStopByEsc={handleRequestStopWithConfirm}
                     onResolveApproval={handleResolveApproval}
                     onRewindToMessage={handleRequestRewindToMessage}
                     onContinueAborted={(msg) => void handleContinueAborted(msg)}
@@ -6969,6 +7164,7 @@ export default function App() {
       <RoomAuthModal
         open={showRoomAuthModal}
         room={selectedRoom}
+        allRooms={rooms}
         onOpenChange={setShowRoomAuthModal}
         onRoomUpdated={(updatedRoom) => {
           setRooms((prev) => prev.map((r) => (r.id === updatedRoom.id ? updatedRoom : r)));
@@ -7081,6 +7277,53 @@ export default function App() {
         onJumpToSegment={handleJumpToSegment}
       />
 
+      {/* Promote to manager confirmation */}
+      <Dialog.Root
+        open={Boolean(confirmPromoteRoom)}
+        onOpenChange={(v) => {
+          if (!v) setConfirmPromoteRoom(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5">
+              <span
+                className="h-9 w-9 shrink-0 rounded-xl border-[3px]"
+                style={{ borderColor: "#ef4444" }}
+              />
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {`升「${confirmPromoteRoom ? primaryPersonaOf(confirmPromoteRoom)?.name || confirmPromoteRoom.name : ""}」为主管？`}
+              </Dialog.Title>
+            </div>
+            <Dialog.Description className="mb-5 text-xs leading-relaxed text-slate-600">
+              {MANAGER_PROMOTE_HINT}
+            </Dialog.Description>
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-50"
+                >
+                  取消
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = confirmPromoteRoom;
+                  setConfirmPromoteRoom(null);
+                  if (target) void applyManagerRank(target, true);
+                }}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700"
+              >
+                确认升职
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       {/* Delete Chat Confirmation Dialog */}
       <Dialog.Root
         open={Boolean(confirmDeleteRoom)}
@@ -7094,24 +7337,24 @@ export default function App() {
         <Dialog.Portal>
           <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
           <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
-            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
-                <AlertTriangle className="h-5 w-5" />
+            <div className="mb-3 flex items-center gap-2.5 text-slate-700">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100">
+                <EyeOff className="h-5 w-5" />
               </span>
               <Dialog.Title className="text-base font-semibold text-slate-900">
                 {language === "en"
-                  ? `Delete chat with "${confirmDeleteRoom?.name}"?`
-                  : `删除与「${confirmDeleteRoom?.name}」的聊天？`}
+                  ? `Hide chat with "${confirmDeleteRoom?.name}"?`
+                  : `隐藏与「${confirmDeleteRoom?.name}」的聊天？`}
               </Dialog.Title>
             </div>
             <p className="mb-5 text-xs leading-relaxed text-slate-600">
               {confirmDeleteRoom?.kind === "group"
                 ? language === "en"
-                  ? "This group chat will be moved to Trash in Settings → Archives & Trash and can be restored anytime."
-                  : "该群聊将移入「设置 → 聊天存档与恢复」回收站，随时可一键恢复。"
+                  ? "This group chat will be hidden from the sidebar and moved to Settings → Trash. You can restore it anytime; permanent deletion is only done inside Trash."
+                  : "将从左侧列表隐藏并移入「设置 → 回收站」，随时可一键恢复；如需彻底销毁请在回收站中操作。"
                 : language === "en"
-                  ? "This chat will be removed from your Chats list and its screen context reset to blank. The partner stays in Contacts, and full history remains recoverable in Settings → Archives & Trash."
-                  : "聊天将从左侧列表消失，再次找 Ta 发消息时将以空白上下文重新开聊；该搭档仍保留在通讯录中，全部历史记录也安全保存在「设置 → 聊天存档与恢复」回收站，随时可恢复。"}
+                  ? "This chat will be hidden from the sidebar and moved to Settings → Trash (recoverable anytime). The partner stays in Contacts; permanent deletion is only done inside Trash."
+                  : "将从左侧列表隐藏并移入「设置 → 回收站」，随时可一键恢复；该搭档仍保留在通讯录中，如需彻底销毁请在回收站中操作。"}
             </p>
             {deleteRoomError && (
               <p role="status" className="mb-4 text-[11.5px] leading-relaxed text-slate-500">
@@ -7132,9 +7375,9 @@ export default function App() {
                 type="button"
                 disabled={deletingRoom}
                 onClick={() => void handleConfirmDeleteRoom()}
-                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
-                {language === "en" ? "Delete Chat" : "确认删除"}
+                {language === "en" ? "Hide Chat" : "移入回收站"}
               </button>
             </div>
           </Dialog.Content>
@@ -7537,20 +7780,20 @@ export default function App() {
         <Dialog.Portal>
           <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
           <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
-            <div className="mb-3 flex items-center gap-2.5 text-rose-600">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-rose-50">
-                <AlertTriangle className="h-5 w-5" />
+            <div className="mb-3 flex items-center gap-2.5 text-slate-700">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-slate-100">
+                <EyeOff className="h-5 w-5" />
               </span>
               <Dialog.Title className="text-base font-semibold text-slate-900">
                 {language === "en"
-                  ? `Delete ${confirmBatchDeleteRooms?.rooms.length || 0} selected chats?`
-                  : `批量删除选中的 ${confirmBatchDeleteRooms?.rooms.length || 0} 个聊天？`}
+                  ? `Hide ${confirmBatchDeleteRooms?.rooms.length || 0} selected chats?`
+                  : `批量隐藏选中的 ${confirmBatchDeleteRooms?.rooms.length || 0} 个聊天？`}
               </Dialog.Title>
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-600">
               {language === "en"
-                ? "These chats will be removed from your sidebar and safely moved to Settings → Archives & Trash, where they can be restored anytime."
-                : "这些聊天将从左侧列表移除，并安全移入「设置 → 聊天存档与恢复」回收站，随时可一键恢复。"}
+                ? "These chats will be hidden from your sidebar and moved to Settings → Trash, where they can be restored anytime. Permanent deletion is only done inside Trash."
+                : "这些聊天将从左侧列表隐藏并移入「设置 → 回收站」，随时可一键恢复；如需彻底销毁请在回收站中操作。"}
             </p>
             {confirmBatchDeleteRooms && confirmBatchDeleteRooms.rooms.length > 0 && (
               <div className="mb-4 max-h-24 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
@@ -7579,15 +7822,15 @@ export default function App() {
                 type="button"
                 disabled={batchDeletingRooms}
                 onClick={() => void handleConfirmBatchDeleteRooms()}
-                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700 disabled:opacity-50"
+                className="rounded-xl bg-slate-900 px-4 py-2 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-50"
               >
                 {batchDeletingRooms
                   ? language === "en"
-                    ? "Deleting…"
-                    : "正在删除…"
+                    ? "Moving to Trash…"
+                    : "正在移入回收站…"
                   : language === "en"
-                    ? "Confirm Delete"
-                    : "确认删除"}
+                    ? "Move to Trash"
+                    : "移入回收站"}
               </button>
             </div>
           </Dialog.Content>
@@ -7631,8 +7874,8 @@ export default function App() {
             </div>
             <p className="mb-3 text-xs leading-relaxed text-slate-600">
               {language === "en"
-                ? "Selected partners will be unfollowed from Contacts, and selected groups will be moved to Trash in Settings → Archives & Trash."
-                : "选中的常驻搭档将移出通讯录，选中的群聊将移入「设置 → 聊天存档与恢复」回收站，历史数据均安全保留。"}
+                ? "Selected partners will be unfollowed from Contacts, and selected groups will be moved to Trash in Settings → Trash."
+                : "选中的常驻搭档将移出通讯录，选中的群聊将移入「设置 → 回收站」，历史数据均安全保留。"}
             </p>
             {confirmBatchCleanContacts && (
               <div className="mb-4 max-h-24 overflow-y-auto rounded-xl border border-slate-200/80 bg-slate-50 px-3 py-2 text-[11.5px] leading-relaxed text-slate-600">
@@ -7679,6 +7922,56 @@ export default function App() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+      {/* Esc Stop Active Task Confirmation Dialog */}
+      <Dialog.Root
+        open={confirmStopTask}
+        onOpenChange={(v) => {
+          if (!v) setConfirmStopTask(false);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="tedcub-dialog-overlay fixed inset-0 z-50 bg-slate-900/32" />
+          <Dialog.Content className="tedcub-dialog-content fixed left-1/2 top-1/2 z-50 w-[90vw] max-w-sm -translate-x-1/2 -translate-y-1/2 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xl outline-none">
+            <div className="mb-3 flex items-center gap-2.5 text-amber-600">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-amber-50">
+                <AlertTriangle className="h-5 w-5" />
+              </span>
+              <Dialog.Title className="text-base font-semibold text-slate-900">
+                {language === "en"
+                  ? "Stop the running task?"
+                  : "确认中止正在进行的任务？"}
+              </Dialog.Title>
+            </div>
+            <p className="mb-5 text-xs leading-relaxed text-slate-600">
+              {language === "en"
+                ? `You pressed Esc while ${selectedRoom?.name ? `"${selectedRoom.name}"` : "this chat"} is still running. Stopping now will interrupt the current generation or workflow; any output produced so far will be preserved.`
+                : `检测到按下 Esc，当前「${selectedRoom?.name || "当前对话"}」仍有任务正在进行。确认中止将立即停止当前生成或协同流程；已产出内容会保留，你也可以直接取消并让任务继续运行。`}
+            </p>
+            <div className="flex justify-end gap-2">
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  autoFocus
+                  className="rounded-xl border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50"
+                >
+                  {language === "en" ? "Keep Running" : "继续运行"}
+                </button>
+              </Dialog.Close>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmStopTask(false);
+                  handleStopGeneration();
+                }}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-medium text-white hover:bg-rose-700"
+              >
+                {language === "en" ? "Stop Task" : "确认中止"}
+              </button>
+            </div>
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
       <Toaster theme={resolvedTheme} position="top-right" richColors closeButton />
     </>
   );

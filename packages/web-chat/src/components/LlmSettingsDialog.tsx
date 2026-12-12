@@ -148,18 +148,6 @@ function buildModuleAiSetupPrompt(params: {
   return (isZh ? stepsZh : stepsEn).join("\n");
 }
 
-function buildExternalMaintenancePrompt(kind: "install_mcp" | "upgrade", isZh: boolean): string {
-  const apiBase = getCurrentApiBase();
-  if (kind === "install_mcp") {
-    return isZh
-      ? `请帮我给本机 Tedcub 配置外部能力插件（MCP 工具）：\n1. 运行 \`curl -s ${apiBase}/api/setup/diagnostics\` 查看推荐的 \`recommendedMcps\` 清单。\n2. 询问我需要浏览器操控（Playwright）还是 SOP 记忆（sop-md）等插件，并协助完成外部安装与配置（不要修改 Tedcub 源码）。\n3. 完成后验证工具能被正常调用。`
-      : `Help me configure external MCP plugins for local Tedcub:\n1. Inspect \`recommendedMcps\` via \`curl -s ${apiBase}/api/setup/diagnostics\`.\n2. Ask which MCPs I need (e.g., Playwright or sop-md) and install/configure them externally without editing Tedcub source.\n3. Verify they work cleanly.`;
-  }
-  return isZh
-    ? `请帮我检查并更新本机 Tedcub 与 SOP.md 内核：\n1. 查看 \`curl -s ${apiBase}/api/health\` 的当前版本（\`app.displayVersion\` 与 \`sopCore.version\`）。\n2. 对比 https://github.com/hooosberg/tedcub 最新 Release，提示是否有新版本并协助下载升级。`
-    : `Help me check and update local Tedcub & SOP.md core:\n1. Inspect \`curl -s ${apiBase}/api/health\` (\`app.displayVersion\` and \`sopCore.version\`).\n2. Compare with the latest release at https://github.com/hooosberg/tedcub and guide me through upgrading.`;
-}
-
 export function LlmSettingsDialog({
   open,
   onOpenChange,
@@ -772,12 +760,6 @@ export function LlmSettingsDialog({
 
         {isExpanded && (
           <div className="space-y-2.5 border-t border-slate-100 px-3 py-2.5 text-[11.5px]">
-            {meta && (
-              <p className="text-[11px] leading-relaxed text-slate-500">
-                {isZh ? meta.descriptionZh || meta.description : meta.description}
-              </p>
-            )}
-
             {id === "openai-compatible" ? (
               <div className="space-y-2">
                 <div>
@@ -1175,42 +1157,31 @@ export function LlmSettingsDialog({
                         : "Auto ready"
                       : null;
             return (
-              <div className="flex items-start justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
-                <div className="flex min-w-0 items-start gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
+                <div className="flex min-w-0 items-center gap-2">
                   <ShieldCheck
-                    className={`mt-0.5 h-4 w-4 shrink-0 ${
+                    className={`h-4 w-4 shrink-0 ${
                       effName ? "text-emerald-600" : "text-amber-500"
                     }`}
                   />
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5 font-medium text-slate-800">
-                      <span>{isZh ? "全局保底防线" : "Global Fallback Safety Net"}</span>
-                      {effName ? (
-                        <>
-                          <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700">
-                            {effName}
-                          </span>
-                          {reasonBadge && (
-                            <span className="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
-                              {reasonBadge}
-                            </span>
-                          )}
-                        </>
-                      ) : (
-                        <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                          {isZh ? "暂无可用保底" : "No fallback ready"}
+                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-slate-800">
+                    <span>{isZh ? "全局保底" : "Fallback"}</span>
+                    {effName ? (
+                      <>
+                        <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700">
+                          {effName}
                         </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 text-[10.5px] leading-relaxed text-slate-500">
-                      {effName
-                        ? isZh
-                          ? "任意通道报错、掉登录或离线时，自动切换保底通道无缝代答并顶部轻提示；展开下方任一可用模块可指定固定保底。"
-                          : "If any provider fails or goes offline, Tedcub seamlessly answers via the fallback with an inline notice. Expand any ready module below to pin it."
-                        : isZh
-                          ? "点击右侧「一键自动体检」即可自动识别本机 AI 并接通免费保底通道，或在下方开启任一可用模块。"
-                          : "Click “One-Click Auto Setup” on the right to detect local AI tools and activate the free fallback chain, or enable any ready module below."}
-                    </div>
+                        {reasonBadge && (
+                          <span className="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
+                            {reasonBadge}
+                          </span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                        {isZh ? "未就绪" : "Not ready"}
+                      </span>
+                    )}
                   </div>
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5">
@@ -1305,20 +1276,15 @@ export function LlmSettingsDialog({
           {/* Context & Workspace Strategy Form */}
           <form onSubmit={handleSaveContext} className="space-y-3">
             <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/70 p-3">
-              <div className="flex items-center justify-between">
-                <span className="font-medium text-slate-700">
-                  {isZh ? "上下文分段与防失忆" : "Segmented Context & Memory"}
-                </span>
-                <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                  {isZh ? "段内只追加 · 保缓存" : "Append-only · Cache-safe"}
-                </span>
+              <div className="font-medium text-slate-700">
+                {isZh ? "上下文分段" : "Segmented Context"}
               </div>
 
               <div>
                 <label className="mb-1 block text-[11px] text-slate-500">
                   {isZh
-                    ? "单段上限（达到后再自动切段）"
-                    : "Soft segment token limit (auto-rollover threshold)"}
+                    ? "单段上限"
+                    : "Soft segment token limit"}
                 </label>
                 <div className="grid grid-cols-5 gap-1">
                   {[
@@ -1370,8 +1336,8 @@ export function LlmSettingsDialog({
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] text-slate-500">
                   {isZh
-                    ? "切段顺带衔接原话（固定前缀）"
-                    : "Verbatim carryover turns on rollover"}
+                    ? "切段衔接原话"
+                    : "Carryover turns"}
                 </span>
                 <select
                   value={carryoverTurns}
@@ -1390,20 +1356,14 @@ export function LlmSettingsDialog({
               <div className="space-y-2 border-t border-slate-200/70 pt-2.5">
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    {isZh
-                      ? "SOP 个人中枢目录（持久化 · 免改 .env）"
-                      : "SOP Hub Directory (Persisted, optional)"}
+                    {isZh ? "SOP 个人中枢目录" : "SOP Hub Directory"}
                   </label>
                   <div className="flex gap-1.5">
                     <input
                       type="text"
                       value={sopHubDir}
                       onChange={(e) => setSopHubDir(e.target.value)}
-                      placeholder={
-                        isZh
-                          ? "例如：~/Projects/sop-hub（留空按默认环境变量）"
-                          : "e.g. ~/Projects/sop-hub (leave empty for default)"
-                      }
+                      placeholder="~/Projects/sop-hub"
                       className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
                     />
                     <button
@@ -1423,20 +1383,14 @@ export function LlmSettingsDialog({
                 </div>
                 <div>
                   <label className="mb-1 block text-[11px] font-medium text-slate-600">
-                    {isZh
-                      ? "常用工作大本营根目录（默认寻路起点）"
-                      : "Default Workspace Root Directory"}
+                    {isZh ? "默认工作大本营目录" : "Default Workspace Root"}
                   </label>
                   <div className="flex gap-1.5">
                     <input
                       type="text"
                       value={workspaceRootDir}
                       onChange={(e) => setWorkspaceRootDir(e.target.value)}
-                      placeholder={
-                        isZh
-                          ? "例如：~/Projects（留空自动取默认目录）"
-                          : "e.g. ~/Projects (auto-resolved if empty)"
-                      }
+                      placeholder="~/Projects"
                       className="flex-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] text-slate-700 outline-none focus:border-blue-500"
                     />
                     <button
@@ -1489,46 +1443,6 @@ export function LlmSettingsDialog({
               </button>
             </div>
           </form>
-
-          {/* Compact External AI Maintenance Shortcuts (Single-Row Footer) */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/70 px-3 py-2.5">
-            <div className="flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-              <Wrench className="h-3.5 w-3.5 text-slate-400" />
-              <span>{isZh ? "外部 AI 运维快捷提示词" : "External AI Maintenance"}</span>
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              {(
-                [
-                  { id: "install_mcp" as const, zh: "复制：帮我装 MCP 插件", en: "Copy: Install MCP" },
-                  { id: "upgrade" as const, zh: "复制：帮我检查更新", en: "Copy: Check Updates" },
-                ] as const
-              ).map((item) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() =>
-                    void handleCopyCommand(
-                      `maint:${item.id}`,
-                      buildExternalMaintenancePrompt(item.id, isZh),
-                    )
-                  }
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[10.5px] font-medium text-slate-700 transition hover:border-slate-300 hover:bg-slate-100"
-                >
-                  {copiedCmdKey === `maint:${item.id}` ? (
-                    <>
-                      <Check className="h-3 w-3 text-emerald-600" />
-                      <span className="text-emerald-700">{isZh ? "已复制" : "Copied"}</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="h-3 w-3 text-slate-400" />
-                      <span>{isZh ? item.zh : item.en}</span>
-                    </>
-                  )}
-                </button>
-              ))}
-            </div>
-          </div>
     </div>
   );
 

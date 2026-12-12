@@ -255,13 +255,10 @@ export function SoundSettingsSection() {
                   : "border-slate-200/90 bg-white hover:border-slate-300 hover:bg-slate-50/50"
               }`}
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
-                    <SlotIcon className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                    <span className="truncate">{slot.title}</span>
-                  </div>
-                  <p className="mt-0.5 text-[11px] text-slate-500">{slot.desc}</p>
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-1.5 text-[12.5px] font-semibold text-slate-900">
+                  <SlotIcon className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+                  <span className="truncate">{slot.title}</span>
                 </div>
 
                 <PillSwitch
@@ -309,7 +306,7 @@ export function SoundSettingsSection() {
           sound.enabled ? "opacity-100" : "pointer-events-none opacity-55"
         }`}
       >
-        <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
+        <div className="flex items-center justify-between gap-2 px-0.5">
           <div className="text-[11.5px] font-medium text-slate-700">
             {t("general.sound.pickerForPrefix")}{" "}
             <span className="font-semibold text-slate-900">
@@ -318,9 +315,6 @@ export function SoundSettingsSection() {
                 : t("general.sound.slotScheduleTitle")}
             </span>
           </div>
-          <span className="text-[10.5px] text-slate-400">
-            {t("general.sound.pickerHint")}
-          </span>
         </div>
 
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

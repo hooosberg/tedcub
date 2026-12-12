@@ -85,6 +85,12 @@ export interface AgyCliRunOptions {
   maxTimeoutMs?: number;
   locale?: AppLocale;
   signal?: AbortSignal;
+  /**
+   * In-turn watermark gate (tokens). When the black-box session's estimated context crosses this at a
+   * tool boundary, the runner stops with `timeoutReason = "context_rollover"` so the engine can continue
+   * in a fresh session with a baton. 0/undefined disables.
+   */
+  midTurnRolloverTokens?: number;
   onDelta?: (delta: string) => void;
   onStatus?: (status: string) => void;
   onStep?: (step: ExecutionStep) => void;
@@ -99,11 +105,14 @@ export interface AgyCliRunResult {
   ok: boolean;
   aborted?: boolean;
   timedOut?: boolean;
-  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected";
+  timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover";
   permissionDenied?: boolean;
   /** True when ACP aborted the sub-turn solely due to a SOP `[x]` guardrail rejection (safe to auto-continue). */
   sopGuardBlocked?: boolean;
   sopGuardReason?: string;
+  /** True when ACP aborted the sub-turn due to a deterministic policy firewall denial (e.g. .env rule). */
+  policyGuardBlocked?: boolean;
+  policyGuardReason?: string;
   text: string;
   sessionId: string;
   resumed: boolean;
@@ -152,14 +161,19 @@ export function resolveTurnTimeouts(opts: {
 
   const idleTimeoutMs = hasExplicitIdle
     ? Math.floor(opts.idleTimeoutMs!)
-    : DEFAULT_TURN_IDLE_TIMEOUT_MS;
-  const rawMax = hasExplicitMax ? Math.floor(opts.maxTimeoutMs!) : DEFAULT_TURN_MAX_TIMEOUT_MS;
+    : parsePositiveEnvMs("AGY_IDLE_TIMEOUT_MS", DEFAULT_TURN_IDLE_TIMEOUT_MS);
+  const rawMax = hasExplicitMax
+    ? Math.floor(opts.maxTimeoutMs!)
+    : parsePositiveEnvMs("AGY_MAX_TURN_TIMEOUT_MS", DEFAULT_TURN_MAX_TIMEOUT_MS);
   const maxTimeoutMs = Math.max(idleTimeoutMs, rawMax);
   const rawToolIdle = hasExplicitToolIdle
     ? Math.floor(opts.toolIdleTimeoutMs!)
     : hasExplicitIdle && idleTimeoutMs < 30_000
       ? Math.max(idleTimeoutMs * 3, idleTimeoutMs + 150)
-      : Math.max(idleTimeoutMs, DEFAULT_TOOL_IDLE_TIMEOUT_MS);
+      : Math.max(
+          idleTimeoutMs,
+          parsePositiveEnvMs("AGY_TOOL_IDLE_TIMEOUT_MS", DEFAULT_TOOL_IDLE_TIMEOUT_MS),
+        );
   return {
     idleTimeoutMs,
     toolIdleTimeoutMs: Math.min(maxTimeoutMs, rawToolIdle),
@@ -239,6 +253,8 @@ function triggerBackgroundAgyModelsRefresh(): void {
   if (now - agyModelsLastRefreshedAt < AGY_MODELS_CACHE_TTL_MS) return;
   const bin = findAgyCliBinary();
   if (!path.isAbsolute(bin) || !fs.existsSync(bin)) return;
+  // Skip background `models` spawn when AGY_CLI_BIN points to a custom test stub (prevents race with mock state sequences).
+  if (Boolean(process.env.AGY_CLI_BIN) && path.basename(bin) !== "agy") return;
 
   agyModelsLastRefreshedAt = now;
   agyModelsRefreshInFlight = new Promise<void>((resolve) => {
@@ -501,10 +517,11 @@ function extractThinkingChunk(su: Record<string, any>): { delta?: string; full?:
 export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunResult> {
   const bin = findAgyCliBinary();
   const isCustomTestBin = Boolean(process.env.AGY_CLI_BIN) && path.basename(bin) !== "agy";
+  const envTransport = process.env.CHAT_SOP_AGY_TRANSPORT?.trim();
   const resolvedTransport =
     opts.transport ||
-    (process.env.CHAT_SOP_AGY_TRANSPORT === "stream-json"
-      ? "stream-json"
+    (envTransport === "stream-json" || envTransport === "acp"
+      ? envTransport
       : isCustomTestBin
         ? "stream-json"
         : "acp");

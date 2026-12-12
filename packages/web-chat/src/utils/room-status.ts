@@ -170,13 +170,31 @@ function parseIsoMs(iso?: string): number {
 }
 
 /**
- * Deterministic 3-tier sidebar comparator:
- * 1. Pinned rooms stay anchored at the top (ordered by pinnedAt desc, then updatedAt desc).
- * 2. Among unpinned rooms, in-progress rooms ("typing" / "waiting_approval") ALWAYS rank ahead
- *    of finished/idle rooms ("idle" / "awaiting_reply" / "error") so long-running turns never
- *    sink behind completed chats before their final reply timestamp is written.
- * 3. Within in-progress rooms: ordered by max(updatedAt, activeStartedAt) desc.
- * 4. Within finished rooms: ordered by updatedAt desc.
+ * Resolves the latest activation timestamp (ms) for a room so both pinned and unpinned
+ * sections sort identically by most recent conversation activity:
+ * - starts immediately from turn start / user message (`activeStartedAtByRoom`)
+ * - updates on every persisted message / reply / edit (`updatedAt`)
+ * - includes `pinnedAt` for pinned rooms so newly pinning an older chat places it at the top
+ *   of the pinned section until another pinned chat becomes active more recently.
+ */
+export function resolveRoomSortTimestamp(
+  room: { id: string; pinned?: boolean; pinnedAt?: string; updatedAt: string },
+  activeStartedAtByRoom?: Record<string, number>,
+): number {
+  const updatedMs = parseIsoMs(room.updatedAt);
+  const activeStartedMs = activeStartedAtByRoom?.[room.id] ?? 0;
+  const pinnedMs = room.pinned ? parseIsoMs(room.pinnedAt) : 0;
+  return Math.max(updatedMs, activeStartedMs, pinnedMs);
+}
+
+/**
+ * Deterministic 2-zone sidebar comparator:
+ * 1. Pinned rooms stay strictly separated at the top; unpinned rooms stay below.
+ * 2. Within BOTH zones, rooms are ordered identically by latest activation timestamp
+ *    (`max(updatedAt, activeStartedAt, pinned ? pinnedAt : 0)` desc) so starting a chat,
+ *    sending a message, typing, requesting approval, or receiving a reply immediately
+ *    moves that chat to the top of its zone without letting stale background runs block
+ *    newer conversations.
  */
 export function sortSidebarRooms<
   T extends { id: string; pinned?: boolean; pinnedAt?: string; updatedAt: string },
@@ -202,25 +220,16 @@ export function sortSidebarRooms<
     const aPin = a.pinned ? 1 : 0;
     const bPin = b.pinned ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
-    if (a.pinned && b.pinned) {
-      const pinCmp = (b.pinnedAt || b.updatedAt).localeCompare(a.pinnedAt || a.updatedAt);
-      if (pinCmp !== 0) return pinCmp;
-    }
 
+    const aSortTs = resolveRoomSortTimestamp(a, activeStartedAtByRoom);
+    const bSortTs = resolveRoomSortTimestamp(b, activeStartedAtByRoom);
+    if (bSortTs !== aSortTs) return bSortTs - aSortTs;
+
+    // Fallback tie-breaker when no explicit activeStartedAt was provided for a live-typing room
     const aActive = isRunning(a.id) ? 1 : 0;
     const bActive = isRunning(b.id) ? 1 : 0;
     if (aActive !== bActive) return bActive - aActive;
 
-    const aUpdated = parseIsoMs(a.updatedAt);
-    const bUpdated = parseIsoMs(b.updatedAt);
-
-    if (aActive === 1 && bActive === 1) {
-      const aSortTs = Math.max(aUpdated, activeStartedAtByRoom?.[a.id] ?? 0);
-      const bSortTs = Math.max(bUpdated, activeStartedAtByRoom?.[b.id] ?? 0);
-      if (bSortTs !== aSortTs) return bSortTs - aSortTs;
-    }
-
-    if (bUpdated !== aUpdated) return bUpdated - aUpdated;
     const rawCmp = b.updatedAt.localeCompare(a.updatedAt);
     if (rawCmp !== 0) return rawCmp;
     return a.id.localeCompare(b.id);

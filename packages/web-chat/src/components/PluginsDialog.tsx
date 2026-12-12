@@ -9,7 +9,6 @@ import {
   ExternalLink,
   Layers,
   Loader2,
-  Plug,
   Puzzle,
   RefreshCw,
   Search,
@@ -26,7 +25,6 @@ import {
   type PiCapabilitiesSnapshot,
   type PiSkillSource,
 } from "../api";
-import { defaultComposerPluginRegistry } from "../composer/registry";
 import { useAppPreferences } from "../preferences";
 import {
   BUILTIN_UI_PLUGINS,
@@ -153,7 +151,6 @@ export function PluginsDialog({
     }
   };
 
-  const composerPlugins = useMemo(() => defaultComposerPluginRegistry.list(), []);
   const activeProvider = useMemo(
     () => piSnap?.providerPlugins?.find((p) => p.active || p.id === engineMode) ?? null,
     [piSnap, engineMode],
@@ -191,8 +188,6 @@ export function PluginsDialog({
   };
 
   const enabledUiCount = BUILTIN_UI_PLUGINS.filter((p) => pluginStates[p.id]).length;
-  const providerCount = piSnap?.providerPlugins?.length ?? 0;
-  const contextPluginCount = piSnap?.contextPlugins?.length ?? 0;
 
   const innerContent = (
     <>
@@ -211,7 +206,7 @@ export function PluginsDialog({
             <Blocks className="h-3.5 w-3.5" />
             <span>
               {isZh
-                ? `UI 与外接插件（${enabledUiCount}/${BUILTIN_UI_PLUGINS.length}）`
+                ? `UI 与外接插件 (${enabledUiCount}/${BUILTIN_UI_PLUGINS.length})`
                 : `UI & Add-ons (${enabledUiCount}/${BUILTIN_UI_PLUGINS.length})`}
             </span>
           </button>
@@ -225,11 +220,7 @@ export function PluginsDialog({
             }`}
           >
             <Cpu className="h-3.5 w-3.5" />
-            <span>
-              {isZh
-                ? `架构与内核透视（${piSnap ? `${contextPluginCount} 上下文 · ${piSnap.mcpServers.length} MCP · ${providerCount} 运行器` : "读取中…"}）`
-                : `Architecture & Kernel (${piSnap ? `${contextPluginCount} Context · ${piSnap.mcpServers.length} MCP · ${providerCount} Providers` : "Loading…"})`}
-            </span>
+            <span>{isZh ? "内核与扩展状态" : "Runtime & Kernel"}</span>
           </button>
         </div>
 
@@ -262,16 +253,10 @@ export function PluginsDialog({
                       <span className="font-semibold text-slate-900">
                         {isZh ? plugin.nameZh : plugin.name}
                       </span>
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
-                        v{plugin.version}
-                      </span>
                       <span className="rounded bg-blue-50 px-1.5 py-0.5 text-[10px] font-medium text-blue-700">
                         {formatUiCategoryLabel(plugin.category)}
                       </span>
                     </div>
-                    <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
-                      {isZh ? plugin.descriptionZh : plugin.description}
-                    </p>
                   </div>
                   <button
                     type="button"
@@ -305,10 +290,7 @@ export function PluginsDialog({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 font-semibold text-slate-900">
                         <Smartphone className="h-3.5 w-3.5 text-sky-600" />
-                        <span>{isZh ? "iOS 模拟器（外接工作台）" : "iOS Simulator (External Pane)"}</span>
-                      </span>
-                      <span className="rounded bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
-                        Tedcub Add-on · MCP
+                        <span>{isZh ? "iOS 模拟器" : "iOS Simulator"}</span>
                       </span>
                       {iosSimStatus?.commitSha && (
                         <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
@@ -330,18 +312,13 @@ export function PluginsDialog({
                             : "Running"
                           : iosSimStatus?.installed
                             ? isZh
-                              ? "已安装 · 0 进程休眠"
-                              : "Installed · Idle (0 proc)"
+                              ? "已安装 · 休眠"
+                              : "Installed · Idle"
                             : isZh
                               ? "未安装"
                               : "Not Installed"}
                       </span>
                     </div>
-                    <p className="mt-1 text-[11.5px] leading-relaxed text-slate-500">
-                      {isZh
-                        ? "在右侧标签栏提供无头 iOS 模拟器画面与触摸交互，关闭标签页自动停服释放内存。"
-                        : "Embeds a headless iOS Simulator tab in the right pane and auto-stops when closed."}
-                    </p>
                   </div>
 
                   {iosSimStatus?.installed && (
@@ -478,158 +455,43 @@ export function PluginsDialog({
           </div>
         ) : piSnap ? (
           <div className="space-y-4">
-            {/* Runtime Engine & Six-Layer Boundary Banner */}
-            <div className="rounded-xl border border-slate-200/80 bg-slate-50/75 p-3">
-              <div className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600">
-                <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono font-medium text-white">
-                  {isZh ? "当前运行器：" : "Active Provider: "}
-                  {engineMode || "-"}
+            {/* Runtime Engine Status Strip (compact read-only badges) */}
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200/80 bg-slate-50/75 px-3 py-2.5 text-[11px] text-slate-600">
+              <span className="rounded-md bg-slate-900 px-2 py-0.5 font-mono font-medium text-white">
+                {engineMode || "-"}
+              </span>
+              <span
+                className={`rounded-md px-2 py-0.5 font-medium ${
+                  isHostCliMode
+                    ? "bg-indigo-50 text-indigo-700"
+                    : "bg-emerald-50 text-emerald-700"
+                }`}
+              >
+                {isHostCliMode ? "external-agent" : "model-api"}
+              </span>
+              <span className="rounded-md bg-white px-2 py-0.5 font-mono text-slate-500 ring-1 ring-slate-200/70">
+                pi-core v{piSnap.piSdkVersion}
+              </span>
+              {shellInfo && (
+                <span className="rounded-md bg-white px-2 py-0.5 text-slate-500 ring-1 ring-slate-200/70">
+                  {shellInfo.isNativeDesktop ? shellInfo.platform : "web"}
                 </span>
-                <span
-                  className={`rounded-md px-2 py-0.5 font-medium ${
-                    isHostCliMode
-                      ? "bg-indigo-50 text-indigo-700"
-                      : "bg-emerald-50 text-emerald-700"
-                  }`}
-                >
-                  {isHostCliMode
-                    ? isZh
-                      ? "外接运行器模式 (external-agent)"
-                      : "External Agent (external-agent)"
-                    : isZh
-                      ? "Pi Harness 直连模式 (model-api)"
-                      : "Pi Direct Mode (model-api)"}
-                </span>
-                <span className="rounded-md bg-white px-2 py-0.5 font-mono text-slate-500 ring-1 ring-slate-200/70">
-                  pi-agent-core v{piSnap.piSdkVersion}
-                </span>
-                {shellInfo && (
-                  <span className="rounded-md bg-white px-2 py-0.5 text-slate-500 ring-1 ring-slate-200/70">
-                    {shellInfo.isNativeDesktop
-                      ? isZh
-                        ? `Layer 4 桌面壳 (${shellInfo.platform})`
-                        : `Layer 4 Shell (${shellInfo.platform})`
-                      : isZh
-                        ? "Web 浏览器端"
-                        : "Web Browser"}
-                  </span>
-                )}
-                <span className="ml-auto text-[10.5px] text-slate-400">
-                  {isZh ? "扫描：" : "Scanned: "}
-                  {piSnap.scannedAt.slice(11, 19)}
-                </span>
-              </div>
-              <p className="mt-1.5 text-[11px] leading-relaxed text-slate-500">
-                {isHostCliMode
-                  ? isZh
-                    ? `当前会话由 Layer 3 外接运行器（${engineMode}）执行：Tedcub 通过 Layer 2C 注入分段记忆/上下文插件与 tedcub-memory MCP 桥，并通过 Layer 2B 统一授权闸门拦截权限回调；外接运行器自身内部扩展不归 Tedcub 管辖。`
-                    : `Turn runs via Layer 3 external-agent (${engineMode}): Tedcub injects segmented memory, context plugins, and the tedcub-memory MCP bridge (Layer 2C), and governs permissions via Layer 2B. External runner internals remain outside Tedcub.`
-                  : isZh
-                    ? `当前会话由 Layer 2C 自研 Pi Harness 直连驱动：启用下方 ${piSnap.tools.length} 个 Pi 内置工具、上下文插件与 Skills，不受任何外部运行器锁定。`
-                    : `Turn runs directly via Tedcub's Layer 2C Pi Harness: uses the ${piSnap.tools.length} built-in Pi tools, context plugins, and Skills below with zero external runner lock-in.`}
-              </p>
+              )}
+              <span className="ml-auto font-mono text-[10.5px] text-slate-400">
+                {piSnap.scannedAt.slice(11, 19)}
+              </span>
             </div>
 
-            {/* 1. Layer 1 · UI & Composer Plugins */}
-            <section>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                  <Blocks className="h-3.5 w-3.5 text-blue-600" />
-                  <span>
-                    {isZh
-                      ? `Layer 1 · UI 表现层与编辑器插件（${enabledUiCount}/${BUILTIN_UI_PLUGINS.length} 启用 · ${composerPlugins.length} 编辑器触发器）`
-                      : `Layer 1 · UI & Composer Plugins (${enabledUiCount}/${BUILTIN_UI_PLUGINS.length} on · ${composerPlugins.length} triggers)`}
-                  </span>
-                </div>
-                <span className="text-[10.5px] text-slate-400">packages/web-chat</span>
-              </div>
-              <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                {BUILTIN_UI_PLUGINS.map((plg) => {
-                  const enabled = pluginStates[plg.id];
-                  return (
-                    <div
-                      key={plg.id}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-[11.5px] font-medium text-slate-800">
-                          {isZh ? plg.nameZh : plg.name}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-slate-400">
-                          {plg.id} · {plg.category}
-                        </div>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          enabled
-                            ? "bg-emerald-50 text-emerald-700"
-                            : "bg-slate-100 text-slate-500"
-                        }`}
-                      >
-                        {enabled ? (isZh ? "已启用" : "On") : isZh ? "已关闭" : "Off"}
-                      </span>
-                    </div>
-                  );
-                })}
-                {composerPlugins.map((cp) => {
-                  const mentionEnabled =
-                    cp.id === "persona-mention" ? pluginStates["persona-mention"] : true;
-                  return (
-                    <div
-                      key={`composer-${cp.id}`}
-                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-2"
-                    >
-                      <div className="min-w-0">
-                        <div className="truncate text-[11.5px] font-medium text-slate-800">
-                          {isZh ? `编辑器触发器「${cp.trigger}」` : `Composer Trigger "${cp.trigger}"`}
-                        </div>
-                        <div className="truncate font-mono text-[10px] text-slate-400">
-                          ComposerPluginRegistry · {cp.id}
-                        </div>
-                      </div>
-                      <span
-                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                          mentionEnabled
-                            ? "bg-blue-50 text-blue-700"
-                            : "bg-slate-100 text-slate-500"
-                        }`}
-                      >
-                        {mentionEnabled ? (isZh ? "已挂载" : "Mounted") : isZh ? "已关闭" : "Off"}
-                      </span>
-                    </div>
-                  );
-                })}
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="truncate text-[11.5px] font-medium text-slate-800">
-                      {isZh
-                        ? "右侧统一单宿主 (RightPaneHost)"
-                        : "Unified RightPaneHost"}
-                    </div>
-                    <div className="truncate font-mono text-[10px] text-slate-400">
-                      artifact-preview · chat-info · plugin tabs
-                    </div>
-                  </div>
-                  <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                    {isZh ? "核心宿主" : "Core Host"}
-                  </span>
-                </div>
-              </div>
-            </section>
-
-            {/* 2. Layer 2C · Turn Context Plugins */}
+            {/* 1. Layer 2C · Turn Context Plugins */}
             {piSnap.contextPlugins && piSnap.contextPlugins.length > 0 && (
               <section>
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                    <Layers className="h-3.5 w-3.5 text-violet-600" />
-                    <span>
-                      {isZh
-                        ? `Layer 2C · Pi 内核上下文注入插件（${piSnap.contextPlugins.length}）`
-                        : `Layer 2C · Pi Turn Context Plugins (${piSnap.contextPlugins.length})`}
-                    </span>
-                  </div>
-                  <span className="text-[10.5px] text-slate-400">TurnContextPluginRegistry</span>
+                <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-800">
+                  <Layers className="h-3.5 w-3.5 text-violet-600" />
+                  <span>
+                    {isZh
+                      ? `上下文插件 (${piSnap.contextPlugins.length})`
+                      : `Context Plugins (${piSnap.contextPlugins.length})`}
+                  </span>
                 </div>
                 <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                   {piSnap.contextPlugins.map((cp) => {
@@ -638,34 +500,31 @@ export function PluginsDialog({
                     return (
                       <div
                         key={cp.id}
-                        className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
+                        className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-2"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate text-[11.5px] font-medium text-slate-800">
+                        <div className="min-w-0">
+                          <div className="truncate text-[11.5px] font-medium text-slate-800">
                             {cp.name}
-                          </span>
-                          <span
-                            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                              mutedByUi
-                                ? "bg-amber-50 text-amber-700"
-                                : "bg-violet-50 text-violet-700"
-                            }`}
-                          >
-                            {mutedByUi
-                              ? isZh
-                                ? "UI 已静音"
-                                : "Muted by UI"
-                              : isZh
-                                ? "已挂载"
-                                : "Mounted"}
-                          </span>
+                          </div>
+                          <code className="block truncate font-mono text-[10px] text-slate-400">
+                            {cp.id}
+                          </code>
                         </div>
-                        <code className="font-mono text-[10px] text-slate-400">{cp.id}</code>
-                        {cp.description && (
-                          <p className="mt-1 line-clamp-2 text-[10.5px] leading-snug text-slate-500">
-                            {cp.description}
-                          </p>
-                        )}
+                        <span
+                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                            mutedByUi
+                              ? "bg-amber-50 text-amber-700"
+                              : "bg-violet-50 text-violet-700"
+                          }`}
+                        >
+                          {mutedByUi
+                            ? isZh
+                              ? "静音"
+                              : "Muted"
+                            : isZh
+                              ? "挂载"
+                              : "Active"}
+                        </span>
                       </div>
                     );
                   })}
@@ -673,19 +532,14 @@ export function PluginsDialog({
               </section>
             )}
 
-            {/* 3. Layer 2C · Tedcub MCP Bridge & Local MCP Configs */}
+            {/* 2. Layer 2C · Tedcub MCP Bridge & Local MCP Configs */}
             <section>
-              <div className="mb-2 flex items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                  <Server className="h-3.5 w-3.5 text-indigo-600" />
-                  <span>
-                    {isZh
-                      ? `Layer 2C · Tedcub MCP 桥接与本地 MCP（${piSnap.mcpServers.length}）`
-                      : `Layer 2C · Tedcub MCP Bridge & Local MCPs (${piSnap.mcpServers.length})`}
-                  </span>
-                </div>
-                <span className="text-[10.5px] text-slate-400">
-                  {isZh ? "Tedcub 桥接 + 本机配置发现" : "Tedcub bridge + passive local discovery"}
+              <div className="mb-2 flex items-center gap-1.5 font-semibold text-slate-800">
+                <Server className="h-3.5 w-3.5 text-indigo-600" />
+                <span>
+                  {isZh
+                    ? `MCP 服务 (${piSnap.mcpServers.length})`
+                    : `MCP Servers (${piSnap.mcpServers.length})`}
                 </span>
               </div>
               <div className="space-y-1.5">
@@ -696,75 +550,46 @@ export function PluginsDialog({
                   return (
                     <div
                       key={key}
-                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2.5"
+                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
                     >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span
-                              className={`h-2 w-2 rounded-full ${
-                                srv.disabled
-                                  ? "bg-slate-300"
-                                  : isTedcub
-                                    ? "bg-emerald-500"
-                                    : "bg-slate-400"
-                              }`}
-                            />
-                            <span className="font-mono font-semibold text-slate-800">
-                              {srv.name}
-                            </span>
-                            <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
-                              {srv.transport}
-                            </span>
-                            <span
-                              className={`rounded px-1.5 py-0.5 text-[10px] ${
-                                isTedcub
-                                  ? "bg-emerald-50 font-medium text-emerald-700"
-                                  : srv.source === "pi"
-                                    ? "bg-indigo-50 text-indigo-700"
-                                    : "bg-slate-100 text-slate-600"
-                              }`}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                          <span
+                            className={`h-2 w-2 shrink-0 rounded-full ${
+                              srv.disabled
+                                ? "bg-slate-300"
+                                : isTedcub
+                                  ? "bg-emerald-500"
+                                  : "bg-slate-400"
+                            }`}
+                          />
+                          <span className="truncate font-mono font-semibold text-slate-800">
+                            {srv.name}
+                          </span>
+                          <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-500">
+                            {srv.transport}
+                          </span>
+                          {typeof srv.toolCount === "number" && srv.toolCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedMcps((prev) => ({
+                                  ...prev,
+                                  [key]: !prev[key],
+                                }))
+                              }
+                              className="inline-flex items-center gap-0.5 rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 hover:bg-sky-100"
                             >
-                              {isTedcub
-                                ? isZh
-                                  ? "Tedcub 自研运行时桥"
-                                  : "Tedcub Runtime Bridge"
-                                : srv.source === "pi"
-                                  ? "Pi MCP"
-                                  : isZh
-                                    ? "外部配置发现"
-                                    : "External Config"}
-                            </span>
-                            {typeof srv.toolCount === "number" && srv.toolCount > 0 && (
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setExpandedMcps((prev) => ({
-                                    ...prev,
-                                    [key]: !prev[key],
-                                  }))
-                                }
-                                className="inline-flex items-center gap-0.5 rounded bg-sky-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-sky-700 hover:bg-sky-100"
-                              >
-                                <span>
-                                  {srv.toolCount} {isZh ? "工具" : "tools"}
-                                </span>
-                                {expanded ? (
-                                  <ChevronDown className="h-2.5 w-2.5" />
-                                ) : (
-                                  <ChevronRight className="h-2.5 w-2.5" />
-                                )}
-                              </button>
-                            )}
-                          </div>
-                          {srv.description && (
-                            <p className="mt-1 text-[11px] leading-snug text-slate-600">
-                              {srv.description}
-                            </p>
+                              <span>
+                                {srv.toolCount} {isZh ? "工具" : "tools"}
+                              </span>
+                              {expanded ? (
+                                <ChevronDown className="h-2.5 w-2.5" />
+                              ) : (
+                                <ChevronRight className="h-2.5 w-2.5" />
+                              )}
+                            </button>
                           )}
-                          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
-                            {srv.commandOrUrl} · {srv.configPath}
-                          </div>
                         </div>
                         <span
                           className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
@@ -777,15 +602,15 @@ export function PluginsDialog({
                         >
                           {srv.disabled
                             ? isZh
-                              ? "已禁用"
-                              : "Disabled"
+                              ? "禁用"
+                              : "Off"
                             : isTedcub
-                              ? isZh
-                                ? "Tedcub 托管"
-                                : "Tedcub Managed"
-                              : isZh
-                                ? "非 Tedcub 托管"
-                                : "External"}
+                              ? "Tedcub"
+                              : srv.source === "pi"
+                                ? "Pi"
+                                : isZh
+                                  ? "外部"
+                                  : "External"}
                         </span>
                       </div>
                       {expanded && srv.toolNames && srv.toolNames.length > 0 && (
@@ -806,7 +631,7 @@ export function PluginsDialog({
               </div>
             </section>
 
-            {/* 4. Layer 2C · Builtin Pi Tools (collapsible when running external-agent) */}
+            {/* 3. Layer 2C · Builtin Pi Tools (collapsible when running external-agent) */}
             <section>
               <button
                 type="button"
@@ -817,8 +642,8 @@ export function PluginsDialog({
                   <Wrench className="h-3.5 w-3.5 text-emerald-600" />
                   <span>
                     {isZh
-                      ? `Layer 2C · Pi 直连内核内置工具（${piSnap.tools.length}）`
-                      : `Layer 2C · Pi Built-in Tools (${piSnap.tools.length})`}
+                      ? `Pi 内置工具 (${piSnap.tools.length})`
+                      : `Pi Built-in Tools (${piSnap.tools.length})`}
                   </span>
                   <span
                     className={`rounded px-1.5 py-0.5 text-[10px] font-normal ${
@@ -829,15 +654,14 @@ export function PluginsDialog({
                   >
                     {isHostCliMode
                       ? isZh
-                        ? "model-api 模式启用 · 当前由外接运行器+tedcub-memory承接"
-                        : "model-api only · external-agent active"
+                        ? "仅 model-api 启用"
+                        : "model-api only"
                       : isZh
-                        ? "当前生效"
+                        ? "生效中"
                         : "Active"}
                   </span>
                 </div>
                 <span className="inline-flex items-center gap-0.5 text-[11px] text-slate-400">
-                  <span>{showPiTools ? (isZh ? "收起" : "Collapse") : (isZh ? "展开" : "Expand")}</span>
                   {showPiTools ? (
                     <ChevronDown className="h-3.5 w-3.5" />
                   ) : (
@@ -850,40 +674,37 @@ export function PluginsDialog({
                   {piSnap.tools.map((t) => (
                     <div
                       key={t.name}
-                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
+                      className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-1.5"
                     >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <code className="font-mono text-[11px] font-semibold text-slate-800">
-                          {t.name}
-                        </code>
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                            t.capability === "edit"
-                              ? "bg-amber-50 text-amber-700"
-                              : t.capability === "web"
-                                ? "bg-blue-50 text-blue-700"
-                                : "bg-emerald-50 text-emerald-700"
-                          }`}
-                        >
-                          {t.capability}
-                        </span>
-                      </div>
-                      <div className="mt-0.5 text-[11px] text-slate-500">{t.label}</div>
+                      <code className="truncate font-mono text-[11px] font-semibold text-slate-800">
+                        {t.name}
+                      </code>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                          t.capability === "edit"
+                            ? "bg-amber-50 text-amber-700"
+                            : t.capability === "web"
+                              ? "bg-blue-50 text-blue-700"
+                              : "bg-emerald-50 text-emerald-700"
+                        }`}
+                      >
+                        {t.capability}
+                      </span>
                     </div>
                   ))}
                 </div>
               )}
             </section>
 
-            {/* 5. Layer 2C · Skills */}
+            {/* 4. Layer 2C · Skills */}
             <section>
               <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 font-semibold text-slate-800">
                   <Sparkles className="h-3.5 w-3.5 text-amber-500" />
                   <span>
                     {isZh
-                      ? `Skills 技能索引（${filteredSkills.length}/${piSnap.skills.length}）`
-                      : `Skills Index (${filteredSkills.length}/${piSnap.skills.length})`}
+                      ? `Skills (${filteredSkills.length}/${piSnap.skills.length})`
+                      : `Skills (${filteredSkills.length}/${piSnap.skills.length})`}
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1">
@@ -892,8 +713,8 @@ export function PluginsDialog({
                     type="text"
                     value={skillQuery}
                     onChange={(e) => setSkillQuery(e.target.value)}
-                    placeholder={isZh ? "筛选技能…" : "Filter skills…"}
-                    className="w-32 bg-transparent text-[11px] outline-none placeholder:text-slate-400"
+                    placeholder={isZh ? "筛选…" : "Filter…"}
+                    className="w-28 bg-transparent text-[11px] outline-none placeholder:text-slate-400"
                   />
                 </div>
               </div>
@@ -901,10 +722,10 @@ export function PluginsDialog({
                 {(
                   [
                     ["all", isZh ? "全部" : "All"],
-                    ["builtin", isZh ? "Tedcub 内置" : "Tedcub Builtin"],
+                    ["builtin", isZh ? "Tedcub 内置" : "Builtin"],
                     ["sop-hub", isZh ? "SOP 中枢" : "SOP Hub"],
                     ["pi", isZh ? "Pi 本地" : "Pi Local"],
-                    ["local", isZh ? "本机通用" : "Local"],
+                    ["local", isZh ? "本机" : "Local"],
                   ] as const
                 ).map(([id, label]) => (
                   <button
@@ -925,108 +746,33 @@ export function PluginsDialog({
                 {filteredSkills.map((sk) => (
                   <div
                     key={sk.id}
-                    className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-white px-3 py-1.5"
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-[11.5px] font-semibold text-slate-800">
-                        {sk.name}
-                      </span>
-                      <span
-                        className={`rounded px-1.5 py-0.5 text-[10px] ${
-                          sk.source === "builtin"
-                            ? "bg-emerald-50 font-medium text-emerald-700"
-                            : sk.source === "sop-hub"
-                              ? "bg-violet-50 font-medium text-violet-700"
-                              : sk.source === "pi"
-                                ? "bg-sky-50 text-sky-700"
-                                : "bg-slate-100 text-slate-600"
-                        }`}
-                      >
-                        {formatSkillSourceLabel(sk.source)}
-                      </span>
-                    </div>
-                    <p className="mt-0.5 line-clamp-2 text-[11px] text-slate-500">
-                      {sk.description}
-                    </p>
+                    <span className="truncate font-mono text-[11.5px] font-medium text-slate-800">
+                      {sk.name}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+                        sk.source === "builtin"
+                          ? "bg-emerald-50 font-medium text-emerald-700"
+                          : sk.source === "sop-hub"
+                            ? "bg-violet-50 font-medium text-violet-700"
+                            : sk.source === "pi"
+                              ? "bg-sky-50 text-sky-700"
+                              : "bg-slate-100 text-slate-600"
+                      }`}
+                    >
+                      {formatSkillSourceLabel(sk.source)}
+                    </span>
                   </div>
                 ))}
                 {filteredSkills.length === 0 && (
                   <div className="py-4 text-center text-[11px] text-slate-400">
-                    {isZh ? "没有匹配的技能" : "No matching skills"}
+                    {isZh ? "无匹配" : "No match"}
                   </div>
                 )}
               </div>
             </section>
-
-            {/* 6. Layer 3 · Provider Plugins */}
-            {piSnap.providerPlugins && piSnap.providerPlugins.length > 0 && (
-              <section>
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                    <Plug className="h-3.5 w-3.5 text-teal-600" />
-                    <span>
-                      {isZh
-                        ? `Layer 3 · 模型与运行器插件（${piSnap.providerPlugins.length}）`
-                        : `Layer 3 · Provider Plugins (${piSnap.providerPlugins.length})`}
-                    </span>
-                  </div>
-                  <span className="text-[10.5px] text-slate-400">ProviderPluginRegistry</span>
-                </div>
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {piSnap.providerPlugins.map((pp) => (
-                    <div
-                      key={pp.id}
-                      className={`rounded-xl border px-3 py-2 ${
-                        pp.active
-                          ? "border-emerald-300 bg-emerald-50/40"
-                          : "border-slate-200/80 bg-white"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate font-semibold text-slate-800">
-                            {isZh ? pp.shortNameZh || pp.shortName : pp.shortName}
-                          </span>
-                          <code className="font-mono text-[10px] text-slate-400">{pp.id}</code>
-                        </div>
-                        <span
-                          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${
-                            pp.active
-                              ? "bg-emerald-600 text-white"
-                              : pp.kind === "external-agent"
-                                ? "bg-indigo-50 text-indigo-700"
-                                : "bg-teal-50 text-teal-700"
-                          }`}
-                        >
-                          {pp.active
-                            ? isZh
-                              ? "当前激活"
-                              : "Active"
-                            : pp.kind}
-                        </span>
-                      </div>
-                      <div className="mt-1 flex flex-wrap gap-1 text-[10px] text-slate-500">
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                          {pp.kind}
-                        </span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                          {pp.capabilities.ownsHarnessTools
-                            ? isZh
-                              ? "Pi 工具驱动"
-                              : "Pi tools"
-                            : isZh
-                              ? "外接运行器工具"
-                              : "Runner tools"}
-                        </span>
-                        <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono">
-                          {pp.capabilities.usageSemantics}
-                        </span>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            )}
           </div>
         ) : null}
       </div>

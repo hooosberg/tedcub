@@ -85,6 +85,20 @@ export function computeEffectiveWindowWatermark(params: {
   return Math.round(inTok + cacheTok + outTok);
 }
 
+/**
+ * Single-source emergency watermark shared by the between-turn segmenter (`shouldTriggerRollover`)
+ * and the in-turn watermark gate in Harness runtimes. Between-turn rollover cannot see inside one
+ * long agentic turn (e.g. 85+ tool calls inflating a black-box CLI session to 250k), so runtimes
+ * enforce this same line mid-turn: external agents rotate to a fresh session with a baton; model
+ * APIs fold stale tool outputs. Env `TEDCUB_MIDTURN_ROLLOVER_TOKENS` overrides.
+ */
+export function computeEmergencyWatermark(softLimit: number): number {
+  const envRaw = Number(process.env.TEDCUB_MIDTURN_ROLLOVER_TOKENS || 0);
+  if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
+  const hardLimit = Math.ceil(softLimit * 1.5);
+  return softLimit >= 10_000 ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+}
+
 export function shouldTriggerRollover(
   segment: SegmentMeta,
   config: KernelConfig,
@@ -482,11 +496,11 @@ export function buildWorkingContext(params: {
           "",
           "=== Tedcub 原生运行时骨架（段内冻结前缀 · 保护 KV Cache） ===",
           `对话形态：${isGroup ? `多角色群聊「${room.name}」` : `1 对 1 专属对话「${persona.name}」`}（不绑定物理文件夹${fallbackWorkDir ? `；未指定路径时的保底总目录：${fallbackWorkDir}` : ""}）`,
-          `当前活跃段：${room.activeSegmentId}（历史完整无损保留，可用 search_chat_history 跨段翻查）`,
+          `当前活跃段：${room.activeSegmentId}（历史完整无损保留，可用 tedcub_search_chat_history 跨段翻查）`,
           ...hotContextSection,
           ...hubSection,
           "",
-          "沟通原则：像靠谱搭档一样直接、自然、简洁回复（默认使用与用户一致的语言，当前为简体中文）；如果本轮动态状态或 SOP 内核已激活匹配节点或 Field Notes，务必严格遵循其中的红线与实盘经验；如需翻查更早历史原话，可调用 search_chat_history。",
+          "沟通原则：像靠谱搭档一样直接、自然、简洁回复（默认使用与用户一致的语言，当前为简体中文）；如果本轮动态状态或 SOP 内核已激活匹配节点或 Field Notes，务必严格遵循其中的红线与实盘经验；如需翻查更早历史原话，可调用 tedcub_search_chat_history。",
           ...(fallbackWorkDir
             ? [
                 "文件收纳原则（弱引导）：仅当本会话未关联项目且用户未指定目录时，下载、生成或整理的可见文件默认收敛至保底总目录（可按会话主题或用途建一层简洁子目录并调用 register_asset 登记，避免散落桌面、下载根或 /tmp）；若用户已指定路径或项目目录，一律顺从用户。",
@@ -504,11 +518,11 @@ export function buildWorkingContext(params: {
           "",
           "=== Tedcub Native Runtime Skeleton (Segment-Frozen Prefix · KV Cache Safe) ===",
           `Mode: ${isGroup ? `Group chat "${room.name}"` : `1-on-1 direct chat "${persona.name}"`} (not bound to a physical folder${fallbackWorkDir ? `; default convergence folder when no path is specified: ${fallbackWorkDir}` : ""})`,
-          `Active segment: ${room.activeSegmentId} (full history preserved losslessly, searchable via search_chat_history)`,
+          `Active segment: ${room.activeSegmentId} (full history preserved losslessly, searchable via tedcub_search_chat_history)`,
           ...hotContextSection,
           ...hubSection,
           "",
-          "Communication rule: Reply directly, naturally, and concisely in English (always match the user's language — even if reference SOP files or notes are written in Chinese, translate/synthesize your answer into English unless the user explicitly writes in Chinese). Strictly follow any activated SOP rules or Field Notes in the dynamic turn state. Use search_chat_history if you need earlier verbatim history.",
+          "Communication rule: Reply directly, naturally, and concisely in English (always match the user's language — even if reference SOP files or notes are written in Chinese, translate/synthesize your answer into English unless the user explicitly writes in Chinese). Strictly follow any activated SOP rules or Field Notes in the dynamic turn state. Use tedcub_search_chat_history if you need earlier verbatim history.",
           ...(fallbackWorkDir
             ? [
                 "File convergence rule (weak guidance): Only when this chat has no linked project and the user specifies no path, keep downloaded/generated files under the default convergence folder (you may create one clean topic/purpose subfolder and record it via register_asset — never scatter files across home root, Desktop, or /tmp); always follow explicit user paths when provided.",

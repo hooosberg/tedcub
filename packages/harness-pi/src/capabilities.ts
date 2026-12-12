@@ -4,6 +4,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ToolCapability } from "@chat-sop/harness-auth";
 import { IOS_SIMULATOR_MCP_TOOLS, TEDCUB_MCP_TOOLS } from "./mcp-bridge.js";
+import { HOST_TOOLS } from "./host-tools.js";
+import { TEDCUB_WORKSPACE_TOOL } from "./workspace-tool.js";
 
 export interface PiToolDescriptor {
   name: string;
@@ -122,19 +124,11 @@ export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
     layer: "pi-core",
   },
   {
-    name: "search_chat_history",
-    label: "检索历史聊天分段",
-    category: "sop",
-    capability: "read",
-    description: "跨所有已归档分段无损检索当前会话历史原话",
-    layer: "pi-core",
-  },
-  {
-    name: "query_chat_dataset",
-    label: "查询本地聊天数据集",
-    category: "sop",
-    capability: "read",
-    description: "按关键词或时间范围查询本地 SQLite 聊天归档 (chat.db)",
+    name: "run_command",
+    label: "执行终端命令",
+    category: "filesystem",
+    capability: "bash",
+    description: "在本机执行 shell 命令（与外接代理同一套 bash 授权闸门、敏感路径防火墙与危险命令黑名单）",
     layer: "pi-core",
   },
   {
@@ -162,14 +156,6 @@ export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
     layer: "pi-core",
   },
   {
-    name: "sop_backprop",
-    label: "沉淀 SOP 实盘经验",
-    category: "sop",
-    capability: "edit",
-    description: "调用 SOP.md v0.3.9 backprop 原子写入带 verified 标记的 Field Notes",
-    layer: "pi-core",
-  },
-  {
     name: "update_plan",
     label: "实时更新任务步骤条",
     category: "sop",
@@ -187,30 +173,6 @@ export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
     layer: "pi-core",
   },
   {
-    name: "update_sop_state",
-    label: "更新 SOP 外置状态",
-    category: "sop",
-    capability: "read",
-    description: "更新当前虚拟项目的 SOP 步骤、状态与关键决策",
-    layer: "pi-core",
-  },
-  {
-    name: "register_logical_asset",
-    label: "登记逻辑资产",
-    category: "sop",
-    capability: "read",
-    description: "将文件、目录或 URL 登记到当前项目的逻辑资产索引",
-    layer: "pi-core",
-  },
-  {
-    name: "append_trail",
-    label: "记录全局痕量",
-    category: "sop",
-    capability: "edit",
-    description: "向全局 trails.log 追加 + / - / x / ~ / ! 避坑或正反馈信号",
-    layer: "pi-core",
-  },
-  {
     name: "run_channel_action",
     label: "执行外部通道动作",
     category: "channel",
@@ -218,15 +180,17 @@ export const BUILTIN_PI_TOOLS: PiToolDescriptor[] = [
     description: "受 SOP [x] 硬抑制门禁与授权策略约束的外部动作通道",
     layer: "pi-core",
   },
-  {
-    name: "tedcub_schedule",
-    label: "定时提醒与执行",
-    category: "sop",
-    capability: "read",
-    description:
-      "按需管理本地持久化定时（单次/间隔/Cron）：支持纯通知提醒（notify）与唤醒角色执行（execute）两种模式",
-    layer: "pi-core",
-  },
+  // Tedcub tool surface (mcp-bridge.ts) — identical for CLI agents (MCP) and model APIs (pi).
+  ...[...TEDCUB_MCP_TOOLS, TEDCUB_WORKSPACE_TOOL, ...HOST_TOOLS].map(
+    (t): PiToolDescriptor => ({
+      name: t.name,
+      label: "label" in t && typeof t.label === "string" ? t.label : t.name,
+      category: "sop",
+      capability: "read",
+      description: t.description,
+      layer: "pi-core",
+    }),
+  ),
 ];
 
 function parseSkillFrontmatter(raw: string): { name?: string; description?: string } {
