@@ -3,9 +3,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { SopKernel } from "@chat-sop/sop-kernel";
+import { AGY_PLUGIN_PRESET_MODELS, BUILTIN_PROVIDER_PLUGINS } from "@chat-sop/provider-plugins";
 import {
   ChatSopEngine,
   detectInstalledExternalClis,
+  parseAgyModelsOutput,
   runExternalCliTurn,
 } from "./index.js";
 
@@ -161,10 +163,20 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
     assert.equal(t2.assistantMessage.content, "Codex fresh ok");
     assert.equal(kernel.getActiveSegmentMeta(room.id).cliSessionId, "codex:codex_thread_002");
 
-    // C. Live CLI detector check
+    // C. Live CLI detector check & Gemini Helium preset/default contract
     const detected = detectInstalledExternalClis();
     assert.equal(detected.length, 7);
     assert.ok(detected.every((d) => typeof d.installed === "boolean"));
+
+    const agyPlugin = BUILTIN_PROVIDER_PLUGINS.find((p) => p.id === "gemini-cli");
+    assert.equal(agyPlugin?.defaultModel, "gemini-helium-high");
+    for (const tier of ["gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low"]) {
+      assert.ok(AGY_PLUGIN_PRESET_MODELS.includes(tier), `Missing ${tier} in AGY_PLUGIN_PRESET_MODELS`);
+    }
+    const parsedHelium = parseAgyModelsOutput(
+      "⠋ Fetching available models...\ngemini-helium-high            Gemini Helium (High)\ngemini-helium-xhigh           Gemini Helium (XHigh)\n",
+    );
+    assert.deepEqual(parsedHelium, ["gemini-helium-high", "gemini-helium-xhigh"]);
 
     console.log(
       "PASS: External CLI suite (claude-cli + codex-cli + opencode-cli streaming, tool steps, resume, cross-CLI isolation & engine E2E)",

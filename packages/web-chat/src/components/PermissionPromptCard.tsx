@@ -39,6 +39,9 @@ export function PermissionPromptCard({
 
   const isHighRisk = request.riskLevel === "high" || request.riskLevel === "sensitive";
   const isSensitivePath = request.riskLevel === "sensitive";
+  const isDestructiveDelete =
+    request.riskLevel === "high" &&
+    Boolean(request.matchedRule && request.matchedRule.includes("destructive-delete"));
   const isHighRiskCommand = request.riskLevel === "high";
   const canRememberSession = request.rememberable !== false;
   const canAllowAlways =
@@ -87,11 +90,13 @@ export function PermissionPromptCard({
                     : "rounded-md bg-white/90 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 ring-1 ring-amber-200"
                 }
               >
-                {isHighRiskCommand
-                  ? "高危命令"
-                  : isSensitivePath
-                    ? "敏感路径"
-                    : CAPABILITY_LABEL[request.capability] || request.capability}
+                {isDestructiveDelete
+                  ? "删除安全门"
+                  : isHighRiskCommand
+                    ? "高危命令"
+                    : isSensitivePath
+                      ? "敏感路径"
+                      : CAPABILITY_LABEL[request.capability] || request.capability}
               </span>
               {request.matchedRule && (
                 <span className="rounded-md bg-white/90 px-1.5 py-0.5 font-mono text-[10px] font-medium text-rose-700 ring-1 ring-rose-200/80">
@@ -121,7 +126,7 @@ export function PermissionPromptCard({
 
       {request.targetPaths && request.targetPaths.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-1">
-          {request.targetPaths.slice(0, 4).map((p) => (
+          {request.targetPaths.slice(0, 6).map((p) => (
             <span
               key={p}
               className="max-w-full truncate rounded-md bg-white/80 px-2 py-0.5 font-mono text-[10.5px] text-slate-600 ring-1 ring-slate-200/80"
@@ -130,14 +135,21 @@ export function PermissionPromptCard({
               {p}
             </span>
           ))}
+          {request.targetPaths.length > 6 && (
+            <span className="rounded-md bg-rose-100/80 px-2 py-0.5 font-mono text-[10.5px] text-rose-700">
+              +{request.targetPaths.length - 6} 项
+            </span>
+          )}
         </div>
       )}
 
       {isHighRisk && (
         <p className="mt-2 text-[11px] text-rose-700">
-          {isHighRiskCommand
-            ? "高危命令不会记住授权，每次执行均需单独确认。"
-            : "敏感路径临时放行仅在当前会话内存中生效（不落盘），重启或重置权限后自动失效。"}
+          {isDestructiveDelete
+            ? "删除安全门不会记住授权，请核对上方待删路径后再单次放行（/tmp 与构建缓存自动免弹窗）。"
+            : isHighRiskCommand
+              ? "高危命令不会记住授权，每次执行均需单独确认。"
+              : "敏感路径临时放行仅在当前会话内存中生效（不落盘），重启或重置权限后自动失效。"}
         </p>
       )}
 

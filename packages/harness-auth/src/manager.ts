@@ -469,6 +469,28 @@ export class HarnessAuthManager {
     };
   }
 
+  /**
+   * Synchronous zero-IO policy evaluation for observational circuit-breakers (`onRawToolCall`),
+   * using the exact same per-room effective policy & in-memory grant snapshot as `authorize()`.
+   */
+  evaluateStatic(input: PermissionCheckInput): ReturnType<typeof evaluatePolicy> {
+    const roomKey = input.roomId || "__global__";
+    const roomResolved = input.roomId ? this.resolveRoomAuth?.(input.roomId) : undefined;
+    const effectivePolicy = roomResolved?.policy ?? this.policy;
+    const grants = new Set<string>(this.sessionGrants.get(roomKey) || []);
+    if (roomResolved?.sessionGrants) {
+      for (const g of roomResolved.sessionGrants) {
+        grants.add(g);
+      }
+    }
+    return evaluatePolicy(
+      effectivePolicy,
+      input,
+      grants,
+      this.readOnlyAllowedDirectories,
+    );
+  }
+
   async authorize(
     input: PermissionCheckInput,
     options?: {

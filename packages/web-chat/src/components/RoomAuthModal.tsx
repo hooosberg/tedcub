@@ -48,8 +48,8 @@ const PRESET_CARDS: Array<{
     id: "full-auto",
     titleEn: "Full Auto",
     titleZh: "全自动",
-    descEn: "Auto-runs safe actions; prompts on sensitive paths & high-risk commands.",
-    descZh: "非高危操作免弹窗自动执行，敏感路径与高危命令弹窗二次确认，灾难级删盘硬拦截。",
+    descEn: "Auto-runs safe actions; prompts on non-temp deletions, sensitive paths & high-risk commands.",
+    descZh: "日常读写与临时清理免弹窗自动执行；普通删除、敏感路径与高危命令弹窗二次确认，核心根目录删盘硬拦截。",
   },
 ];
 

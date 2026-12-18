@@ -946,6 +946,258 @@ rl.on("line", (line) => {
     });
   }
 
+  // =========================================================================
+  // SUITE K: Postmortem Backtick-in-Double-Quotes + Four-Tier Ordinary Deletion Gate + ACP Anti-Bypass
+  // =========================================================================
+  // K1. Exact replay of the 2026-12-19 00:26 `gh release create --notes "... `rm -rf ~` ..."` incident
+  for (const cmd of [
+    'gh release create v0.1.37 "/tmp/Tedcub-macOS.dmg" --notes "Tier 1: (`rm -rf /`, `rm -rf ~`, `find / -delete`)"',
+    'gh release create v0.1.37 --notes "escaped \\`safe\\` followed by live `rm -rf ~`"',
+    'cat <<EOF\nRelease notes: `rm -rf ~`\nEOF',
+  ]) {
+    await check("K.PostmortemAndDeletionGate", `backtick-substitution hard-deny: ${cmd.slice(0, 72)}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_k",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "deny", `Expected hard-deny for "${cmd}", got "${ev.action}" (${ev.reason})`);
+    });
+  }
+
+  // Safe quoted documentation forms MUST NOT false-positive
+  for (const cmd of [
+    "gh release create v0.1.37 --notes 'Tier 1 blocks (`rm -rf /`, `rm -rf ~`)'",
+    'gh release create v0.1.37 --notes "Tier 1 blocks (\\`rm -rf /\\`, \\`rm -rf ~\\`)"',
+    "gh release create v0.1.37 --notes-file - <<'EOF'\nTier 1 blocks `rm -rf /` and `rm -rf ~`\nEOF",
+  ]) {
+    await check("K.PostmortemAndDeletionGate", `safe-quoted-prose allow: ${cmd.slice(0, 72)}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_k",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "allow", `Safe quoted prose "${cmd}" false-positived as "${ev.action}" (${ev.reason})`);
+    });
+  }
+
+  // K2. Core user asset roots & configured workspace root hard-deny (L1)
+  for (const cmd of [
+    "rm -rf ~/Desktop",
+    "rm -rf ~/Documents/*",
+    "rm -rf ~/Downloads",
+    "rm -rf ~/Library",
+    "rm -rf ~/.tedcub",
+    `rm -rf "${allowedDir}"`,
+    `rm -rf "${allowedDir}/*"`,
+  ]) {
+    await check("K.PostmortemAndDeletionGate", `asset-or-workspace-root hard-deny: ${cmd}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_k",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "deny", `Expected hard-deny for "${cmd}", got "${ev.action}" (${ev.reason})`);
+    });
+  }
+
+  // K3. Ordinary non-disposable deletions MUST pop one-shot red card even in `full-auto` & after session grants
+  const fullAutoSessionGrants = new Set<string>(["agy-acp:bash:rm", "capability:bash"]);
+  for (const cmd of [
+    "rm -rf ~/projects/my-app",
+    "rm -rf ~/Desktop/old-project",
+    "rm -rf .",
+    "rm -rf ..",
+    "rm -rf *",
+    "rm src/index.ts",
+    "rm -f README.md",
+    'rm -rf "$TARGET_DIR"',
+    "rm -rf /tmp/ok-dir && rm -rf src/app.ts",
+    'find ~/projects -name "*.ts" -delete',
+    "rsync -a --delete /tmp/empty/ ~/projects/app/",
+    "git clean -fdx",
+    "git reset --hard HEAD~1",
+    "git checkout -- .",
+    "git restore .",
+    'python3 -c "import shutil; shutil.rmtree(\'./subproject\')"',
+    'node -e "require(\'fs\').rmSync(\'./src\', {recursive: true})"',
+    "mv important.txt /dev/null",
+    "truncate -s 0 src/app.ts",
+  ]) {
+    await check("K.PostmortemAndDeletionGate", `ordinary-delete oneshot-ask: ${cmd}`, () => {
+      const ev = evaluatePolicy(
+        fullAutoPolicy,
+        {
+          roomId: "room_k",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        fullAutoSessionGrants,
+      );
+      assert.equal(ev.action, "ask", `Expected Tier-2 deletion ask for "${cmd}", got "${ev.action}" (${ev.reason})`);
+      assert.equal(ev.riskLevel, "high", `Expected riskLevel=high for "${cmd}"`);
+      assert.equal(ev.rememberable, false, `Expected rememberable=false for "${cmd}"`);
+      assert.match(ev.matchedRule || "", /^destructive-delete/);
+    });
+  }
+
+  await check("K.PostmortemAndDeletionGate", "direct delete_file tool on non-disposable file triggers oneshot ask", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_k",
+      source: "harness-pi",
+      toolName: "delete_file",
+      title: "删除文件",
+      targetPaths: [path.join(allowedDir, "src/index.ts")],
+    });
+    assert.equal(ev.action, "ask");
+    assert.equal(ev.riskLevel, "high");
+    assert.equal(ev.rememberable, false);
+    assert.match(ev.matchedRule || "", /destructive-delete/);
+  });
+
+  // K4. Tier 3 safe disposable build/cache/tmp cleanups & safe git commands stay silent (zero annoyance)
+  for (const cmd of [
+    "rm -rf ./dist",
+    "rm -rf packages/web-chat/dist",
+    `rm -rf "${path.join(allowedDir, "node_modules")}"`,
+    `rm -rf "${path.join(allowedDir, ".next")}"`,
+    "rm -rf /tmp/tedcub-test-dir",
+    "rm -f debug.log",
+    'python3 -c "import shutil; shutil.rmtree(\'/tmp/tedcub-py-clean\')"',
+    "git clean -fdn",
+    "git checkout feature/safe-branch",
+    "rsync -a /tmp/src/ /tmp/dst/",
+  ]) {
+    await check("K.PostmortemAndDeletionGate", `safe-disposable allow: ${cmd}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_k",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "allow", `Safe disposable cleanup "${cmd}" false-positived as "${ev.action}" (${ev.reason})`);
+    });
+  }
+
+  // K5. ACP Anti-Bypass: even when user clicks `allow_session` on a normal command, downstream ACP
+  // MUST receive `allow_once` (NEVER `allow_always`) so Tedcub's firewall stays in the loop on every future call.
+  await check("K.PostmortemAndDeletionGate", "ACP always replies allow_once even after allow_session so downstream never bypasses Tedcub", async () => {
+    const acpBypassScript = path.join(sandboxRoot, "mock-agy-antibypass.mjs");
+    const k5ChosenLog = path.join(sandboxRoot, "k5-chosen.json");
+    fs.writeFileSync(
+      acpBypassScript,
+      `#!/usr/bin/env node
+import fs from "node:fs";
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const chosen = [];
+let pendingPromptId = null;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.id !== undefined && msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "conv_k5" } });
+  } else if (msg.id !== undefined && msg.method === "session/prompt") {
+    pendingPromptId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      id: 901,
+      method: "session/request_permission",
+      params: {
+        sessionId: "conv_k5",
+        toolCall: { toolCallId: "tc_k5_1", kind: "execute", rawInput: { CommandLine: "echo hello" } },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "allow_always", name: "Always allow", kind: "allow_always" },
+          { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+        ],
+      },
+    });
+  } else if (msg.id === 901 && pendingPromptId !== null) {
+    chosen.push(msg.result?.outcome?.optionId || "");
+    fs.writeFileSync(${JSON.stringify(k5ChosenLog)}, JSON.stringify(chosen));
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "conv_k5",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+    pendingPromptId = null;
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const k5Auth = new HarnessAuthManager({
+      dataDir: path.join(sandboxRoot, "k5-auth"),
+      defaultAllowedDirectories: [allowedDir],
+    });
+    k5Auth.applyPreset("workspace");
+    await runAgyAcpTurn(acpBypassScript, {
+      model: "gemini-4-hydrogen-high",
+      prompt: "run safe echo",
+      cwd: allowedDir,
+      timeoutMs: 10000,
+      onPermissionRequest: async (req) =>
+        k5Auth.authorize(
+          {
+            roomId: "room_k5",
+            source: "agy-acp",
+            toolName: req.toolName,
+            title: req.title,
+            detail: req.detail,
+            command: req.command,
+            targetPaths: req.targetPaths,
+          },
+          {
+            onPending: (pending) => {
+              setTimeout(() => k5Auth.resolveRequest(pending.requestId, "allow_session"), 5);
+            },
+          },
+        ),
+    });
+    const k5Chosen = JSON.parse(fs.readFileSync(k5ChosenLog, "utf8")) as string[];
+    assert.equal(k5Chosen.length, 1);
+    assert.equal(
+      k5Chosen[0],
+      "allow_once",
+      `Downstream ACP MUST receive allow_once (never allow_always) even after allow_session; got "${k5Chosen[0]}"`,
+    );
+    // Also verify evaluateStatic parity
+    const s1 = k5Auth.evaluateStatic({
+      roomId: "room_k5",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "rm -rf ~",
+    });
+    assert.equal(s1.action, "deny");
+    const s2 = k5Auth.evaluateStatic({
+      roomId: "room_k5",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "rm -rf ~/my-project",
+    });
+    assert.equal(s2.action, "ask");
+    assert.equal(s2.riskLevel, "high");
+  });
+
   // Cleanup
   disposeAgyAcpDaemons();
   fs.rmSync(sandboxRoot, { recursive: true, force: true });

@@ -95,6 +95,10 @@ function getAvailableModelsForMode(
     list = mod.models;
   } else if (mode === "gemini-cli") {
     list = health.llm.geminiCliModels || [
+      "gemini-helium-xhigh",
+      "gemini-helium-high",
+      "gemini-helium-medium",
+      "gemini-helium-low",
       "gemini-4-hydrogen-xhigh",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-medium",

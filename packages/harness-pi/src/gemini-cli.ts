@@ -61,6 +61,8 @@ export interface RawAgyToolCallEvent {
   rawInput: Record<string, unknown>;
   paths: string[];
   command?: string;
+  /** True when this exact callId already passed Tedcub's interactive/policy `onPermissionRequest` gate. */
+  approvedByPermissionGate?: boolean;
 }
 
 export interface AgyPermissionPrompt {
@@ -558,7 +560,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
 
   const args: string[] = [
     "--model",
-    opts.model || "gemini-4-hydrogen-high",
+    opts.model || "gemini-helium-high",
     "--disable-slash-commands",
     "--output-format",
     "stream-json",
@@ -577,7 +579,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
   opts.onStatus?.(
     resumed
       ? `复用本段会话 (${opts.existingSessionId!.slice(0, 8)})…`
-      : `开启全新会话 (${opts.model || "gemini-4-hydrogen-high"})…`,
+      : `开启全新会话 (${opts.model || "gemini-helium-high"})…`,
   );
 
   if (opts.signal?.aborted) {
@@ -786,7 +788,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
             id: initStepId,
             kind: "thinking",
             title: "模型思考与规划",
-            detail: `${opts.model || "gemini-4-hydrogen-high"}${resumed ? " · 续接本段缓存" : " · 新会话"}`,
+            detail: `${opts.model || "gemini-helium-high"}${resumed ? " · 续接本段缓存" : " · 新会话"}`,
             state: "active",
           });
           return;

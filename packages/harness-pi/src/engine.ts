@@ -669,7 +669,7 @@ export class ChatSopEngine {
     if (plugin?.defaultModel) return plugin.defaultModel;
     switch (mode) {
       case "gemini-cli":
-        return "gemini-4-hydrogen-high";
+        return "gemini-helium-high";
       case "claude-cli":
         return "claude-sonnet-4-5";
       case "codex-cli":
@@ -2715,7 +2715,7 @@ export class ChatSopEngine {
         };
       }
       const nextModel =
-        patch.model?.trim() || this.moduleConfigs["gemini-cli"]?.defaultModel || "gemini-4-hydrogen-high";
+        patch.model?.trim() || this.moduleConfigs["gemini-cli"]?.defaultModel || "gemini-helium-high";
       this.llmConfig.mode = "gemini-cli";
       this.llmConfig.model = nextModel;
       this.moduleConfigs["gemini-cli"] = {
@@ -4227,6 +4227,46 @@ export class ChatSopEngine {
               reason: guardDecision.reason || "命中 SOP [x] 硬抑制护栏拦截",
             };
           }
+          // Defense-in-depth observational policy circuit-breaker:
+          // Even if an external CLI/ACP daemon skips `session/request_permission`:
+          // - Tier 1 hard-deny (`action === "deny"`): immediately abort on pending or in_progress
+          // - Tier 2 high-risk/deletion/sensitive (`action === "ask"` & riskLevel high/sensitive):
+          //   immediately abort if `in_progress` without passing `onPermissionRequest` (`!approvedByPermissionGate`)
+          if (
+            (ev.command || ev.paths.length > 0) &&
+            (ev.status === "pending" || ev.status === "in_progress")
+          ) {
+            const staticEval = this.authManager.evaluateStatic({
+              roomId,
+              source: "agy-acp",
+              toolName: ev.toolName,
+              title: ev.toolName,
+              command: ev.command,
+              targetPaths: ev.paths,
+            });
+            const isTier1Deny =
+              staticEval.action === "deny" && Boolean(staticEval.matchedRule);
+            const isUnapprovedHighRiskExec =
+              ev.status === "in_progress" &&
+              !ev.approvedByPermissionGate &&
+              staticEval.action === "ask" &&
+              (staticEval.riskLevel === "high" || staticEval.riskLevel === "sensitive");
+            if (isTier1Deny || isUnapprovedHighRiskExec) {
+              const reason = isTier1Deny
+                ? `安全熔断（一级硬拦截）：${staticEval.reason}`
+                : `安全熔断（绕过授权闸门）：${staticEval.reason}`;
+              toolAudit.push({
+                name: ev.toolName,
+                status: "blocked",
+                summary: reason,
+              });
+              return {
+                blocked: true,
+                abortTurn: true,
+                reason,
+              };
+            }
+          }
           const isRunningStatus = ev.status === "in_progress" || ev.status === "pending";
           if (!isRunningStatus) {
             pendingPermissionAcquireCallIds.delete(ev.callId);
@@ -4440,7 +4480,7 @@ export class ChatSopEngine {
         try {
           return cliProviderMode === "gemini-cli"
             ? await runAgyCliTurn({
-                model: turnLlmConfig.model || "gemini-4-hydrogen-high",
+                model: turnLlmConfig.model || "gemini-helium-high",
                 prompt: promptStr,
                 roomId,
                 existingSessionId: sessionIdOverride,
@@ -7117,7 +7157,7 @@ export class ChatSopEngine {
             const reviewOpts: AgyCliRunOptions = {
               model:
                 reviewLlmConfig.model ||
-                (reviewCliMode === "gemini-cli" ? "gemini-4-hydrogen-high" : ""),
+                (reviewCliMode === "gemini-cli" ? "gemini-helium-high" : ""),
               prompt: cliPrompt,
               roomId: groupId,
               daemonScopeKey: `${groupId}::${persona.id}`,

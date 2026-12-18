@@ -63,6 +63,7 @@ const TEDCUB_ISOLATED_GEMINI_MD = [
   "- Native Collaboration Hygiene: Inside Tedcub chats, never spawn rogue hidden `define_subagent` loops; collaborate cleanly within Tedcub's own conversation and squad flow.",
   "- Long-Running Background Handoff & Self-Check Timer: For heavy renders, builds, or batch jobs likely to exceed ~2 min (e.g. 5 min to 4 hours), NEVER block a single turn in foreground wait, `sleep`, `javascript_eval`/`wait` polling loops, or `agy`'s internal `schedule` tool (which stalls ACP and triggers the idle timeout). Instead: (1) launch it truly detached with `node \"$TEDCUB_DETACH_SCRIPT\" --log <abs-log> --cwd <abs-dir> -- <cmd> [args...]` (prints `{pid, logPath}` and appends the `__TEDCUB_EXIT:<code>__` sentinel when done). NEVER use plain `nohup <cmd> &` / `setsid` (macOS has no `setsid`; plain background jobs share the agent process group and are killed when the command or the idle agent daemon exits ~75s later, leaving logs without an exit marker); (2) call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"self_check\"`, `mode=\"execute\"`, `kind=\"once\"`, `pid`, `logPath`, `attempt=1` and smart ETA delay (`60–180s` on attempt 1 to catch early crashes & measure speed; on follow-up hops inspect `ps -p <pid>` + `tail <log>`, report immediately if done/failed, or re-schedule with `clamp(ETA*0.65, 60, 600)` and `attempt+1`, default up to 24 hops covering ~4h); when deferred by the host traffic light (busy heavy/scan slot), pass `waitForResource=\"heavy\"` (or `\"scan\"`) with `delaySeconds=120` so you wake up immediately as soon as the slot frees; (3) briefly inform the user and end the turn cleanly so the room stays responsive.",
   "- Host Resource & Search Hygiene: Prefer `rg` or targeted subdirectories over broad recursive `grep -rn`/`find`; whenever a background `run_command` is superseded or takes too long, terminate it via `manage_task(kill)` instead of abandoning it; never launch parallel heavy video renders or native builds beyond host capacity (Tedcub's backend traffic-light gate serializes heavy slots and injects live tail alerts when busy).",
+  "- Shell Quoting & Trash-First Deletion Hygiene: When passing Markdown, prose, or code snippets to shell commands (e.g. `gh release create --notes`, `git commit -m`), NEVER place unescaped backticks (`...`) or `$(...)` inside double quotes `\"...\"` — always use a single-quoted heredoc (`--notes-file - <<'EOF'`) or a temp file. For deleting non-temporary user files/projects, prefer moving to Trash/archive over `rm -rf`.",
   "- Self-Iteration Safety (when editing Tedcub's own source): You run INSIDE Tedcub. NEVER `pkill`/`killall`/`kill` Tedcub or its node core, never `open -a Tedcub`/relaunch or replace `/Applications/Tedcub.app` yourself — that kills your own turn mid-way. After backend (`packages/*/src`) edits pass typecheck + the matching `npm run test:*` gate, call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_restart_core\")`: it pre-builds the server bundle (refuses on build errors so the app can never brick) and restarts the core only after every room is idle; then give your final summary and end the turn (do not wait or poll). Frontend-only edits just need `npm run build:web` + the user reloading. Rebuilding/reinstalling `Tedcub.app` (Swift shell changes) must be built detached and handed to the user to quit & reopen.",
   "- Stigmergic SOP Memory Writeback: When discovering a hard block (`x`), cooldown (`~`), precondition (`!`), or verified operational pitfall, persist it via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_append_trail\" | \"tedcub_sop_backprop\")`. When locating core files/scripts or confirming key decisions, persist them via `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_register_asset\" | \"tedcub_update_sop_state\")` so future sessions gain compound speed.",
   "- User-Facing Scheduled Tasks: For user-requested reminders, dated memos, or recurring jobs, call `call_mcp_tool(ServerName=\"tedcub-memory\", ToolName=\"tedcub_schedule\")` with `purpose=\"user_task\"` (`mode=\"notify\"` for zero-token reminders, `mode=\"execute\"` to wake the partner); never call `tedcub_schedule` unnecessarily in casual chat.",
@@ -1226,7 +1227,7 @@ export async function runAgyAcpTurn(
     opts.onStatus?.(
       resumed
         ? `复用本段会话 (${opts.existingSessionId!.slice(0, 8)})…`
-        : `开启全新会话 (${opts.model || "gemini-4-hydrogen-high"})…`,
+        : `开启全新会话 (${opts.model || "gemini-helium-high"})…`,
     );
 
     try {
@@ -1332,7 +1333,7 @@ export async function runAgyAcpTurn(
     }
 
     // 2. Pin model & optional reasoning effort
-    const targetModel = opts.model || "gemini-4-hydrogen-high";
+    const targetModel = opts.model || "gemini-helium-high";
     try {
       await daemon.call(
         "session/set_model",
@@ -1375,6 +1376,7 @@ export async function runAgyAcpTurn(
 
     const toolNameByCallId = new Map<string, string>();
     const rawInputByCallId = new Map<string, Record<string, unknown>>();
+    const approvedPermissionCallIds = new Set<string>();
 
     // 3. Subscribe to live session/update events & unified permission gate for this session
     unregisterPermissionHandler = daemon.registerPermissionHandler(conversationId, async (params) => {
@@ -1387,7 +1389,6 @@ export async function runAgyAcpTurn(
       };
       const rejectOptionId = pickOption(/reject|deny|cancel/i, "reject_once");
       const allowOnceOptionId = pickOption(/allow_once|allow/i, "allow_once");
-      const allowAlwaysOptionId = pickOption(/allow_always/i, allowOnceOptionId);
 
       const toolCall = (params.toolCall && typeof params.toolCall === "object"
         ? params.toolCall
@@ -1487,15 +1488,17 @@ export async function runAgyAcpTurn(
       }
 
       if (authRes.allowed) {
+        if (permCallId) {
+          approvedPermissionCallIds.add(permCallId);
+        }
         if (showedInteractiveStep) {
           opts.onStatus?.(`已授权，继续执行：${title}…`);
         }
-        const chosen =
-          (authRes.decision === "allow_always" || authRes.decision === "allow_session") &&
-          !authRes.ephemeralSessionGrant
-            ? allowAlwaysOptionId
-            : allowOnceOptionId;
-        return { optionId: chosen };
+        // SECURITY: Always reply `allow_once` to downstream ACP so Tedcub's HarnessAuthManager stays
+        // in the loop on EVERY subsequent tool call. Tedcub itself resolves policy auto-allows and
+        // session grants in <1ms silently; returning `allow_always` to ACP would allow downstream
+        // commands to skip `session/request_permission` and bypass Tedcub's safety firewall.
+        return { optionId: allowOnceOptionId };
       }
 
       permissionDenialCount += 1;
@@ -1712,6 +1715,7 @@ export async function runAgyAcpTurn(
         const rawObsKey = `${rawId}:${rawPaths.join("|")}:${rawCommand || ""}:${rawStatus}`;
         if (!observedRawCallKeys.has(rawObsKey)) {
           observedRawCallKeys.add(rawObsKey);
+          const dedupKey = callIdKey || rawId;
           const rawEvent: RawAgyToolCallEvent = {
             callId: rawId,
             toolName,
@@ -1719,8 +1723,11 @@ export async function runAgyAcpTurn(
             rawInput: rawInputObj,
             paths: rawPaths,
             command: rawCommand,
+            approvedByPermissionGate: Boolean(
+              (callIdKey && approvedPermissionCallIds.has(callIdKey)) ||
+                approvedPermissionCallIds.has(rawId),
+            ),
           };
-          const dedupKey = callIdKey || rawId;
           const existingRaw = dedupKey ? capturedRawToolCallsById.get(dedupKey) : undefined;
           if (existingRaw) {
             // Merge updated status/paths/command without inflating tool count per status transition
@@ -1742,12 +1749,16 @@ export async function runAgyAcpTurn(
             upsertStep({
               id: stepId,
               kind: "tool",
-              title: `红线提示 · ${formatToolTitle(toolName)}`,
+              title: `${guardRes.abortTurn ? "安全熔断" : "红线提示"} · ${formatToolTitle(toolName)}`,
               detail: rawCommand || rawPaths[0] || toolName,
               outputPreview: guardReason,
               state: "blocked",
             });
-            opts.onStatus?.(`SOP 红线提示（仅跳过该受限项）：${guardReason}`);
+            opts.onStatus?.(
+              guardRes.abortTurn
+                ? `安全熔断已中止执行：${guardReason}`
+                : `SOP 红线提示（仅跳过该受限项）：${guardReason}`,
+            );
             // IMPORTANT: Do NOT blindly send `session/cancel` to kill the entire multi-step turn
             // on an observational `tool_call` stream match! Only cancel when caller explicitly sets `abortTurn: true`
             // (single-tool rejection is safely handled via `onPermissionRequest` reject_once without aborting the turn).

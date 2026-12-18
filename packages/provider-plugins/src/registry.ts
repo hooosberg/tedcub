@@ -1,6 +1,10 @@
 import type { ProviderPluginDescriptor, ProviderPluginId } from "./types.js";
 
 export const AGY_PLUGIN_PRESET_MODELS = [
+  "gemini-helium-xhigh",
+  "gemini-helium-high",
+  "gemini-helium-medium",
+  "gemini-helium-low",
   "gemini-4-hydrogen-xhigh",
   "gemini-4-hydrogen-high",
   "gemini-4-hydrogen-medium",
@@ -84,7 +88,7 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       "Bridges the local Antigravity `agy` ACP runner with live thinking streams and unified Tedcub tool authorization.",
     descriptionZh:
       "以外接插件形式桥接本地 agy ACP 运行器，复用实时思考流与模型能力，并将工具权限回调统一接入 Tedcub 授权闸门。",
-    defaultModel: "gemini-4-hydrogen-high",
+    defaultModel: "gemini-helium-high",
     presetModels: AGY_PLUGIN_PRESET_MODELS,
     capabilities: {
       streamingThought: true,

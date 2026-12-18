@@ -111,7 +111,7 @@ function formatForLlmTranscript(raw: string, maxLen: number): string {
  * within the same model family.
  */
 function resolveFastSummaryAgyModel(model: string): string {
-  const m = (model || "gemini-4-hydrogen-low").trim();
+  const m = (model || "gemini-helium-low").trim();
   if (/(?:-(?:xhigh|high|medium))$/.test(m)) {
     return m.replace(/(?:-(?:xhigh|high|medium))$/, "-low");
   }
@@ -481,7 +481,7 @@ async function runLlmSynthesis(
   if (llmConfig.mode === "demo") return null;
 
   if (llmConfig.mode === "gemini-cli") {
-    const summaryModel = resolveFastSummaryAgyModel(llmConfig.model || "gemini-4-hydrogen-low");
+    const summaryModel = resolveFastSummaryAgyModel(llmConfig.model || "gemini-helium-low");
     const res = await runAgyCliTurn({
       model: summaryModel,
       effort: "low",
