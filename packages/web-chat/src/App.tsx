@@ -2085,9 +2085,13 @@ export default function App() {
           }
           const liveState: LiveRoomTurnStatus =
             ev.status === "waiting_approval" ? "waiting_approval" : "typing";
-          setLiveRoomTurnStatuses((prev) =>
-            prev[ev.roomId] === liveState ? prev : { ...prev, [ev.roomId]: liveState },
-          );
+          setLiveRoomTurnStatuses((prev) => {
+            if (prev[ev.roomId] === liveState) return prev;
+            if (liveState === "waiting_approval") {
+              playNotificationSlotSound("scheduleTrigger", soundPrefsRef.current);
+            }
+            return { ...prev, [ev.roomId]: liveState };
+          });
           setLiveRoomStartedAt((prev) => {
             const candidateTs =
               ev.status === "waiting_approval"

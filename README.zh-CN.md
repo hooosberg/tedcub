@@ -48,12 +48,13 @@
 | **Token 优化与 API 等价市值用量账单** | 左侧主导航轨直达独立全屏 **Token 优化** 工作台：支持**按当前模型自动匹配最佳分段甜点区**、与官方客户端实时省流对比仪表盘与每日曲线，并将包括免费模型 / 本地 Ollama 在内的全部消耗统一折算为**官方 API 等价市值**与模型/通道明细。 |
 | **局域网手机端（PWA）与防休眠协同** | 默认关闭、按需一键开启的**手机端局域网访问**：支持同 Wi-Fi / Tailscale 下 **iPhone 相机扫码 + 6 位访问码**直连并添加到主屏幕全屏运行，联动 **DarkWake 免疫的 Mac 插电防休眠策略**（`ac-only` / `always` / `off`）及**跟随系统自适应中英双语**。 |
 | **省流长记忆引擎 & 零浪费跨聊引用** | **60k/90k EOQ U 型切段** + 字节冻结 System 前缀（段内跨轮 KV 缓存恢复 **87%–88.4%**、未缓存输入直降 **86%**）+ **`<5ms` 确定性交接棒**（中英长短段硬锚点 20/20 留存）+ **三档工具按需加载**（聊天态 Schema **-83.5%**）。高置信度话题守卫防止闲聊乱塞上下文，需要时支持 AI **按需查近聊目录**或由你 **`@搭档` / `@群聊`** 秒级带入进度摘要。 |
-| **按房安全授权 · 双模定时 · 单房防休眠** | 首次安装默认收紧为安全**「只读观察」**，聊天框旁直连三档权限胶囊与独立目录授权；内置 SQLite 持久化**双模定时插件**（0 Token 消耗通知 vs 自动唤醒执行 + 禅意提示音）；对话右上角支持**单房防休眠开关**（macOS `caffeinate -i` / Windows `SetThreadExecutionState`，任务结束自动复位）；外接插件（如 macOS 专属 **iOS 模拟器**）按需安装、关闭标签停服归零。 |
+| **三层安全底线 · 按房授权 · 双模定时 · 防休眠** | 首次安装默认收紧为安全**「只读观察」**，聊天框旁直连三档权限胶囊，底层内置全通道统一**三层安全防火墙**（**第一层**：根目录/主目录毁灭性删盘绝对硬拦截；**第二层**：`sudo`/`dd`/`mkfs`/`diskutil erase`/`git push --force` 强制红色单次确认、绝不记忆；**第三层**：`~/.ssh`/`.env`/`~/.aws`/`*.pem` 等敏感路径全模式二次确认，支持单规则**仅内存本聊天临时放行**、重启自动回收，并由 **106 项无破坏红队套件**持续守护）。配套 SQLite **双模定时**、单房防休眠与按需插件。 |
 | **SOP.md 原生内核 & 沉浸阅读体验** | 原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），搭配全宽对称正文、Markdown 内嵌图片与窄栏高清视频预览、内置零隐私 `app-screenshot-studio` 截屏技能及本机 SQLite 存档与回收站恢复。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.36）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.37）</strong></summary>
 
+- **v0.1.37 — 三层安全托底机制、红色二次确认授权卡、纵深 Shell/路径绕过加固与 106 项无破坏红队验证套件**：全面重构 Tedcub 本地工具授权防火墙（`FEAT-20261218-02`、`SEC-20261219-01`），在外接代理（ACP/MCP）与直连模型 API 双通道强制落地**三层安全底线**：① **绝对硬拦截**：`rm -rf /`、`rm -rf ~/*`、`find / -delete` 以及 `sh -c`/`eval`/`$(...)`/包装器/带参 `sudo` 变形 100% 直接阻断，零弹窗、零副作用；② **高危命令强制单次确认**（`riskLevel: "high"`、`rememberable: false`）：`sudo`、任意参数顺序的 `dd`、`mkfs*`/`wipefs`/`fdisk`/`parted`、macOS `diskutil erase*/partitionDisk/zeroDisk/apfs delete*` 与 `git push -f/+ref/-C/--force-with-lease` 在全预设下均弹红色单次确认卡且绝不记忆（兼容旧版 `permissions.json` 无损自动迁移）；③ **敏感路径仅内存临时授权**（`riskLevel: "sensitive"`、`ephemeralSessionGrant: true`）：`~/.ssh`、`.env`、`~/.aws`、`~/.kube`、`~/.gnupg`、`*.pem` 等全模式绝不自动放行，单规则支持「本聊天临时放行（仅内存生效、绝不落盘 SQLite、重启/清空自动回收、跨房严格隔离）」，私钥等多规则重叠强制单次确认，且对下游 ACP 强制只发 `allow_once`；同步封堵 `tedcub-memory:` 关键字伪装免检、相对路径/`$HOME`/`cd ~ && cat .ssh/config`/APFS 大小写/软链逃逸绕过，确保房间策略强制继承全局 `deniedPaths` 与禁止规则并剥离非法持久化的 `sensitive_path:*`；前端上线玫瑰红安全红线确认卡与待审批提示音（`PermissionPromptCard.tsx`），并随开源仓公开 **106 项零真机副作用红队与稳定性验证套件**（`npm run test:security-redteam`）。
 - **v0.1.36 — 对齐 `SOP.md v0.3.14` 与 `AgentLimb v0.9.6`、6 层抗记忆投毒写回门禁、视觉与感官膜双维脱水及 4 层安灯熔断**：将具身机器人项目（`hooosberg/tedcub-robot`）实盘验证的四大可靠性支柱系统化反哺至 Tedcub 生态（`FEAT-20261218-01`）：同步内嵌 `SOP.md v0.3.14`（`81b76e9`）并在 `SopHub.appendTrail` / `backpropFieldNote`（`hub.ts`）落地 6 层抗记忆投毒门禁（拦截空值、瞬态网络/限流误写永久 `[x]`、无证据来源、越界目标、同日重复与超长注入）；新增视觉与工具感官膜（`sensory-membrane.ts` + `pi-runtime.ts`），历史截图只保留最新 2 帧（图像载荷直降 -82%）、超长网页/无障碍树/桌面 JSON 脱水摘要（文本体积直降 -89%）；升级 `TurnProgressMonitor`（`turn-progress-monitor.ts`）支持 4 层结构化错因直认（无缝对接 `AgentLimb v0.9.6` 的 `[agent_protocol]` / `[browser_permission]` / `[bridge_runtime]` / `[target_page]` 标签与 `UNCHANGED_STATE` 防无效点击增量告警）及同错因连续 5 次自动安灯拉闸；固化永久回归门禁 `npm run test:embodied-backport` 并补齐四开源仓（`SOP.md` / `tedcub` / `AgentLimb` / `tedcub-robot`）互链索引。
 - **v0.1.35 — 三层结构化回合自愈、半截播报断尾盲区封堵、同房重编译串行宽限与有上限 3 次定时复查兜底**：在 `agy-acp-client.ts` / `gemini-cli.ts` / `harness-auth/types.ts` 新增 `textCharsSinceLastDenial`、`textCharsSinceLastToolError` 与一等 `resourceDeferred` 信号，彻底根治前半轮进度播报掩盖尾部算力/权限拦截或工具报错导致任务被误判 `ok: true` 原地烂尾的问题；在 `resource-gate.ts` 新增同房串行等待宽限 `sameRoomWaitTimeoutMs`（默认 `90s`），避免同一房间并行重编译在 `20s` 处自相拦截，并将算力让路从 SOP `[x]` 永久禁令中拆出优先回合内即时续接；新增服务端独立自愈模块 `turn-recovery.ts`（联动 `sop-kernel` 与 `scheduler-runner.ts`），任意可恢复异常即时续接仍未收口时跳过误切段并自动挂起最多 **3** 次递增退避 `self_check` 接力（算力延后槽空秒级提前唤醒；手动停止/交互选择/永久鉴权错误/死循环熔断/已自设复查严格豁免；用户插话接管自动撤销过期兜底；第 `3/3` 次强制产出确定性进度与卡点收尾单），同步固化永久回归门禁 `npm run test:recovery`（`BUG-20261217-02`）。
 - **v0.1.34 — Windows/macOS 原生桥注入竞态修复、设置表单重聚焦防覆写与长任务超时自动进度收尾**：彻底修复 GitHub Issue #2 并同步加固双端壳层：`shells/windows/Program.cs` 将 `ConfigureWebView2` 改为 `async Task` 并在首次导航前 `await` 预注脚本，补齐 `NavigationCompleted` 缺失补注与 `shell.log` 报错上报；Windows 与 macOS 注入脚本均优先挂载 `window.TedcubNativeShell` 并对 `document.documentElement` 做空值与 `DOMContentLoaded` 兜底；前端 `LlmSettingsDialog.tsx` 抽离 `shouldSeedLlmSettingsForm` 守卫，弹窗编辑期间不再被 `tedcub:window-focus` 触发的 `/api/health` 刷新覆写路径/API Key；内核层新增 0-tool `terminal_failure_wrapup` 与确定性进度兜底报告并修正跨子回合累计工具步数（`BUG-20261216-02`、`BUG-20261217-01`）。
@@ -274,12 +275,28 @@ full 档（20 个工具）          ██████████████�
 | **真实 ACP 前缀缓存恢复**（`N=3`） | `0.0%` 改造前 Bug（未缓存 `31,416`） | **`87.0%` / `88.4%`**（未缓存 `2,941` / `2,679`） | 未缓存输入 **-86.4% 至 -87.6%** |
 | **稳态响应速度与交接棒留存** | `8.30s` 冷启 / `2,436–5,280ms` 同步总结 | **`2.77s`** 热续 / **`0.35–2ms`**（20/20 留存） | 响应提速 **67%**，后处理降 **>99.9%** |
 
+### 三层安全托底机制与插件化可扩展架构
+
+Tedcub 将**绝不商量的系统底线**与**用户显式授权的灵活放行**清晰分层，并在所有聊天房、外接 CLI 与直连模型 API 之间强制走同一套授权引擎：
+
+| 安全层级 | 覆盖范围示例 | 运行态行为（即使在「全自动」模式） | 可扩展与继承机制 |
+| :--- | :--- | :--- | :--- |
+| **第一层 · 绝对硬拦截** | 灾难级毁盘/清空主目录（`rm -rf /`、`rm -rf ~/*`、`find / -delete` 及 `sh -c`/`eval`/`$(...)`/包装器变形） | **零弹窗直接硬拒**（`deny_policy`，零 OS 副作用） | 可在 `permissions.json` 追加自定义全局 `commandRules`（`action: "deny"`），自动被所有房间强制继承 |
+| **第二层 · 高危单次红框** | 提权与底层块设备/强推命令（`sudo`、`dd`、`mkfs*`、`wipefs`、`diskutil erase*/partitionDisk`、`git push -f/+ref`） | **每次必弹红色二次确认卡**（`rememberable: false`），强传长期放行也会自动降级为单次 | 结构化 Shell 解包器覆盖参数换序与子 Shell 变形，同时对正常 `git push` / `diskutil list` 零误伤 |
+| **第三层 · 敏感路径内存临时放行** | `~/.ssh`、`.env`、`~/.aws`、`~/.kube`、`~/.gnupg`、`*.pem`、`*id_rsa*`（含软链逃逸、`$HOME`、`cd ~ && ...` 与 APFS 大小写） | **永不自动放行**；单规则支持**仅进程内存生效**的本聊天临时放行（绝不落盘 SQLite、重启即回收、跨房严格隔离），私钥等多规则仍强制单次，下游 ACP 只给 `allow_once` | 可自由扩展全局 `deniedPaths`（如财务/私钥目录），即便单房切至「全自动」依然强制继承生效 |
+
+**模块化插件扩展机制（类浏览器扩展，热插拔零污染主干）**：
+- **编辑器触发插件**（`packages/web-chat/src/composer/plugins/`）：实现 `ComposerTriggerPlugin` 即可挂载 `@` / `/` / `#` 候选交互，无需修改 `ChatComposer.tsx` 主干。
+- **回合上下文增强插件**（`packages/harness-pi/src/context-plugins/`）：通过 `TurnContextPlugin` 按需注入上下文，未命中时 0 Token 零开销，拔掉即干净退场。
+- **模型与运行器插件**（`packages/provider-plugins/`）：新接入外接 CLI 或独立模型 API 统一注册至 `ProviderPluginRegistry`，自动共用单一工具面（`mcp-bridge.ts`）与同一套三层安全防火墙。
+- **右侧栏与按需侧车插件**（`packages/web-chat/src/plugins/`）：定时任务、任务脑图、iOS 模拟器、浏览器/桌面 MCP 均按需启停，关闭即零后台空转。
+
 ### 极简主干源码结构
 
 ```
 packages/
 ├── sop-kernel/        # 本地 SQLite 聊天库、60k/90k 无损切段、定时存储、全文检索与 SOP.md 内核
-├── harness-auth/      # 按房与全局统一工具授权闸门（首次默认安全只读）
+├── harness-auth/      # 三层安全底线、Shell/路径纵深防火墙与按房统一授权闸门（首次默认安全只读）
 ├── provider-plugins/  # 四象限模块化模型注册表（9Router / ZenGate / 外接 CLI / 独立 API / Ollama 离线）
 ├── harness-pi/        # Pi Agent Core 运行时、Auto-Bootstrap、多跳保底路由、懒启停与按需插件
 ├── server/            # 本地 Hono HTTP/SSE 服务、定时执行器、SleepGuard 防休眠与 /api/mcp 桥接
@@ -303,6 +320,7 @@ vendor/
 npm install
 npm run typecheck
 npm run test:clis
+npm run test:security-redteam   # 106 项无破坏安全红队与稳定性自检（零真机副作用）
 npm run build:web
 
 # 启动本地开发服务与界面

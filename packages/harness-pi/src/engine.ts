@@ -7231,7 +7231,7 @@ export class ChatSopEngine {
                 if (!decision.allowed) {
                   return { block: true, reason: decision.reason };
                 }
-                const { capability, targetPaths } = resolvePiToolCapabilityAndPaths(
+                const { capability, targetPaths, command } = resolvePiToolCapabilityAndPaths(
                   toolCall.name,
                   safeArgs,
                 );
@@ -7242,6 +7242,7 @@ export class ChatSopEngine {
                     toolName: toolCall.name,
                     capability,
                     title: toolCall.name,
+                    command,
                     targetPaths,
                     detail: JSON.stringify(safeArgs).slice(0, 140),
                   },

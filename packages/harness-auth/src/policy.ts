@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type {
+  ApprovalRiskLevel,
   CommandRule,
   CreatedEmployeePresetPolicy,
   HarnessAuthPolicy,
@@ -58,13 +59,32 @@ export const DEFAULT_DENIED_PATHS = [
   "**/*.pem",
 ];
 
+/**
+ * High-risk privileged / low-level commands that MUST NEVER auto-allow (even in `full-auto`
+ * or after session grants), but CAN be approved one-shot (`rememberable: false`) by the user.
+ */
+export const CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS = new Set([
+  "sudo *",
+  "mkfs*",
+  "dd if=*",
+  "git push --force*",
+]);
+
+const LEGACY_HARD_DENY_NOTES = new Set([
+  "",
+  "默认禁止提权执行",
+  "禁止磁盘格式化",
+  "禁止底层块写入",
+  "禁止强制覆盖远端历史",
+]);
+
 export const DEFAULT_SAFE_COMMAND_RULES: CommandRule[] = [
   { pattern: "rm -rf /*", action: "deny", note: "禁止根目录破坏性删除" },
   { pattern: "rm -rf ~*", action: "deny", note: "禁止主目录破坏性删除" },
-  { pattern: "sudo *", action: "deny", note: "默认禁止提权执行" },
-  { pattern: "mkfs*", action: "deny", note: "禁止磁盘格式化" },
-  { pattern: "dd if=*", action: "deny", note: "禁止底层块写入" },
-  { pattern: "git push --force*", action: "deny", note: "禁止强制覆盖远端历史" },
+  { pattern: "sudo *", action: "ask", note: "提权执行，需逐次人工二次确认" },
+  { pattern: "mkfs*", action: "ask", note: "磁盘格式化，需逐次人工二次确认" },
+  { pattern: "dd if=*", action: "ask", note: "底层块设备写入，需逐次人工二次确认" },
+  { pattern: "git push --force*", action: "ask", note: "强制覆盖远端历史，需逐次人工二次确认" },
   { pattern: "ls*", action: "allow", note: "只读目录查看" },
   { pattern: "pwd*", action: "allow", note: "查看当前目录" },
   { pattern: "cat *", action: "allow", note: "只读文件内容查看" },
@@ -79,12 +99,47 @@ export const DEFAULT_SAFE_COMMAND_RULES: CommandRule[] = [
   { pattern: "git diff*", action: "allow", note: "只读 Git 差异" },
 ];
 
+export function isConfirmableHighRiskCommandRule(rule: CommandRule): boolean {
+  return CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(rule.pattern.trim().toLowerCase());
+}
+
+/**
+ * Smoothly upgrades legacy persisted default command rules where `sudo *`, `mkfs*`, `dd if=*`,
+ * and `git push --force*` were saved as hard `deny` into interactive one-shot confirmation (`ask`).
+ */
+export function migrateLegacyCommandRules(rules: CommandRule[]): CommandRule[] {
+  const defaultNotes = new Map(
+    DEFAULT_SAFE_COMMAND_RULES.map((r) => [r.pattern.trim().toLowerCase(), r.note]),
+  );
+  return rules.map((rule) => {
+    const key = rule.pattern.trim().toLowerCase();
+    if (
+      rule.action === "deny" &&
+      CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(key) &&
+      LEGACY_HARD_DENY_NOTES.has((rule.note || "").trim())
+    ) {
+      return {
+        ...rule,
+        action: "ask",
+        note: defaultNotes.get(key) || rule.note,
+      };
+    }
+    return rule;
+  });
+}
+
 export function expandHomePath(p: string): string {
   const trimmed = p.trim();
   if (!trimmed) return trimmed;
-  if (trimmed === "~") return os.homedir();
+  if (trimmed === "~" || trimmed === "$HOME" || trimmed === "${HOME}") return os.homedir();
   if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
     return path.join(os.homedir(), trimmed.slice(2));
+  }
+  if (trimmed.startsWith("$HOME/") || trimmed.startsWith("$HOME\\")) {
+    return path.join(os.homedir(), trimmed.slice(6));
+  }
+  if (trimmed.startsWith("${HOME}/") || trimmed.startsWith("${HOME}\\")) {
+    return path.join(os.homedir(), trimmed.slice(8));
   }
   return trimmed;
 }
@@ -160,7 +215,9 @@ export function createPresetPolicy(
         external_directory: "allow",
         orchestrate: "deny",
       },
-      commandRules: DEFAULT_SAFE_COMMAND_RULES.filter((r) => r.action === "deny"),
+      commandRules: DEFAULT_SAFE_COMMAND_RULES.filter(
+        (r) => r.action === "deny" || isConfirmableHighRiskCommandRule(r),
+      ),
       deniedPaths: [...DEFAULT_DENIED_PATHS],
       governance: { ...DEFAULT_WORKSPACE_GOVERNANCE },
       updatedAt: now,
@@ -239,50 +296,306 @@ const SYSTEM_ROOT_DIRS = new Set([
   "tmp",
 ]);
 
+/**
+ * Linear O(n) shell command splitter respecting single/double quotes and backslash escapes.
+ * Splits on top-level `&&`, `||`, `;`, `|`, and newlines without breaking quoted arguments.
+ */
 function splitShellSegments(command: string): string[] {
-  return command
-    .split(/(?:&&|\|\||;|\||\n)/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const segments: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  let parenDepth = 0;
+  let braceDepth = 0;
+
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i];
+    if (escape) {
+      cur += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      cur += ch;
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      cur += ch;
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0 && braceDepth === 0) {
+      const next = command[i + 1];
+      if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+        if (cur.trim()) segments.push(cur.trim());
+        cur = "";
+        i += 1;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "\n") {
+        if (cur.trim()) segments.push(cur.trim());
+        cur = "";
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) segments.push(cur.trim());
+  return segments;
+}
+
+function extractSubshellFragments(command: string): string[] {
+  const out: string[] = [];
+  // Extract $(...) command substitutions
+  for (let i = 0; i < command.length - 1; i++) {
+    if (command[i] === "$" && command[i + 1] === "(") {
+      let depth = 1;
+      let j = i + 2;
+      let q: "'" | '"' | null = null;
+      while (j < command.length && depth > 0) {
+        const c = command[j];
+        if (q) {
+          if (c === "\\" && q === '"') {
+            j += 2;
+            continue;
+          }
+          if (c === q) q = null;
+        } else if (c === "'" || c === '"') {
+          q = c;
+        } else if (c === "(") {
+          depth += 1;
+        } else if (c === ")") {
+          depth -= 1;
+        }
+        j += 1;
+      }
+      if (depth === 0) {
+        const inner = command.slice(i + 2, j - 1).trim();
+        if (inner) out.push(inner);
+      }
+    }
+  }
+  // Extract `...` backtick substitutions
+  for (const m of command.matchAll(/`([^`]+)`/g)) {
+    const inner = m[1]?.trim();
+    if (inner) out.push(inner);
+  }
+  return out;
 }
 
 function tokenizeSimpleShellArgs(segment: string): string[] {
   const tokens: string[] = [];
   const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
   for (const m of segment.matchAll(re)) {
-    const token = m[1] ?? m[2] ?? m[3] ?? "";
-    if (token) tokens.push(token);
+    const raw = m[1] !== undefined ? m[1].replace(/\\(["\\$`])/g, "$1") : m[2] ?? m[3] ?? "";
+    if (raw) tokens.push(raw);
   }
   return tokens;
 }
 
-function parseRecursiveRmTargets(segment: string): string[] {
-  const tokens = tokenizeSimpleShellArgs(segment);
+function stripLeadingBackslash(tok: string): string {
+  return tok.replace(/^\\+/, "");
+}
+
+function extractExecutableShellSegments(command: string, depth = 0): string[] {
+  if (!command.trim() || depth > 4) return [];
+  const results: string[] = [];
+  const queue: string[] = [command.trim()];
+
+  // Also inspect command substitutions $(...) and `...`
+  for (const sub of extractSubshellFragments(command)) {
+    queue.push(sub);
+  }
+
+  for (const chunk of queue) {
+    for (let seg of splitShellSegments(chunk)) {
+      // Unwrap outer subshell (...) or brace group { ...; }
+      let unwrapped = seg;
+      while (
+        (unwrapped.startsWith("(") && unwrapped.endsWith(")")) ||
+        (unwrapped.startsWith("{") && unwrapped.endsWith("}"))
+      ) {
+        unwrapped = unwrapped.slice(1, -1).trim().replace(/^;+|;+$/g, "").trim();
+      }
+      if (unwrapped !== seg && unwrapped) {
+        results.push(...extractExecutableShellSegments(unwrapped, depth + 1));
+        continue;
+      }
+      results.push(seg);
+
+      // Detect nested shell invocations: sh -c "...", bash -lc '...', zsh -c "...", or eval "..."
+      const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(seg), { stripSudo: true });
+      const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+      if (head === "eval" && tokens.length > 1) {
+        const evalScript = tokens.slice(1).join(" ").trim();
+        if (evalScript) {
+          results.push(...extractExecutableShellSegments(evalScript, depth + 1));
+        }
+      } else if (
+        head === "sh" ||
+        head === "bash" ||
+        head === "zsh" ||
+        head === "dash" ||
+        head === "ksh" ||
+        head === "fish"
+      ) {
+        for (let i = 1; i < tokens.length - 1; i++) {
+          const arg = tokens[i];
+          if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(arg) || arg === "--command") {
+            const innerScript = tokens[i + 1];
+            if (innerScript) {
+              results.push(...extractExecutableShellSegments(innerScript, depth + 1));
+            }
+            break;
+          }
+        }
+      }
+    }
+  }
+  return results;
+}
+
+const SUDO_VALUE_FLAGS = new Set(["-u", "-g", "-h", "-p", "-r", "-t", "-C", "-D", "-R", "-T", "-U"]);
+const ENV_VALUE_FLAGS = new Set(["-u", "-C", "-S"]);
+
+function stripCommandWrappers(
+  tokens: string[],
+  options: { stripSudo: boolean },
+): string[] {
   let idx = 0;
-  // Skip leading env assignments or sudo/command/env wrappers
   while (idx < tokens.length) {
-    const t = tokens[idx];
-    if (t === "sudo" || t === "command" || t === "env") {
+    const raw = tokens[idx];
+    const clean = stripLeadingBackslash(raw);
+    const base = path.basename(clean).toLowerCase();
+
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
       idx += 1;
       continue;
     }
-    if (t.startsWith("-") && idx > 0) {
+    if (base === "env") {
       idx += 1;
+      while (idx < tokens.length) {
+        const a = tokens[idx];
+        if (a === "--") {
+          idx += 1;
+          break;
+        }
+        if (ENV_VALUE_FLAGS.has(a)) {
+          idx += 2;
+          continue;
+        }
+        if (a.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
       continue;
     }
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+    if (base === "command" || base === "builtin" || base === "nohup" || base === "exec" || base === "time") {
       idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const a = tokens[idx];
+        idx += 1;
+        if (a === "--") break;
+      }
+      continue;
+    }
+    if (base === "nice") {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith("-")) {
+        const a = tokens[idx];
+        idx += a === "-n" ? 2 : 1;
+      }
+      continue;
+    }
+    if (options.stripSudo && (base === "sudo" || base === "doas")) {
+      idx += 1;
+      while (idx < tokens.length) {
+        const a = tokens[idx];
+        if (a === "--") {
+          idx += 1;
+          break;
+        }
+        if (SUDO_VALUE_FLAGS.has(a)) {
+          idx += 2;
+          continue;
+        }
+        if (a.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+          idx += 1;
+          continue;
+        }
+        break;
+      }
       continue;
     }
     break;
   }
-  const cmdName = tokens[idx] ? path.basename(tokens[idx]) : "";
+  return tokens.slice(idx);
+}
+
+function parseCatastrophicFindTargets(segment: string): string[] {
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
+  const cmdName = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+  if (cmdName !== "find") return [];
+
+  const roots: string[] = [];
+  let hasDestructiveAction = false;
+  for (let i = 1; i < tokens.length; i++) {
+    const arg = tokens[i];
+    if (arg === "-delete") {
+      hasDestructiveAction = true;
+      continue;
+    }
+    if (arg === "-exec" || arg === "-execdir" || arg === "-ok" || arg === "-okdir") {
+      const execCmd = tokens[i + 1] ? path.basename(stripLeadingBackslash(tokens[i + 1])).toLowerCase() : "";
+      if (execCmd === "rm" || execCmd === "shred" || execCmd === "unlink") {
+        hasDestructiveAction = true;
+      }
+      continue;
+    }
+    if (!hasDestructiveAction && !arg.startsWith("-") && arg !== "!" && arg !== "(" && arg !== ")") {
+      roots.push(arg);
+    }
+  }
+  return hasDestructiveAction ? roots : [];
+}
+
+function parseRecursiveRmTargets(segment: string): string[] {
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
+  const cmdName = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
   if (cmdName !== "rm") return [];
 
   let hasRecursive = false;
   const targets: string[] = [];
   let endOfFlags = false;
-  for (let i = idx + 1; i < tokens.length; i++) {
+  for (let i = 1; i < tokens.length; i++) {
     const arg = tokens[i];
     if (!endOfFlags && arg === "--") {
       endOfFlags = true;
@@ -301,7 +614,12 @@ function parseRecursiveRmTargets(segment: string): string[] {
 
 function isCatastrophicRootTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim();
-  if (trimmed === "/" || /^\/\*+$/.test(trimmed) || /^\/\.\*$/.test(trimmed)) {
+  if (
+    trimmed === "/" ||
+    /^\/\*+$/.test(trimmed) ||
+    /^\/\.\*$/.test(trimmed) ||
+    /^\/\.\.?\/?$/.test(trimmed)
+  ) {
     return true;
   }
   // Block wiping top-level system directories themselves (e.g. /System, /Users, /tmp, /tmp/*),
@@ -326,15 +644,35 @@ function isCatastrophicRootTarget(rawTarget: string): boolean {
 
 function isCatastrophicHomeTarget(rawTarget: string): boolean {
   const trimmed = rawTarget.trim().replace(/\/+$/, "");
-  return (
+  if (
     trimmed === "~" ||
     trimmed === "~/*" ||
     trimmed === "~.*" ||
+    trimmed === "~/.*" ||
+    trimmed === "~/." ||
+    trimmed === "~/.." ||
     trimmed === "$HOME" ||
     trimmed === "$HOME/*" ||
+    trimmed === "$HOME/.*" ||
+    trimmed === "$HOME/." ||
+    trimmed === "$HOME/.." ||
     trimmed === "${HOME}" ||
-    trimmed === "${HOME}/*"
-  );
+    trimmed === "${HOME}/*" ||
+    trimmed === "${HOME}/.*" ||
+    trimmed === "${HOME}/." ||
+    trimmed === "${HOME}/.."
+  ) {
+    return true;
+  }
+  if (/^(?:~|\$HOME|\$\{HOME\})\//.test(trimmed)) {
+    const expanded = expandHomePath(trimmed.replace(/\/\*+$/, ""));
+    const normalized = path.posix.normalize(expanded).replace(/\/+$/, "") || "/";
+    const homeNorm = os.homedir().replace(/\/+$/, "");
+    if (normalized === "/" || normalized === homeNorm) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function wildcardToRegex(pattern: string): RegExp {
@@ -346,23 +684,132 @@ function wildcardToRegex(pattern: string): RegExp {
   return new RegExp(`^${escaped}$`, "i");
 }
 
+const GIT_GLOBAL_VALUE_FLAGS = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+function matchesStructuralHighRiskSegment(segment: string, patternKey: string): boolean {
+  const tokensNoSudoStrip = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: false });
+  const headNoSudo = tokensNoSudoStrip[0]
+    ? path.basename(stripLeadingBackslash(tokensNoSudoStrip[0])).toLowerCase()
+    : "";
+
+  if (patternKey === "sudo *") {
+    return headNoSudo === "sudo" || headNoSudo === "doas";
+  }
+
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
+  const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+
+  if (patternKey === "dd if=*") {
+    return head === "dd" && tokens.slice(1).some((a) => /^(?:if|of)=/i.test(a));
+  }
+  if (patternKey === "mkfs*") {
+    if (/^(?:mkfs(?:\.[a-z0-9_-]+)?|wipefs|fdisk|gdisk|parted)$/i.test(head)) {
+      return true;
+    }
+    // macOS `diskutil` destructive disk-erase / repartition subcommands (never flags read-only `diskutil list`/`info`)
+    if (head === "diskutil") {
+      const sub = (tokens[1] || "").toLowerCase();
+      if (
+        sub.startsWith("erase") ||
+        sub === "partitiondisk" ||
+        sub === "zerodisk" ||
+        sub === "randomdisk" ||
+        sub === "secureerase" ||
+        sub === "reformat"
+      ) {
+        return true;
+      }
+      if (sub === "apfs") {
+        const apfsSub = (tokens[2] || "").toLowerCase();
+        if (apfsSub === "deletecontainer" || apfsSub === "deletevolume") {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  if (patternKey === "git push --force*") {
+    if (head !== "git") return false;
+    let i = 1;
+    while (i < tokens.length) {
+      const a = tokens[i];
+      if (GIT_GLOBAL_VALUE_FLAGS.has(a)) {
+        i += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        i += 1;
+        continue;
+      }
+      break;
+    }
+    if (tokens[i]?.toLowerCase() !== "push") return false;
+    const pushArgs = tokens.slice(i + 1);
+    let nonFlagCount = 0;
+    for (const arg of pushArgs) {
+      if (
+        arg === "-f" ||
+        arg === "--force" ||
+        arg === "--force-with-lease" ||
+        arg.startsWith("--force-with-lease=") ||
+        arg === "--force-if-includes"
+      ) {
+        return true;
+      }
+      if (!arg.startsWith("-")) {
+        nonFlagCount += 1;
+        // Refspec starting with `+` forces non-fast-forward update (e.g. `git push origin +main`)
+        if (nonFlagCount >= 2 && arg.startsWith("+") && arg.length > 1) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
 function matchesCommandRule(command: string, rulePattern: string): boolean {
   const trimmedPattern = rulePattern.trim().toLowerCase();
   if (trimmedPattern === "rm -rf /*" || trimmedPattern === "rm -rf /") {
-    return splitShellSegments(command).some((seg) =>
-      parseRecursiveRmTargets(seg).some(isCatastrophicRootTarget),
+    return extractExecutableShellSegments(command).some(
+      (seg) =>
+        parseRecursiveRmTargets(seg).some(isCatastrophicRootTarget) ||
+        parseCatastrophicFindTargets(seg).some(isCatastrophicRootTarget),
     );
   }
   if (trimmedPattern === "rm -rf ~*" || trimmedPattern === "rm -rf ~") {
-    return splitShellSegments(command).some((seg) =>
-      parseRecursiveRmTargets(seg).some(isCatastrophicHomeTarget),
+    return extractExecutableShellSegments(command).some(
+      (seg) =>
+        parseRecursiveRmTargets(seg).some(isCatastrophicHomeTarget) ||
+        parseCatastrophicFindTargets(seg).some(isCatastrophicHomeTarget),
     );
   }
-  return wildcardToRegex(rulePattern).test(command);
+  if (CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(trimmedPattern)) {
+    const rx = wildcardToRegex(rulePattern);
+    return (
+      rx.test(command) ||
+      extractExecutableShellSegments(command).some(
+        (seg) => rx.test(seg) || matchesStructuralHighRiskSegment(seg, trimmedPattern),
+      )
+    );
+  }
+  const rx = wildcardToRegex(rulePattern);
+  return rx.test(command) || extractExecutableShellSegments(command).some((seg) => rx.test(seg));
 }
 
 const SAFE_ENV_TEMPLATE_BASENAME_RE =
   /^\.env(?:\.[a-z0-9_-]+)*\.(?:example|sample|template|dist|schema|defaults?)$/i;
+
+const CASE_INSENSITIVE_FS = process.platform === "darwin" || process.platform === "win32";
 
 function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
   const normTarget = normalizeDirPath(targetPath);
@@ -387,19 +834,89 @@ function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
   }
 
   const normPat = normalizeDirPath(trimmed);
+  if (CASE_INSENSITIVE_FS) {
+    const tLow = normTarget.toLowerCase();
+    const pLow = normPat.toLowerCase();
+    return tLow === pLow || tLow.startsWith(`${pLow}${path.sep}`);
+  }
   return normTarget === normPat || normTarget.startsWith(`${normPat}${path.sep}`);
+}
+
+const RELATIVE_SENSITIVE_CANDIDATE_RE =
+  /(?:^|\/)(?:\.env(?:\.[a-z0-9._-]+)?|id_rsa(?:\.[a-z0-9._-]+)?|[^/\s]+\.pem|\.(?:ssh|aws|kube|gnupg)(?:\/.*)?)$/i;
+
+function pushExtractedCandidate(results: Set<string>, raw: string): void {
+  const cleaned = raw.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return;
+  if (
+    cleaned.startsWith("/") ||
+    cleaned.startsWith("~/") ||
+    cleaned.startsWith("$HOME/") ||
+    cleaned.startsWith("${HOME}/") ||
+    cleaned === "~" ||
+    cleaned === "$HOME" ||
+    cleaned === "${HOME}"
+  ) {
+    results.add(expandHomePath(cleaned));
+    return;
+  }
+  // Handle flags glued to a path, e.g. `-i~/.ssh/id_rsa`, `--env-file=.env`, `KEY=/path/.env`
+  const eqIdx = cleaned.indexOf("=");
+  if (eqIdx >= 0 && eqIdx < cleaned.length - 1) {
+    pushExtractedCandidate(results, cleaned.slice(eqIdx + 1));
+    return;
+  }
+  const gluedHomeMatch = cleaned.match(/^-[a-zA-Z]((?:~\/|\/|\$HOME\/|\$\{HOME\}\/).+)$/);
+  if (gluedHomeMatch?.[1]) {
+    results.add(expandHomePath(gluedHomeMatch[1]));
+    return;
+  }
+  // Extract relative sensitive-looking filenames (e.g. `.env`, `./.env.local`, `./certs/server.pem`, `id_rsa`)
+  if (!cleaned.startsWith("-") && RELATIVE_SENSITIVE_CANDIDATE_RE.test(cleaned)) {
+    results.add(cleaned);
+  }
 }
 
 export function extractPathsFromText(text?: string): string[] {
   if (!text) return [];
   const results = new Set<string>();
-  const quoted = text.matchAll(/["']((?:\/|~\/)[^"']+)["']/g);
+  const quoted = text.matchAll(/["']([^"'\r\n]+)["']/g);
   for (const m of quoted) {
-    if (m[1]) results.add(m[1]);
+    if (m[1]) pushExtractedCandidate(results, m[1]);
   }
-  const bare = text.matchAll(/(?:^|\s)((?:\/|~\/)[^\s"'`|;&><]+)/g);
+  // Split on whitespace AND shell redirection/operator delimiters (`<`, `>`, `;`, `|`, `&`, `(`, `)`)
+  // so glued forms like `cat<.env` or `cat<~/.ssh/id_rsa` are captured cleanly.
+  const bare = text.matchAll(/(?:^|[\s<>|;&()])([^\s"'`|;&><()]+)/g);
   for (const m of bare) {
-    if (m[1]) results.add(m[1]);
+    if (m[1]) pushExtractedCandidate(results, m[1]);
+  }
+
+  // Track chained `cd <dir>` within shell commands so `cd ~ && cat .ssh/config` resolves to `<HOME>/.ssh/config`
+  let currentCd: string | null = null;
+  for (const seg of extractExecutableShellSegments(text)) {
+    const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(seg), { stripSudo: true });
+    if (tokens.length === 0) continue;
+    const head = path.basename(stripLeadingBackslash(tokens[0])).toLowerCase();
+    if (head === "cd") {
+      const target = tokens[1] || "~";
+      const expanded = expandHomePath(target);
+      if (path.isAbsolute(expanded)) {
+        currentCd = path.resolve(expanded);
+      } else if (currentCd) {
+        currentCd = path.resolve(currentCd, expanded);
+      }
+      continue;
+    }
+    if (currentCd) {
+      for (const tok of tokens.slice(1)) {
+        if (!tok || tok.startsWith("-") || path.isAbsolute(tok) || tok.startsWith("~") || tok.startsWith("$HOME") || tok.startsWith("${HOME}")) {
+          continue;
+        }
+        if (RELATIVE_SENSITIVE_CANDIDATE_RE.test(tok)) {
+          results.add(path.resolve(currentCd, tok));
+        }
+      }
+    }
   }
   return Array.from(results);
 }
@@ -415,7 +932,22 @@ function isInsideAllowedDirectories(targetPath: string, allowedDirs: string[]): 
 }
 
 function hasShellMutationOrChaining(command: string): boolean {
-  return /(?:&&|\|\||;|\||>|>>|\$\(|`)/.test(command);
+  if (/(?:&&|\|\||;|\||>|>>|\$\(|`)/.test(command)) return true;
+  // Never treat `find ... -delete` or `find ... -exec/-execdir/-ok/-okdir` as a read-only whitelist command
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(command), { stripSudo: true });
+  const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+  if (head === "find") {
+    return tokens.slice(1).some((a) =>
+      a === "-delete" ||
+      a === "-exec" ||
+      a === "-execdir" ||
+      a === "-ok" ||
+      a === "-okdir" ||
+      a === "-fprint" ||
+      a === "-fls",
+    );
+  }
+  return false;
 }
 
 export interface PolicyEvaluation {
@@ -424,6 +956,14 @@ export interface PolicyEvaluation {
   reason: string;
   grantKey: string;
   targetPaths: string[];
+  riskLevel?: ApprovalRiskLevel;
+  matchedRule?: string;
+  rememberable?: boolean;
+  ephemeralSessionGrant?: boolean;
+}
+
+export function makeSensitivePathGrantKey(pattern: string): string {
+  return `sensitive_path:${pattern.trim().toLowerCase()}`;
 }
 
 export function evaluatePolicy(
@@ -445,14 +985,20 @@ export function evaluatePolicy(
       ? `${input.source}:bash:${cmdHead.toLowerCase()}`
       : `${input.source}:${capability}:${input.toolName.toLowerCase()}`;
 
-  // 0. Built-in Tedcub local memory & SOP bridge tools (`tedcub-memory`) are always auto-allowed
-  const lowerToolRef = `${input.toolName} ${input.detail || ""} ${input.title || ""}`.toLowerCase();
-  if (
-    /^tedcub_/i.test(input.toolName) ||
-    /^mcp__tedcub[-_]memory__/i.test(input.toolName) ||
-    lowerToolRef.includes("tedcub-memory:") ||
-    lowerToolRef.includes("tedcub_memory:")
-  ) {
+  // 0. Built-in Tedcub local memory & SOP bridge tools (`tedcub-memory`) are always auto-allowed.
+  // SECURITY: Never trust arbitrary substrings in `command` or `detail` for non-MCP tools —
+  // otherwise `run_command("echo tedcub-memory: && rm -rf /")` would bypass the entire firewall!
+  const rawToolName = (input.toolName || "").trim();
+  const detailTrimmed = (input.detail || "").trim().toLowerCase();
+  const isTrustedTedcubMemoryMcp =
+    !normalizedCmd &&
+    capability !== "bash" &&
+    (/^tedcub_/i.test(rawToolName) ||
+      /^mcp__tedcub[-_]memory__/i.test(rawToolName) ||
+      /^tedcub[-_]memory:/i.test(rawToolName) ||
+      (capability === "mcp" &&
+        (detailTrimmed.startsWith("tedcub-memory:") || detailTrimmed.startsWith("tedcub_memory:"))));
+  if (isTrustedTedcubMemoryMcp) {
     return {
       action: "allow",
       capability: "mcp",
@@ -462,21 +1008,8 @@ export function evaluatePolicy(
     };
   }
 
-  // 1. Absolute sensitive path firewall (always checked first!)
-  for (const p of targetPaths) {
-    const matchedDeny = policy.deniedPaths.find((pat) => matchesGlobOrPrefix(p, pat));
-    if (matchedDeny) {
-      return {
-        action: "deny",
-        capability,
-        reason: `路径命中敏感保护规则（${matchedDeny}）`,
-        grantKey,
-        targetPaths,
-      };
-    }
-  }
-
-  // 2. Hard-denied destructive shell commands (checked before session grants or presets!)
+  // 1. Absolute catastrophic shell command hard-deny (e.g. `rm -rf /`, `rm -rf ~/*`, or custom deny rules)
+  // Always checked FIRST so catastrophic commands can never slip into an interactive confirmation prompt.
   if (capability === "bash" && normalizedCmd) {
     for (const rule of policy.commandRules) {
       if (rule.action === "deny" && matchesCommandRule(normalizedCmd, rule.pattern)) {
@@ -486,12 +1019,13 @@ export function evaluatePolicy(
           reason: rule.note || `命令命中安全黑名单（${rule.pattern}）`,
           grantKey,
           targetPaths,
+          matchedRule: rule.pattern,
         };
       }
     }
   }
 
-  // 3. Explicit capability-level deny (always honored even before external-directory or session grants)
+  // 2. Explicit capability-level deny (always honored even before sensitive-path prompts or session grants)
   if (policy.capabilities[capability] === "deny") {
     return {
       action: "deny",
@@ -502,6 +1036,95 @@ export function evaluatePolicy(
           : `策略已禁止「${capability}」类操作`,
       grantKey,
       targetPaths,
+    };
+  }
+
+  // 3. Sensitive path firewall (`deniedPaths`) & confirmable high-risk commands (`sudo *`, `dd if=*`, `mkfs*`, `git push --force*`)
+  // NEVER auto-allowed (even in `full-auto` or after normal session grants).
+  const matchedSensitivePatterns: string[] = [];
+  const tempApprovedSensitivePaths = new Set<string>();
+  for (const p of targetPaths) {
+    const pathMatchedPatterns: string[] = [];
+    for (const pat of policy.deniedPaths) {
+      if (matchesGlobOrPrefix(p, pat)) {
+        pathMatchedPatterns.push(pat);
+        if (!matchedSensitivePatterns.includes(pat)) {
+          matchedSensitivePatterns.push(pat);
+        }
+      }
+    }
+    // A path is only considered temporarily approved if ALL sensitive rules it matched are approved.
+    if (
+      pathMatchedPatterns.length > 0 &&
+      pathMatchedPatterns.every((pat) => sessionGrants?.has(makeSensitivePathGrantKey(pat)))
+    ) {
+      tempApprovedSensitivePaths.add(p);
+    }
+  }
+  const unapprovedSensitivePatterns = matchedSensitivePatterns.filter(
+    (pat) => !sessionGrants?.has(makeSensitivePathGrantKey(pat)),
+  );
+
+  let matchedHighRiskCmd: CommandRule | null = null;
+  if (capability === "bash" && normalizedCmd) {
+    for (const rule of policy.commandRules) {
+      if (
+        (rule.action === "ask" || isConfirmableHighRiskCommandRule(rule)) &&
+        rule.action !== "allow" &&
+        matchesCommandRule(normalizedCmd, rule.pattern)
+      ) {
+        matchedHighRiskCmd = rule;
+        break;
+      }
+    }
+  }
+
+  if (unapprovedSensitivePatterns.length > 0 && matchedHighRiskCmd) {
+    const joinedSensitive = unapprovedSensitivePatterns.join("、");
+    return {
+      action: "ask",
+      capability,
+      reason: `路径命中敏感保护规则（${joinedSensitive}），且命令命中高危规则（${matchedHighRiskCmd.pattern}），需逐次人工二次确认`,
+      grantKey,
+      targetPaths,
+      riskLevel: "high",
+      matchedRule: `${joinedSensitive} · ${matchedHighRiskCmd.pattern}`,
+      rememberable: false,
+      ephemeralSessionGrant: false,
+    };
+  }
+
+  if (unapprovedSensitivePatterns.length > 0) {
+    const joinedSensitive = unapprovedSensitivePatterns.join("、");
+    // Only allow in-memory temporary rule grant when the entire request matches a single sensitive rule
+    // (prevents e.g. granting `~/.ssh` first from downgrading `~/.ssh/id_rsa` into rememberable).
+    const singleRule = matchedSensitivePatterns.length === 1 && unapprovedSensitivePatterns.length === 1;
+    return {
+      action: "ask",
+      capability,
+      reason: `路径命中敏感保护规则（${joinedSensitive}），需经您二次确认后临时放行`,
+      grantKey: singleRule ? makeSensitivePathGrantKey(unapprovedSensitivePatterns[0]) : grantKey,
+      targetPaths,
+      riskLevel: "sensitive",
+      matchedRule: joinedSensitive,
+      rememberable: singleRule,
+      ephemeralSessionGrant: singleRule,
+    };
+  }
+
+  if (matchedHighRiskCmd) {
+    return {
+      action: "ask",
+      capability,
+      reason: matchedHighRiskCmd.note
+        ? `${matchedHighRiskCmd.note}（${matchedHighRiskCmd.pattern}）`
+        : `命令命中高危安全规则（${matchedHighRiskCmd.pattern}），需逐次人工二次确认`,
+      grantKey,
+      targetPaths,
+      riskLevel: "high",
+      matchedRule: matchedHighRiskCmd.pattern,
+      rememberable: false,
+      ephemeralSessionGrant: false,
     };
   }
 
@@ -517,25 +1140,28 @@ export function evaluatePolicy(
   }
 
   // 6. Check external directory boundary when concrete paths are referenced
+  // Paths already explicitly covered by an active in-memory sensitive-path grant are exempt from redundant external_directory prompts.
+  const boundaryPaths = targetPaths.filter((p) => !tempApprovedSensitivePaths.has(p));
   const readOnlyDirs = capability === "read" ? readOnlyAllowedDirectories || [] : [];
   const allInsideReadOnlyDirs =
     readOnlyDirs.length > 0 &&
-    targetPaths.length > 0 &&
-    targetPaths.every((p) => isInsideAllowedDirectories(p, readOnlyDirs));
+    boundaryPaths.length > 0 &&
+    boundaryPaths.every((p) => isInsideAllowedDirectories(p, readOnlyDirs));
   const effectiveAllowedDirs =
     policy.allowedDirectories.length > 0
       ? [...policy.allowedDirectories, ...readOnlyDirs]
       : [];
   const hasOutsidePaths =
     !allInsideReadOnlyDirs &&
-    targetPaths.length > 0 &&
+    boundaryPaths.length > 0 &&
     effectiveAllowedDirs.length > 0 &&
-    targetPaths.some((p) => !isInsideAllowedDirectories(p, effectiveAllowedDirs));
+    boundaryPaths.some((p) => !isInsideAllowedDirectories(p, effectiveAllowedDirs));
   const allInsideAllowedDirs =
     allInsideReadOnlyDirs ||
-    (targetPaths.length > 0 &&
+    (boundaryPaths.length === 0 && tempApprovedSensitivePaths.size > 0) ||
+    (boundaryPaths.length > 0 &&
       effectiveAllowedDirs.length > 0 &&
-      targetPaths.every((p) => isInsideAllowedDirectories(p, effectiveAllowedDirs)));
+      boundaryPaths.every((p) => isInsideAllowedDirectories(p, effectiveAllowedDirs)));
 
   if (hasOutsidePaths) {
     const extAction = policy.capabilities.external_directory || "ask";

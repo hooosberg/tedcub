@@ -1491,7 +1491,8 @@ export async function runAgyAcpTurn(
           opts.onStatus?.(`已授权，继续执行：${title}…`);
         }
         const chosen =
-          authRes.decision === "allow_always" || authRes.decision === "allow_session"
+          (authRes.decision === "allow_always" || authRes.decision === "allow_session") &&
+          !authRes.ephemeralSessionGrant
             ? allowAlwaysOptionId
             : allowOnceOptionId;
         return { optionId: chosen };

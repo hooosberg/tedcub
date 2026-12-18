@@ -4,6 +4,8 @@ export type ApprovalPolicy = "on-request" | "auto-safe" | "never";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
+export type ApprovalRiskLevel = "normal" | "sensitive" | "high";
+
 export type ToolCapability =
   | "read"
   | "edit"
@@ -79,8 +81,14 @@ export interface PendingApprovalRequest {
   targetPaths?: string[];
   reason: string;
   createdAt: string;
+  /** Security risk tier for UI emphasis & confirmation semantics ("sensitive" = protected path, "high" = high-risk command). */
+  riskLevel?: ApprovalRiskLevel;
+  /** Matched security rule pattern (e.g. `~/.ssh`, `.env`, `sudo *`) displayed in the confirmation card. */
+  matchedRule?: string;
   /** When false, allow_session / allow_always are demoted to allow_once and nothing is persisted. */
   rememberable?: boolean;
+  /** When true, allow_session stays strictly in-memory for the current process (never persisted to SQLite/disk) and allow_always is forbidden. */
+  ephemeralSessionGrant?: boolean;
 }
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";
@@ -100,6 +108,8 @@ export interface AuthorizationResult {
   reason: string;
   capability: ToolCapability;
   requestId?: string;
+  /** True when approval was granted via an in-memory-only sensitive-path grant (downstream CLIs must receive allow_once so Tedcub stays in the loop). */
+  ephemeralSessionGrant?: boolean;
   /** True when denied specifically by a SOP trails `[x]` guardrail (eligible for single-item skip & auto-continue). */
   sopGuardBlocked?: boolean;
   /** True when deferred by host compute traffic-light gate (eligible for auto-continue / timer wakeup). */

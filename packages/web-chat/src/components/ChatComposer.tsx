@@ -184,8 +184,8 @@ const AUTH_PRESET_OPTIONS: Array<{
     titleEn: "Full Auto",
     badgeZh: "免打扰",
     badgeEn: "Hands-Free",
-    descZh: "非高危操作免弹窗执行，仍硬拦截敏感路径与破坏性命令",
-    descEn: "Auto-runs non-destructive actions; keeps sensitive guards",
+    descZh: "非高危操作免弹窗执行，敏感路径与高危命令弹窗二次确认，删盘仍硬拦截",
+    descEn: "Auto-runs safe actions; prompts on sensitive paths & high-risk commands",
   },
 ];
 

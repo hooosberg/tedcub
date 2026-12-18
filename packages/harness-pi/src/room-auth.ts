@@ -10,6 +10,7 @@ import type {
 } from "@chat-sop/sop-kernel";
 import {
   createPresetPolicy,
+  isConfirmableHighRiskCommandRule,
   normalizeDirPath,
   type HarnessAuthManager,
   type HarnessAuthPolicy,
@@ -87,8 +88,15 @@ export function resolveEffectiveRoomAuth(
   const explicitDirs = Array.isArray(rawState?.allowedDirectories)
     ? rawState.allowedDirectories
     : [];
+  // Ephemeral sensitive-path grants are strictly in-memory; strip any tampered persisted entries.
   const sessionGrants = Array.isArray(rawState?.sessionGrants)
-    ? Array.from(new Set(rawState.sessionGrants.filter(Boolean)))
+    ? Array.from(
+        new Set(
+          rawState.sessionGrants.filter(
+            (g) => Boolean(g) && !g.trim().toLowerCase().startsWith("sensitive_path:"),
+          ),
+        ),
+      )
     : [];
   const focusedDirs = autoBindFocusDir ? kernel.resolveRoomFocusedDirs(roomId) : [];
 
@@ -98,6 +106,25 @@ export function resolveEffectiveRoomAuth(
     ...focusedDirs,
   ]);
   const basePolicy = createPresetPolicy(preset, mergedDirs);
+
+  // Global security baselines (deniedPaths + hard-deny / high-risk command rules) are always inherited
+  // by every room policy so switching a room to `full-auto` can never strip global safety rules.
+  const mergedDeniedPaths = Array.from(
+    new Set([...basePolicy.deniedPaths, ...(defaultPolicy.deniedPaths || [])]),
+  );
+  const existingRuleKeys = new Set(
+    basePolicy.commandRules.map((r) => `${r.pattern.trim().toLowerCase()}::${r.action}`),
+  );
+  const mergedCommandRules = [...basePolicy.commandRules];
+  for (const r of defaultPolicy.commandRules || []) {
+    if (r.action === "deny" || isConfirmableHighRiskCommandRule(r)) {
+      const key = `${r.pattern.trim().toLowerCase()}::${r.action}`;
+      if (!existingRuleKeys.has(key)) {
+        existingRuleKeys.add(key);
+        mergedCommandRules.unshift(r);
+      }
+    }
+  }
 
   const mergedCapabilities = { ...basePolicy.capabilities };
   if (rawState?.capabilities) {
@@ -111,6 +138,8 @@ export function resolveEffectiveRoomAuth(
   const effectivePolicy: HarnessAuthPolicy = {
     ...basePolicy,
     capabilities: mergedCapabilities,
+    deniedPaths: mergedDeniedPaths,
+    commandRules: mergedCommandRules,
     updatedAt: rawState?.updatedAt || defaultPolicy.updatedAt,
   };
 
@@ -167,6 +196,10 @@ export function persistRoomAuthGrant(
   };
 
   if (params.decision === "allow_session") {
+    // Ephemeral sensitive-path grants must NEVER be persisted into room SQLite state.
+    if (params.grantKey.trim().toLowerCase().startsWith("sensitive_path:")) {
+      return room;
+    }
     const grants = new Set(next.sessionGrants || []);
     grants.add(params.grantKey);
     next.sessionGrants = Array.from(grants);
