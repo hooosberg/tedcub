@@ -549,6 +549,70 @@ export function RoomAuthModal({
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {sessionGrants.map((g) => {
+                        if (g.startsWith("remote_host:")) {
+                          const host = g.slice("remote_host:".length);
+                          return (
+                            <span
+                              key={g}
+                              className="inline-flex items-center gap-1 rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 ring-1 ring-indigo-200/80"
+                            >
+                              {isZh
+                                ? `远程临时运维：${host}（仅内存）`
+                                : `Remote lease: ${host} (memory-only)`}
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title={isZh ? "立即收回该远程主机临时运维授权" : "Revoke remote lease"}
+                                onClick={() => void applyPatch({ removeSessionGrant: g })}
+                                className="rounded px-0.5 text-indigo-500 hover:bg-indigo-100 hover:text-rose-600"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        }
+                        if (g.startsWith("sensitive_path:")) {
+                          const pat = g.slice("sensitive_path:".length);
+                          return (
+                            <span
+                              key={g}
+                              className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-200/80"
+                            >
+                              {isZh
+                                ? `临时放行敏感规则：${pat}（仅内存）`
+                                : `Sensitive lease: ${pat} (memory-only)`}
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title={isZh ? "立即收回该敏感路径临时授权" : "Revoke sensitive lease"}
+                                onClick={() => void applyPatch({ removeSessionGrant: g })}
+                                className="rounded px-0.5 text-amber-600 hover:bg-amber-100 hover:text-rose-600"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        }
+                        if (g.startsWith("external_dir:")) {
+                          const dir = g.slice("external_dir:".length);
+                          return (
+                            <span
+                              key={g}
+                              className="inline-flex items-center gap-1 rounded-md bg-teal-50 px-2 py-0.5 text-[11px] font-medium text-teal-800 ring-1 ring-teal-200/80"
+                            >
+                              {isZh ? `临时外部目录：${dir}` : `External dir: ${dir}`}
+                              <button
+                                type="button"
+                                disabled={saving}
+                                title={isZh ? "立即收回该外部目录放行" : "Revoke external directory grant"}
+                                onClick={() => void applyPatch({ removeSessionGrant: g })}
+                                className="rounded px-0.5 text-teal-600 hover:bg-teal-100 hover:text-rose-600"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          );
+                        }
                         if (g.startsWith("room_read:")) {
                           const rid = g.slice("room_read:".length);
                           const label = allRooms?.find((r) => r.id === rid)?.name || (isZh ? "已删除的房间" : "Deleted chat");
@@ -573,9 +637,18 @@ export function RoomAuthModal({
                         return (
                           <span
                             key={g}
-                            className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] text-emerald-700 ring-1 ring-emerald-200/80"
+                            className="inline-flex items-center gap-1 rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-[10.5px] text-emerald-700 ring-1 ring-emerald-200/80"
                           >
-                            {g}
+                            <span>{g}</span>
+                            <button
+                              type="button"
+                              disabled={saving}
+                              title={isZh ? "撤销这条授权" : "Revoke"}
+                              onClick={() => void applyPatch({ removeSessionGrant: g })}
+                              className="rounded px-0.5 text-emerald-600 hover:bg-emerald-100 hover:text-rose-600"
+                            >
+                              ×
+                            </button>
                           </span>
                         );
                       })}

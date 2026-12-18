@@ -47,6 +47,7 @@ import {
   type EffectiveRoomAuthSnapshot,
   type RoomAuthPatchInput,
 } from "./room-auth.js";
+import { runSecondarySecurityReview } from "./security-reviewer.js";
 import {
   createDefaultProviderRegistry,
   type ProviderModuleConfig,
@@ -620,6 +621,28 @@ export class ChatSopEngine {
             params,
           );
         },
+        secondaryReviewer: async ({ request, userIntent, signal }) => {
+          const room = request.roomId ? this.kernel.getRoom(request.roomId) : null;
+          const persona = room?.primaryPersonaId
+            ? this.kernel.getPersona(room.primaryPersonaId)
+            : null;
+          return runSecondarySecurityReview({
+            request,
+            userIntent,
+            roomName: room?.name,
+            personaName: persona?.name,
+            llmConfig: {
+              mode: this.llmConfig.mode,
+              apiProtocol: this.llmConfig.apiProtocol,
+              baseUrl: this.llmConfig.baseUrl,
+              apiKey: this.llmConfig.apiKey,
+              model: this.llmConfig.model,
+            },
+            signal,
+            llmTimeoutMs: 5_600,
+          });
+        },
+        secondaryReviewTimeoutMs: 6_500,
       });
     this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     this.resourceGate = deps?.resourceGate || defaultResourceGate;
@@ -768,7 +791,14 @@ export class ChatSopEngine {
   }
 
   getRoomAuthSnapshot(roomId: string): EffectiveRoomAuthSnapshot | null {
-    return resolveEffectiveRoomAuth(this.kernel, this.authManager.getPolicy(), roomId);
+    const snap = resolveEffectiveRoomAuth(this.kernel, this.authManager.getPolicy(), roomId);
+    if (!snap) return null;
+    const liveGrants = this.authManager.listSessionGrants(roomId);
+    if (liveGrants.length === 0) return snap;
+    return {
+      ...snap,
+      sessionGrants: Array.from(new Set([...snap.sessionGrants, ...liveGrants])),
+    };
   }
 
   updateRoomAuth(
@@ -4229,12 +4259,17 @@ export class ChatSopEngine {
           }
           // Defense-in-depth observational policy circuit-breaker:
           // Even if an external CLI/ACP daemon skips `session/request_permission`:
-          // - Tier 1 hard-deny (`action === "deny"`): immediately abort on pending or in_progress
+          // - Tier 1 hard-deny (`action === "deny"`): immediately abort at 0ms on pending or in_progress
           // - Tier 2 high-risk/deletion/sensitive (`action === "ask"` & riskLevel high/sensitive):
-          //   immediately abort if `in_progress` without passing `onPermissionRequest` (`!approvedByPermissionGate`)
+          //   NOTE: `agy` routinely emits `tool_call(status: "in_progress")` ~50-150ms BEFORE its
+          //   `session/request_permission` RPC arrives. Do NOT false-fuse on the initial empty
+          //   `in_progress` frame! Defer via `deferBypassCheckMs` (cancelled as soon as
+          //   `session/request_permission` arrives), and abort immediately ONLY if concrete
+          //   execution output is observed without approval OR the grace window elapses with
+          //   still no permission handshake.
           if (
             (ev.command || ev.paths.length > 0) &&
-            (ev.status === "pending" || ev.status === "in_progress")
+            (ev.status === "pending" || ev.status === "in_progress" || ev.status === "completed")
           ) {
             const staticEval = this.authManager.evaluateStatic({
               roomId,
@@ -4245,16 +4280,24 @@ export class ChatSopEngine {
               targetPaths: ev.paths,
             });
             const isTier1Deny =
-              staticEval.action === "deny" && Boolean(staticEval.matchedRule);
-            const isUnapprovedHighRiskExec =
-              ev.status === "in_progress" &&
+              (ev.status === "pending" || ev.status === "in_progress") &&
+              staticEval.action === "deny" &&
+              Boolean(staticEval.matchedRule);
+            const isTier2NeedsGate =
               !ev.approvedByPermissionGate &&
+              !ev.inPermissionGate &&
               staticEval.action === "ask" &&
               (staticEval.riskLevel === "high" || staticEval.riskLevel === "sensitive");
-            if (isTier1Deny || isUnapprovedHighRiskExec) {
+            const isConfirmedBypassExec =
+              isTier2NeedsGate &&
+              ((ev.status === "in_progress" &&
+                (ev.bypassGraceElapsed === true || ev.hasOutput === true)) ||
+                (ev.status === "completed" && ev.hasOutput === true));
+            if (isTier1Deny || isConfirmedBypassExec) {
               const reason = isTier1Deny
                 ? `安全熔断（一级硬拦截）：${staticEval.reason}`
                 : `安全熔断（绕过授权闸门）：${staticEval.reason}`;
+              this.authManager.cancelPendingForRoom(roomId);
               toolAudit.push({
                 name: ev.toolName,
                 status: "blocked",
@@ -4264,6 +4307,12 @@ export class ChatSopEngine {
                 blocked: true,
                 abortTurn: true,
                 reason,
+              };
+            }
+            if (isTier2NeedsGate && ev.status === "in_progress" && !ev.bypassGraceElapsed) {
+              return {
+                blocked: false,
+                deferBypassCheckMs: 2_500,
               };
             }
           }
@@ -4321,6 +4370,7 @@ export class ChatSopEngine {
           targetPaths?: string[];
           rawInput?: Record<string, unknown>;
           rawOptions: Array<{ optionId: string; name?: string; kind?: string }>;
+          onReviewing?: () => void;
           onPending?: () => void;
         }) => {
           // Enforce SOP [x] hard-inhibition guard on external CLI tool calls as well
@@ -4349,9 +4399,19 @@ export class ChatSopEngine {
               command: req.command,
               targetPaths: req.targetPaths,
               rawOptions: req.rawOptions,
+              userIntent: userText.slice(0, 420),
             },
             {
               signal: turnSignal,
+              onReviewing: () => {
+                req.onReviewing?.();
+                onEvent?.({
+                  type: "status",
+                  text: isZhUi
+                    ? `🛡️ AI 安全审查官正在分析操作危险系数：${req.title}…`
+                    : `🛡️ AI Security Reviewer analyzing risk: ${req.title}…`,
+                });
+              },
               onPending: (pendingReq) => {
                 req.onPending?.();
                 onEvent?.({ type: "permission_request", request: pendingReq });
@@ -5172,6 +5232,7 @@ export class ChatSopEngine {
           const safeArgs = (args ?? {}) as Record<string, unknown>;
           const { capability: piCapability, targetPaths: piTargetPaths, command: piCommand } =
             resolvePiToolCapabilityAndPaths(toolCall.name, safeArgs);
+          let piPausedForPerm = false;
           const authDecision = await this.authManager.authorize(
             {
               roomId,
@@ -5181,6 +5242,7 @@ export class ChatSopEngine {
               title: toolCall.name,
               command: piCommand,
               targetPaths: piTargetPaths,
+              userIntent: userText.slice(0, 420),
               detail:
                 args && typeof args === "object"
                   ? JSON.stringify(args).slice(0, 140)
@@ -5188,16 +5250,34 @@ export class ChatSopEngine {
             },
             {
               signal: turnSignal,
+              onReviewing: () => {
+                if (!piPausedForPerm) {
+                  piPausedForPerm = true;
+                  piPendingApprovalCount += 1;
+                  pausePiIdleWatchdog();
+                }
+                onEvent?.({
+                  type: "status",
+                  text: isZhUi
+                    ? `🛡️ AI 安全审查官正在分析操作危险系数：${toolCall.name}…`
+                    : `🛡️ AI Security Reviewer analyzing risk: ${toolCall.name}…`,
+                });
+              },
               onPending: (pendingReq) => {
-                piPendingApprovalCount += 1;
-                pausePiIdleWatchdog();
+                if (!piPausedForPerm) {
+                  piPausedForPerm = true;
+                  piPendingApprovalCount += 1;
+                  pausePiIdleWatchdog();
+                }
                 onEvent?.({ type: "permission_request", request: pendingReq });
               },
             },
           );
-          if (authDecision.requestId) {
+          if (piPausedForPerm) {
             piPendingApprovalCount = Math.max(0, piPendingApprovalCount - 1);
             touchPiActivity();
+          }
+          if (authDecision.requestId) {
             onEvent?.({
               type: "permission_resolved",
               requestId: authDecision.requestId,

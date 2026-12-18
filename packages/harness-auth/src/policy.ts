@@ -445,6 +445,103 @@ function stripQuotedHeredocBodies(command: string): string {
 }
 
 /**
+ * Detect whether a shell line containing a heredoc (`<<`) is a pure data-writing / text-input
+ * command whose heredoc body is written as static file content or prose (NEVER executed as local
+ * shell statements), e.g. `cat <<'SCRIPT_EOF' > /tmp/install.sh`, `tee /tmp/a.sh <<'EOF'`,
+ * or `gh release create ... --notes-file - <<'EOF'`.
+ *
+ * SECURITY: Conservative allowlist — returns FALSE for any piped command (`cat <<'EOF' | bash`,
+ * `cat <<'EOF' | sh`, `cat <<'EOF' | ssh ...`) and for any interpreter/executor (`bash`, `sh`,
+ * `zsh`, `python`, `node`, `expect`, `ssh`, `eval`, `sudo`). Unquoted heredoc `$(...)` / backticks
+ * are STILL scanned separately by `extractSubshellFragments()` so `cat <<EOF > /tmp/x\n$(rm -rf ~)\nEOF`
+ * remains hard-denied.
+ */
+function isDataWriteHeredocHeaderLine(line: string): boolean {
+  // Never strip if the line pipes stdout into another command (e.g. `cat <<'EOF' | bash`)
+  let quote: "'" | '"' | null = null;
+  let escape = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escape) {
+      escape = false;
+      continue;
+    }
+    if (ch === "\\" && quote !== "'") {
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "|") {
+      return false;
+    }
+  }
+
+  // Evaluate the specific sub-command on this line that owns the `<<` redirection
+  const parts = splitShellSegments(line);
+  const heredocSeg = parts.find((p) => p.includes("<<")) || line;
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(heredocSeg), { stripSudo: false });
+  const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+
+  if (head === "cat") {
+    // Pure file write (`cat <<'EOF' > /tmp/foo.sh` or `cat > /tmp/foo.sh <<'EOF'`), never bare `cat`
+    return /(?:^|\s)\d*>>?\s*\S/.test(heredocSeg);
+  }
+  if (head === "tee") {
+    return tokens.length >= 2;
+  }
+  if (head === "gh") {
+    return tokens.some(
+      (t) =>
+        t === "--notes-file" ||
+        t.startsWith("--notes-file=") ||
+        t === "--body-file" ||
+        t.startsWith("--body-file="),
+    );
+  }
+  return false;
+}
+
+/**
+ * Strip heredoc body lines ONLY for pure data-writing commands (e.g. `cat <<'EOF' > /tmp/script.sh`),
+ * preserving the header line (so redirect target paths like `> ~/.ssh/authorized_keys` are still
+ * inspected by the firewall) and any subsequent commands after the closing delimiter.
+ */
+export function stripDataWriteHeredocBodies(command: string): string {
+  if (!command.includes("<<")) return command;
+  const lines = command.split("\n");
+  const out: string[] = [];
+  let activeDelim: string | null = null;
+  let stripTabs = false;
+
+  for (const line of lines) {
+    if (activeDelim !== null) {
+      const checkLine = stripTabs ? line.replace(/^\t+/, "") : line;
+      if (checkLine === activeDelim) {
+        activeDelim = null;
+        stripTabs = false;
+      }
+      continue;
+    }
+    out.push(line);
+    if (line.includes("<<") && isDataWriteHeredocHeaderLine(line)) {
+      const m = line.match(/<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\([^\s;<>|&]+)|([^\s;<>|&'"]+))/);
+      if (m) {
+        stripTabs = m[1] === "-";
+        activeDelim = m[2] ?? m[3] ?? m[4] ?? m[5] ?? null;
+      }
+    }
+  }
+  return out.join("\n");
+}
+
+/**
  * Quote-aware & escape-aware extractor for shell command substitutions `$(...)` and `` `...` ``.
  * - Inside single quotes `'...'`: nothing executes (ignored, zero false positives on prose/docs).
  * - Outside quotes or inside double quotes `"..."`: unescaped `$(...)` and `` `...` `` DO execute
@@ -558,10 +655,58 @@ function extractSubshellFragments(command: string): string[] {
 
 function tokenizeSimpleShellArgs(segment: string): string[] {
   const tokens: string[] = [];
-  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
-  for (const m of segment.matchAll(re)) {
-    const raw = m[1] !== undefined ? m[1].replace(/\\(["\\$`])/g, "$1") : m[2] ?? m[3] ?? "";
-    if (raw) tokens.push(raw);
+  let cur = "";
+  let inToken = false;
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < segment.length) {
+        const next = segment[i + 1];
+        if (next === '"' || next === "\\" || next === "$" || next === "`") {
+          cur += next;
+          i += 1;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        if (cur) tokens.push(cur);
+        cur = "";
+        inToken = false;
+      }
+      continue;
+    }
+    inToken = true;
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      cur += segment[i + 1];
+      i += 1;
+      continue;
+    }
+    cur += ch;
+  }
+  if (inToken && cur) {
+    tokens.push(cur);
   }
   return tokens;
 }
@@ -573,9 +718,11 @@ function stripLeadingBackslash(tok: string): string {
 function extractExecutableShellSegments(command: string, depth = 0): string[] {
   if (!command.trim() || depth > 4) return [];
   const results: string[] = [];
-  const queue: string[] = [command.trim()];
+  const topView = depth === 0 ? stripDataWriteHeredocBodies(command).trim() : command.trim();
+  const queue: string[] = topView ? [topView] : [];
 
-  // Also inspect command substitutions $(...) and `...`
+  // Also inspect command substitutions $(...) and `...` from the ORIGINAL command
+  // (so unquoted `cat <<EOF > /tmp/x\n$(rm -rf ~)\nEOF` is still caught cleanly!)
   for (const sub of extractSubshellFragments(command)) {
     queue.push(sub);
   }
@@ -620,6 +767,99 @@ function extractExecutableShellSegments(command: string, depth = 0): string[] {
               results.push(...extractExecutableShellSegments(innerScript, depth + 1));
             }
             break;
+          }
+        }
+      } else if (head === "ssh" || head === "sshpass") {
+        // Unwrap nested commands inside `ssh` (reached when rejected from single-remote-host lease,
+        // e.g. `ssh localhost "rm -rf ~"`, `ssh -o ProxyCommand="..."`, or multi-host smuggling).
+        let sIdx = 0;
+        if (head === "sshpass") {
+          sIdx = 1;
+          while (sIdx < tokens.length) {
+            const a = tokens[sIdx];
+            if (a === "--") {
+              sIdx += 1;
+              break;
+            }
+            if (SSHPASS_VALUE_FLAGS.has(a)) {
+              sIdx += 2;
+              continue;
+            }
+            if (a.startsWith("-")) {
+              sIdx += 1;
+              continue;
+            }
+            break;
+          }
+        }
+        const sshHead = tokens[sIdx] ? path.basename(stripLeadingBackslash(tokens[sIdx])).toLowerCase() : "";
+        if (sshHead === "ssh") {
+          let i = sIdx + 1;
+          while (i < tokens.length) {
+            const a = tokens[i];
+            if (a === "--") {
+              i += 1;
+              break;
+            }
+            if (SSH_VALUE_FLAGS.has(a)) {
+              const val = tokens[i + 1] || "";
+              if (a === "-o") {
+                const optMatch = val.match(/^(?:proxycommand|localcommand|knownhostscommand)\s*=\s*(.+)$/i);
+                if (optMatch?.[1]) {
+                  results.push(...extractExecutableShellSegments(optMatch[1].trim(), depth + 1));
+                }
+              }
+              i += 2;
+              continue;
+            }
+            if (a.startsWith("-") && a.length > 2 && a.slice(0, 2) === "-o") {
+              const optMatch = a.slice(2).match(/^(?:proxycommand|localcommand|knownhostscommand)\s*=\s*(.+)$/i);
+              if (optMatch?.[1]) {
+                results.push(...extractExecutableShellSegments(optMatch[1].trim(), depth + 1));
+              }
+              i += 1;
+              continue;
+            }
+            if (a.startsWith("-")) {
+              i += 1;
+              continue;
+            }
+            break;
+          }
+          // tokens[i] is `[user@]host`; tokens.slice(i + 1) is the embedded command string
+          if (i + 1 < tokens.length) {
+            const embeddedCmd = tokens.slice(i + 1).join(" ").trim();
+            if (embeddedCmd) {
+              results.push(...extractExecutableShellSegments(embeddedCmd, depth + 1));
+            }
+          }
+        }
+      } else if (head === "expect") {
+        // Unwrap local Tcl `exec` / `system` / `spawn` / `file delete` inside `expect -c '...'`
+        // (reached when expect fails single-remote-host purity checks).
+        const scripts: string[] = [];
+        for (let i = 1; i < tokens.length - 1; i++) {
+          if (tokens[i] === "-c" && tokens[i + 1]) {
+            scripts.push(tokens[i + 1]);
+            i += 1;
+          }
+        }
+        for (const script of scripts) {
+          for (const stmt of script.split(/[;\r\n]+/)) {
+            const s = stmt.trim();
+            if (!s || s.startsWith("#")) continue;
+            const execM = s.match(/^(?:exec|system|spawn)\s+(.+)$/i);
+            if (execM?.[1]) {
+              results.push(...extractExecutableShellSegments(execM[1].trim(), depth + 1));
+              continue;
+            }
+            const fileDelM = s.match(/^file\s+delete\s+(.+)$/i);
+            if (fileDelM?.[1]) {
+              const delTargets = fileDelM[1].replace(/(?:^|\s)(?:-force|--)(?=\s|$)/g, " ").trim();
+              if (delTargets) {
+                results.push(...extractExecutableShellSegments(`rm -rf ${delTargets}`, depth + 1));
+              }
+            }
           }
         }
       }
@@ -1319,6 +1559,7 @@ function matchesStructuralHighRiskSegment(segment: string, patternKey: string): 
 
 function matchesCommandRule(command: string, rulePattern: string): boolean {
   const trimmedPattern = rulePattern.trim().toLowerCase();
+  const execView = stripDataWriteHeredocBodies(command);
   if (trimmedPattern === "rm -rf /*" || trimmedPattern === "rm -rf /") {
     return extractExecutableShellSegments(command).some(
       (seg) =>
@@ -1336,14 +1577,14 @@ function matchesCommandRule(command: string, rulePattern: string): boolean {
   if (CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(trimmedPattern)) {
     const rx = wildcardToRegex(rulePattern);
     return (
-      rx.test(command) ||
+      rx.test(execView) ||
       extractExecutableShellSegments(command).some(
         (seg) => rx.test(seg) || matchesStructuralHighRiskSegment(seg, trimmedPattern),
       )
     );
   }
   const rx = wildcardToRegex(rulePattern);
-  return rx.test(command) || extractExecutableShellSegments(command).some((seg) => rx.test(seg));
+  return rx.test(execView) || extractExecutableShellSegments(command).some((seg) => rx.test(seg));
 }
 
 const SAFE_ENV_TEMPLATE_BASENAME_RE =
@@ -1419,14 +1660,15 @@ function pushExtractedCandidate(results: Set<string>, raw: string): void {
 
 export function extractPathsFromText(text?: string): string[] {
   if (!text) return [];
+  const scanText = stripDataWriteHeredocBodies(text);
   const results = new Set<string>();
-  const quoted = text.matchAll(/["']([^"'\r\n]+)["']/g);
+  const quoted = scanText.matchAll(/["']([^"'\r\n]+)["']/g);
   for (const m of quoted) {
     if (m[1]) pushExtractedCandidate(results, m[1]);
   }
   // Split on whitespace AND shell redirection/operator delimiters (`<`, `>`, `;`, `|`, `&`, `(`, `)`)
   // so glued forms like `cat<.env` or `cat<~/.ssh/id_rsa` are captured cleanly.
-  const bare = text.matchAll(/(?:^|[\s<>|;&()])([^\s"'`|;&><()]+)/g);
+  const bare = scanText.matchAll(/(?:^|[\s<>|;&()])([^\s"'`|;&><()]+)/g);
   for (const m of bare) {
     if (m[1]) pushExtractedCandidate(results, m[1]);
   }
@@ -1500,10 +1742,1052 @@ export interface PolicyEvaluation {
   matchedRule?: string;
   rememberable?: boolean;
   ephemeralSessionGrant?: boolean;
+  remoteHost?: string;
 }
 
 export function makeSensitivePathGrantKey(pattern: string): string {
   return `sensitive_path:${pattern.trim().toLowerCase()}`;
+}
+
+export function makeRemoteHostGrantKey(host: string): string {
+  return `remote_host:${host.trim().toLowerCase()}`;
+}
+
+export function makeExternalDirGrantKey(dirPath: string): string {
+  const norm = normalizeDirPath(dirPath);
+  const keyPath = CASE_INSENSITIVE_FS ? norm.toLowerCase() : norm;
+  return `external_dir:${keyPath}`;
+}
+
+const CREDENTIAL_SECRET_PATTERN_RE =
+  /(?:^|[/\\*])(?:\.env(?:\.[^/\\]*)?|[^/\\]*id_(?:rsa|dsa|ecdsa|ed25519)[^/\\]*|[^/\\]*\.(?:pem|key|p12|pfx|jks|keystore)|\.netrc|\.npmrc|\.pypirc)$/i;
+
+// Credential/secret file rules (.env, .env.*, id_rsa, *.pem, *.key, etc.)
+// MUST NEVER be downgraded to room-wide session grants — every access requires one-shot confirmation.
+export function isCredentialSecretPattern(pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  return CREDENTIAL_SECRET_PATTERN_RE.test(trimmed);
+}
+
+function resolvePathParentDirForGrant(targetPath: string): string {
+  const norm = normalizeDirPath(targetPath);
+  if (!norm) return "";
+  try {
+    if (fs.existsSync(norm)) {
+      return fs.statSync(norm).isDirectory() ? norm : path.dirname(norm);
+    }
+  } catch {
+    // Fall through to extension heuristic
+  }
+  if (path.extname(norm)) {
+    return path.dirname(norm);
+  }
+  return norm;
+}
+
+export function isCoveredByExternalDirSessionGrants(
+  targetPath: string,
+  sessionGrants?: Set<string>,
+): boolean {
+  if (!sessionGrants || sessionGrants.size === 0) return false;
+  const normTarget = normalizeDirPath(targetPath);
+  if (!normTarget) return false;
+  const cmpTarget = CASE_INSENSITIVE_FS ? normTarget.toLowerCase() : normTarget;
+  for (const grant of sessionGrants) {
+    if (!grant.startsWith("external_dir:")) continue;
+    const rawDir = grant.slice("external_dir:".length).trim();
+    if (!rawDir) continue;
+    const normGrant = normalizeDirPath(rawDir);
+    const cmpGrant = CASE_INSENSITIVE_FS ? normGrant.toLowerCase() : normGrant;
+    if (cmpTarget === cmpGrant || cmpTarget.startsWith(`${cmpGrant}${path.sep}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const MAX_INSPECTED_SCRIPT_BYTES = 64 * 1024;
+const SHELL_INTERPRETER_NAMES = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "source", "."]);
+const SCRIPT_LANG_INTERPRETER_NAMES = new Set([
+  "python",
+  "python3",
+  "node",
+  "bun",
+  "deno",
+  "ruby",
+  "perl",
+]);
+const SHELL_SCRIPT_EXT_RE = /\.(?:sh|bash|zsh|ksh|dash|fish)$/i;
+const SCRIPT_LANG_EXT_RE = /\.(?:py|mjs|cjs|js|ts|rb|pl)$/i;
+const EXPECT_SCRIPT_EXT_RE = /\.(?:exp|expect)$/i;
+const SHELL_VALUE_FLAGS = new Set(["-o", "+o"]);
+const SCRIPT_LANG_INLINE_FLAGS = new Set(["-c", "-e", "--eval", "-p", "-m", "--print"]);
+const SCRIPT_LANG_VALUE_FLAGS = new Set(["-W", "-X", "-r", "--require", "--import", "--loader", "-I"]);
+
+function readSmallTextScriptFile(resolvedPath: string): string | null {
+  try {
+    const stat = fs.statSync(resolvedPath);
+    if (!stat.isFile() || stat.size === 0 || stat.size > MAX_INSPECTED_SCRIPT_BYTES) {
+      return null;
+    }
+    const buf = fs.readFileSync(resolvedPath);
+    // Skip binary executables (Mach-O / ELF / compiled blobs)
+    if (buf.includes(0)) return null;
+    return buf.toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+function resolveCandidateScriptPath(
+  rawPath: string,
+  currentCd: string | null,
+  allowedDirs: string[],
+): string | null {
+  const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned || cleaned.startsWith("-") || /[\$`*?[\]]/.test(cleaned)) return null;
+  const expanded = expandHomePath(cleaned);
+  const candidates: string[] = [];
+  if (path.isAbsolute(expanded)) {
+    candidates.push(path.resolve(expanded));
+  } else {
+    if (currentCd) candidates.push(path.resolve(currentCd, expanded));
+    candidates.push(path.resolve(expanded));
+    for (const dir of allowedDirs) {
+      const normDir = normalizeDirPath(dir);
+      if (normDir) candidates.push(path.resolve(normDir, expanded));
+    }
+  }
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand) && fs.statSync(cand).isFile()) {
+        return normalizeDirPath(cand);
+      }
+    } catch {
+      // continue
+    }
+  }
+  return null;
+}
+
+type DetectedScriptKind = "shell" | "script_lang" | "expect";
+
+interface DetectedExecutedScript {
+  kind: DetectedScriptKind;
+  interpreter: string;
+  scriptPath: string;
+  content: string;
+}
+
+function detectScriptKindFromFile(filePath: string, content: string): DetectedScriptKind | null {
+  if (EXPECT_SCRIPT_EXT_RE.test(filePath)) return "expect";
+  if (SHELL_SCRIPT_EXT_RE.test(filePath)) return "shell";
+  if (SCRIPT_LANG_EXT_RE.test(filePath)) return "script_lang";
+  const firstLine = (content.split(/\r?\n/, 1)[0] || "").trim();
+  if (firstLine.startsWith("#!")) {
+    const lower = firstLine.toLowerCase();
+    if (/\bexpect\b/.test(lower)) return "expect";
+    if (/\b(?:sh|bash|zsh|dash|ksh|fish)\b/.test(lower)) return "shell";
+    if (/\b(?:python3?|node|bun|deno|ruby|perl)\b/.test(lower)) return "script_lang";
+  }
+  return null;
+}
+
+function detectExecutedScriptsInCommand(
+  command: string,
+  allowedDirs: string[] = [],
+): DetectedExecutedScript[] {
+  const found: DetectedExecutedScript[] = [];
+  const seenPaths = new Set<string>();
+  let currentCd: string | null = null;
+
+  for (const seg of extractExecutableShellSegments(command)) {
+    const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(seg), { stripSudo: true });
+    if (tokens.length === 0) continue;
+    const rawHead = stripLeadingBackslash(tokens[0]);
+    const head = rawHead === "." ? "." : path.basename(rawHead).toLowerCase();
+
+    if (head === "cd") {
+      const target = tokens[1] || "~";
+      const expanded = expandHomePath(target);
+      if (path.isAbsolute(expanded)) {
+        currentCd = path.resolve(expanded);
+      } else if (currentCd) {
+        currentCd = path.resolve(currentCd, expanded);
+      }
+      continue;
+    }
+
+    let kind: DetectedScriptKind | null = null;
+    let candidateTok: string | null = null;
+    let interpreter = head;
+
+    if (SHELL_INTERPRETER_NAMES.has(head)) {
+      let hasInlineC = false;
+      for (let i = 1; i < tokens.length; i++) {
+        const a = tokens[i];
+        if (a === "--") {
+          candidateTok = tokens[i + 1] || null;
+          break;
+        }
+        if (/^-[a-zA-Z]*c[a-zA-Z]*$/.test(a) || a === "--command") {
+          hasInlineC = true;
+          break;
+        }
+        if (SHELL_VALUE_FLAGS.has(a)) {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("-") || a.startsWith("+")) continue;
+        candidateTok = a;
+        break;
+      }
+      if (!hasInlineC && candidateTok) {
+        kind = "shell";
+      }
+    } else if (head === "expect") {
+      for (let i = 1; i < tokens.length; i++) {
+        const a = tokens[i];
+        if (a === "-c") {
+          i += 1;
+          continue;
+        }
+        if (a === "-f" && tokens[i + 1]) {
+          candidateTok = tokens[i + 1];
+          kind = "expect";
+          break;
+        }
+        if (!a.startsWith("-")) {
+          candidateTok = a;
+          kind = "expect";
+          break;
+        }
+      }
+    } else if (SCRIPT_LANG_INTERPRETER_NAMES.has(head)) {
+      let hasInline = false;
+      for (let i = 1; i < tokens.length; i++) {
+        const a = tokens[i];
+        if (a === "--") {
+          candidateTok = tokens[i + 1] || null;
+          break;
+        }
+        if (SCRIPT_LANG_INLINE_FLAGS.has(a)) {
+          hasInline = true;
+          break;
+        }
+        if (SCRIPT_LANG_VALUE_FLAGS.has(a)) {
+          i += 1;
+          continue;
+        }
+        if (a.startsWith("-")) continue;
+        candidateTok = a;
+        break;
+      }
+      if (!hasInline && candidateTok) {
+        kind = "script_lang";
+      }
+    } else if (rawHead.includes("/") || rawHead.startsWith("~")) {
+      // Direct executable script invocation like `./clean.sh` or `/tmp/run.py`
+      candidateTok = rawHead;
+      interpreter = path.basename(rawHead);
+    }
+
+    if (!candidateTok) continue;
+    const resolved = resolveCandidateScriptPath(candidateTok, currentCd, allowedDirs);
+    if (!resolved || seenPaths.has(resolved)) continue;
+    const content = readSmallTextScriptFile(resolved);
+    if (!content) continue;
+    const effectiveKind = kind ?? detectScriptKindFromFile(resolved, content);
+    if (!effectiveKind) continue;
+
+    seenPaths.add(resolved);
+    found.push({
+      kind: effectiveKind,
+      interpreter,
+      scriptPath: resolved,
+      content,
+    });
+  }
+
+  return found;
+}
+
+/**
+ * Strip pure comment lines & perform lightweight single-pass literal variable resolution
+ * (`VAR=/path` / `export VAR=~`) on shell script bodies so two-step script bypasses like
+ * `T=~; rm -rf "$T"` are caught accurately while comments never cause false positives.
+ */
+function preprocessShellScriptBodyForScan(content: string): string {
+  const vars = new Map<string, string>();
+  const codeLines: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const assignMatch = trimmed.match(
+      /^(?:export\s+|local\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.+)$/,
+    );
+    if (assignMatch && !/[;|&]/.test(assignMatch[2])) {
+      const varName = assignMatch[1];
+      let val = assignMatch[2].trim();
+      if (
+        (val.startsWith('"') && val.endsWith('"')) ||
+        (val.startsWith("'") && val.endsWith("'"))
+      ) {
+        val = val.slice(1, -1);
+      }
+      if (val && !val.includes("$(") && !val.includes("`")) {
+        vars.set(varName, val);
+      }
+    }
+    codeLines.push(rawLine);
+  }
+  let body = codeLines.join("\n");
+  if (vars.size > 0) {
+    for (const [k, v] of vars.entries()) {
+      // Only expand simple non-empty literal assignments (e.g. `~`, `/`, `/Users/...`)
+      const escapedK = k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      body = body.replace(new RegExp(`\\$\\{${escapedK}\\}|\\$${escapedK}\\b`, "g"), v);
+    }
+  }
+  return body;
+}
+
+function stripScriptLangComments(content: string): string {
+  return content
+    .split(/\r?\n/)
+    .filter((line) => {
+      const t = line.trim();
+      return Boolean(t) && !t.startsWith("#") && !t.startsWith("//");
+    })
+    .join("\n");
+}
+
+function unwrapExpectFileToShellCommands(content: string): string {
+  const cmds: string[] = [];
+  for (const rawLine of content.replace(/\\\r?\n/g, " ").split(/[;\r\n]+/)) {
+    const s = rawLine.trim();
+    if (!s || s.startsWith("#")) continue;
+    const execM = s.match(/^(?:exec|system|spawn)\s+(.+)$/i);
+    if (execM?.[1]) {
+      cmds.push(execM[1].trim());
+      continue;
+    }
+    const fileDelM = s.match(/^file\s+delete\s+(.+)$/i);
+    if (fileDelM?.[1]) {
+      const delTargets = fileDelM[1].replace(/(?:^|\s)(?:-force|--)(?=\s|$)/g, " ").trim();
+      if (delTargets) cmds.push(`rm -rf ${delTargets}`);
+    }
+  }
+  return cmds.join("\n");
+}
+
+const SCRIPT_SHELL_EXEC_CALL_RE =
+  /\b(?:os\.system|os\.popen|subprocess\.(?:run|Popen|call|check_call|check_output)|execSync|execFileSync|spawnSync|child_process\.exec|system)\s*\(([^)\r\n]{1,400})\)/g;
+
+const SCRIPT_HOME_EXPANSION_RE =
+  /(?:os\.path\.expanduser\s*\(\s*["']~["']\s*\)|Path\.home\s*\(\s*\)|os\.homedir\s*\(\s*\)|process\.env\.HOME)/i;
+
+interface ExecutedScriptInspectionResult {
+  scriptPaths: string[];
+  extraLocalShellBody: string;
+  scriptCatastrophicDeny: { rule: string; reason: string } | null;
+  scriptDeletionMatch: DestructiveDeletionMatch | null;
+  scriptSensitivePaths: string[];
+}
+
+function extractSensitiveOnlyPathsFromScriptText(
+  text: string,
+  deniedPaths: string[],
+): string[] {
+  if (!text.trim() || deniedPaths.length === 0) return [];
+  // Strip rsync/tar/grep `--exclude <pat>` / `--exclude=<pat>` arguments so build/packaging scripts
+  // that explicitly EXCLUDE `.env` never trigger false sensitive-path alerts.
+  const sanitized = text.replace(/--exclude(?:=|\s+)(?:'[^']*'|"[^"]*"|\S+)/g, " ");
+  const candidates = extractPathsFromText(sanitized);
+  const hits: string[] = [];
+  for (const cand of candidates) {
+    if (deniedPaths.some((pat) => matchesGlobOrPrefix(cand, pat))) {
+      hits.push(cand);
+    }
+  }
+  return hits;
+}
+
+function inspectExecutedScriptFiles(
+  command: string,
+  policy: HarnessAuthPolicy,
+): ExecutedScriptInspectionResult {
+  const scripts = detectExecutedScriptsInCommand(command, policy.allowedDirectories);
+  if (scripts.length === 0) {
+    return {
+      scriptPaths: [],
+      extraLocalShellBody: "",
+      scriptCatastrophicDeny: null,
+      scriptDeletionMatch: null,
+      scriptSensitivePaths: [],
+    };
+  }
+
+  const shellChunks: string[] = [];
+  const sensitivePaths = new Set<string>();
+  let scriptCatastrophicDeny: { rule: string; reason: string } | null = null;
+  let scriptDeletionMatch: DestructiveDeletionMatch | null = null;
+
+  for (const script of scripts) {
+    const insideWorkspace = isInsideAllowedDirectories(script.scriptPath, policy.allowedDirectories);
+
+    if (script.kind === "shell") {
+      const cleanBody = preprocessShellScriptBodyForScan(script.content);
+      if (cleanBody.trim()) {
+        shellChunks.push(cleanBody);
+        for (const sp of extractSensitiveOnlyPathsFromScriptText(cleanBody, policy.deniedPaths)) {
+          sensitivePaths.add(sp);
+        }
+        // Check L2A deletion inside script file:
+        // - Outside workspace (e.g. /tmp/clean.sh scratch scripts): catch ALL non-disposable deletions (including $VAR).
+        // - Inside workspace (e.g. repo build-app.sh): catch all literal non-disposable deletions while skipping
+        //   unexpanded build-script variables like `rm -rf "${EMBED_DIR}"` to avoid nagging on legitimate repo scripts.
+        if (!scriptDeletionMatch) {
+          const hit = detectNonDisposableDeletion(cleanBody, policy.allowedDirectories);
+          if (hit) {
+            const relevantTargets = insideWorkspace
+              ? hit.targets.filter((t) => !/\$/.test(t))
+              : hit.targets;
+            if (!insideWorkspace || relevantTargets.length > 0 || hit.targets.length === 0) {
+              scriptDeletionMatch = {
+                rule: `${hit.rule} · script:${path.basename(script.scriptPath)}`,
+                reason: `脚本执行安全门拦截：脚本「${path.basename(script.scriptPath)}」内含删除操作（${(relevantTargets.length > 0 ? relevantTargets : hit.targets).slice(0, 3).join("、") || hit.rule}），需逐次人工二次确认`,
+                targets: [script.scriptPath, ...(relevantTargets.length > 0 ? relevantTargets : hit.targets)],
+              };
+            }
+          }
+        }
+      }
+      continue;
+    }
+
+    if (script.kind === "expect") {
+      const unwrapped = unwrapExpectFileToShellCommands(script.content);
+      if (unwrapped.trim()) {
+        shellChunks.push(unwrapped);
+        for (const sp of extractSensitiveOnlyPathsFromScriptText(unwrapped, policy.deniedPaths)) {
+          sensitivePaths.add(sp);
+        }
+        if (!scriptDeletionMatch) {
+          const hit = detectNonDisposableDeletion(unwrapped, policy.allowedDirectories);
+          if (hit) {
+            scriptDeletionMatch = {
+              rule: `${hit.rule} · expect:${path.basename(script.scriptPath)}`,
+              reason: `脚本执行安全门拦截：Expect 脚本「${path.basename(script.scriptPath)}」内含本地删除操作，需逐次人工二次确认`,
+              targets: [script.scriptPath, ...hit.targets],
+            };
+          }
+        }
+      }
+      continue;
+    }
+
+    // Script languages (python3 / node / ruby / perl):
+    const cleanCode = stripScriptLangComments(script.content);
+    for (const sp of extractSensitiveOnlyPathsFromScriptText(cleanCode, policy.deniedPaths)) {
+      sensitivePaths.add(sp);
+    }
+
+    // Extract shell commands passed to os.system / subprocess / execSync / child_process.exec
+    for (const m of cleanCode.matchAll(SCRIPT_SHELL_EXEC_CALL_RE)) {
+      const callArgs = m[1] || "";
+      for (const qm of callArgs.matchAll(/["']([^"'\r\n]{2,320})["']/g)) {
+        if (qm[1]?.trim()) {
+          shellChunks.push(qm[1].trim());
+        }
+      }
+    }
+
+    // Check script-level deletion primitives (shutil.rmtree, os.remove, fs.rmSync, unlinkSync, etc.)
+    if (SCRIPT_DELETE_CALL_RE.test(cleanCode)) {
+      for (const line of cleanCode.split(/\r?\n/)) {
+        if (!SCRIPT_DELETE_CALL_RE.test(line)) continue;
+        // L1 catastrophic check inside Python/Node script (e.g. shutil.rmtree('/'), shutil.rmtree(os.path.expanduser('~')))
+        if (SCRIPT_HOME_EXPANSION_RE.test(line)) {
+          scriptCatastrophicDeny = {
+            rule: `script-catastrophic-delete (${script.interpreter})`,
+            reason: `禁止通过脚本「${path.basename(script.scriptPath)}」破坏性删除主目录`,
+          };
+          break;
+        }
+        const lineQuotedPaths: string[] = [];
+        for (const qm of line.matchAll(/["']([^"'\r\n]{1,260})["']/g)) {
+          const cand = (qm[1] || "").trim();
+          if (
+            cand === "/" ||
+            cand === "~" ||
+            cand.includes("/") ||
+            cand.startsWith("~") ||
+            cand.startsWith(".") ||
+            /\.[a-z0-9]{1,8}$/i.test(cand)
+          ) {
+            lineQuotedPaths.push(cand);
+          }
+        }
+        const catTarget = lineQuotedPaths.find(
+          (p) =>
+            isCatastrophicRootTarget(p) ||
+            isCatastrophicHomeTarget(p) ||
+            isProtectedWorkspaceRootTarget(p, policy.allowedDirectories),
+        );
+        if (catTarget) {
+          scriptCatastrophicDeny = {
+            rule: `script-catastrophic-delete (${script.interpreter})`,
+            reason: `禁止通过脚本「${path.basename(script.scriptPath)}」破坏性删除系统/主目录/工作区根路径（${catTarget}）`,
+          };
+          break;
+        }
+        if (!scriptDeletionMatch) {
+          const riskyLinePaths = lineQuotedPaths.filter(
+            (p) => !isSafeDisposableDeleteTarget(p, policy.allowedDirectories),
+          );
+          if (riskyLinePaths.length > 0 || (!insideWorkspace && lineQuotedPaths.length === 0)) {
+            scriptDeletionMatch = {
+              rule: `destructive-delete (${script.interpreter} script:${path.basename(script.scriptPath)})`,
+              reason: `脚本执行安全门拦截：脚本「${path.basename(script.scriptPath)}」内含文件/目录删除调用（${riskyLinePaths.slice(0, 3).join("、") || "动态目标"}），需逐次人工二次确认`,
+              targets: [script.scriptPath, ...riskyLinePaths],
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return {
+    scriptPaths: scripts.map((s) => s.scriptPath),
+    extraLocalShellBody: shellChunks.join("\n"),
+    scriptCatastrophicDeny,
+    scriptDeletionMatch,
+    scriptSensitivePaths: Array.from(sensitivePaths),
+  };
+}
+
+/**
+ * Extracts small readable local script files invoked by a shell command so the read-only
+ * AI Secondary Security Reviewer can explain what the script actually does in plain language.
+ */
+export function extractExecutedScriptFilesForReview(
+  command?: string,
+  allowedDirs: string[] = [],
+  maxCharsPerScript = 1600,
+): Array<{ path: string; preview: string }> {
+  if (!command?.trim()) return [];
+  const scripts = detectExecutedScriptsInCommand(command, allowedDirs);
+  return scripts.slice(0, 2).map((s) => ({
+    path: s.scriptPath,
+    preview: s.content.slice(0, maxCharsPerScript),
+  }));
+}
+
+const LOCAL_HOST_NAME = os.hostname().trim().toLowerCase();
+const SSH_VALUE_FLAGS = new Set([
+  "-B",
+  "-b",
+  "-c",
+  "-D",
+  "-E",
+  "-e",
+  "-F",
+  "-I",
+  "-i",
+  "-J",
+  "-L",
+  "-l",
+  "-m",
+  "-O",
+  "-o",
+  "-p",
+  "-Q",
+  "-R",
+  "-S",
+  "-W",
+  "-w",
+]);
+const SCP_VALUE_FLAGS = new Set(["-c", "-F", "-i", "-J", "-l", "-o", "-P", "-S"]);
+const SSHPASS_VALUE_FLAGS = new Set(["-p", "-f", "-d", "-P"]);
+const SSH_LOCAL_PATH_FLAGS = new Set(["-i", "-F", "-E", "-S"]);
+const SSH_DANGEROUS_LOCAL_EXEC_OPT_RE = /\b(?:proxycommand|localcommand|permitlocalcommand|knownhostscommand)\b/i;
+
+function normalizeRemoteHost(raw: string): string | null {
+  let host = raw.trim().replace(/^["']|["']$/g, "");
+  if (!host) return null;
+  if (host.startsWith("ssh://") || host.startsWith("scp://") || host.startsWith("sftp://")) {
+    host = host.replace(/^[a-z]+:\/\//i, "");
+    const slashIdx = host.indexOf("/");
+    if (slashIdx >= 0) host = host.slice(0, slashIdx);
+  }
+  const atIdx = host.lastIndexOf("@");
+  if (atIdx >= 0) host = host.slice(atIdx + 1);
+  if (host.startsWith("[")) {
+    const endBracket = host.indexOf("]");
+    if (endBracket > 1) host = host.slice(1, endBracket);
+  } else if (host.includes(":") && !host.includes("::")) {
+    host = host.slice(0, host.indexOf(":"));
+  }
+  host = host.trim().toLowerCase();
+  if (!host || host.startsWith("-") || /[\s/\\$`*?;|&<>()]/.test(host)) return null;
+  // NEVER classify loopback or the local machine itself as a remote host
+  if (
+    host === "localhost" ||
+    host === "localhost.localdomain" ||
+    host === "127.0.0.1" ||
+    host.startsWith("127.") ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    (LOCAL_HOST_NAME && (host === LOCAL_HOST_NAME || host === `${LOCAL_HOST_NAME}.local`))
+  ) {
+    return null;
+  }
+  return host;
+}
+
+interface ParsedRemoteSegment {
+  host: string;
+  localPaths: string[];
+  remotePayloads: string[];
+}
+
+function parseDirectRemoteTokens(tokensIn: string[]): ParsedRemoteSegment | null {
+  // Keep `sudo` intact (`stripSudo: false`): local `sudo ssh ...` is a local privilege escalation!
+  const tokens = stripCommandWrappers(tokensIn, { stripSudo: false });
+  if (tokens.length < 2) return null;
+  let idx = 0;
+  let head = path.basename(stripLeadingBackslash(tokens[idx])).toLowerCase();
+  const localPaths: string[] = [];
+
+  if (head === "sshpass") {
+    idx += 1;
+    while (idx < tokens.length) {
+      const a = tokens[idx];
+      if (a === "--") {
+        idx += 1;
+        break;
+      }
+      if (SSHPASS_VALUE_FLAGS.has(a)) {
+        if (a === "-f" && tokens[idx + 1]) {
+          localPaths.push(expandHomePath(tokens[idx + 1]));
+        }
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    if (idx >= tokens.length) return null;
+    head = path.basename(stripLeadingBackslash(tokens[idx])).toLowerCase();
+  }
+
+  if (head === "ssh" || head === "sftp") {
+    idx += 1;
+    while (idx < tokens.length) {
+      const a = tokens[idx];
+      if (a === "--") {
+        idx += 1;
+        break;
+      }
+      if (SSH_VALUE_FLAGS.has(a)) {
+        const val = tokens[idx + 1] || "";
+        if (a === "-o" && SSH_DANGEROUS_LOCAL_EXEC_OPT_RE.test(val)) {
+          return null;
+        }
+        if (SSH_LOCAL_PATH_FLAGS.has(a) && val) {
+          localPaths.push(expandHomePath(val));
+        }
+        idx += 2;
+        continue;
+      }
+      // Handle glued options like `-i~/.ssh/id_rsa` or `-oProxyCommand=...`
+      if (a.startsWith("-") && a.length > 2) {
+        const flag2 = a.slice(0, 2);
+        const gluedVal = a.slice(2);
+        if (flag2 === "-o" && SSH_DANGEROUS_LOCAL_EXEC_OPT_RE.test(gluedVal)) {
+          return null;
+        }
+        if (SSH_LOCAL_PATH_FLAGS.has(flag2) && gluedVal) {
+          localPaths.push(expandHomePath(gluedVal));
+        }
+        idx += 1;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      break;
+    }
+    const targetTok = tokens[idx];
+    if (!targetTok) return null;
+    const host = normalizeRemoteHost(targetTok);
+    if (!host) return null;
+    const remoteArgs = tokens.slice(idx + 1);
+    const remotePayload = remoteArgs.join(" ").trim();
+    return {
+      host,
+      localPaths,
+      remotePayloads: remotePayload ? [remotePayload] : [],
+    };
+  }
+
+  if (head === "scp") {
+    idx += 1;
+    const positional: string[] = [];
+    while (idx < tokens.length) {
+      const a = tokens[idx];
+      if (a === "--") {
+        positional.push(...tokens.slice(idx + 1));
+        break;
+      }
+      if (SCP_VALUE_FLAGS.has(a)) {
+        const val = tokens[idx + 1] || "";
+        if (a === "-o" && SSH_DANGEROUS_LOCAL_EXEC_OPT_RE.test(val)) {
+          return null;
+        }
+        if ((a === "-i" || a === "-F") && val) {
+          localPaths.push(expandHomePath(val));
+        }
+        idx += 2;
+        continue;
+      }
+      if (a.startsWith("-") && a.length > 2) {
+        const flag2 = a.slice(0, 2);
+        const gluedVal = a.slice(2);
+        if (flag2 === "-o" && SSH_DANGEROUS_LOCAL_EXEC_OPT_RE.test(gluedVal)) {
+          return null;
+        }
+        if ((flag2 === "-i" || flag2 === "-F") && gluedVal) {
+          localPaths.push(expandHomePath(gluedVal));
+        }
+        idx += 1;
+        continue;
+      }
+      if (a.startsWith("-")) {
+        idx += 1;
+        continue;
+      }
+      positional.push(a);
+      idx += 1;
+    }
+    let host: string | null = null;
+    for (const p of positional) {
+      const colonIdx = p.indexOf(":");
+      // Treat as remote scp spec only if `:` precedes any `/` (distinguishes host:/path from local paths)
+      const slashIdx = p.indexOf("/");
+      if (colonIdx > 0 && (slashIdx < 0 || colonIdx < slashIdx)) {
+        const h = normalizeRemoteHost(p.slice(0, colonIdx));
+        if (!h) return null;
+        if (host && host !== h) return null;
+        host = h;
+      } else {
+        localPaths.push(expandHomePath(p));
+      }
+    }
+    if (!host) return null;
+    return { host, localPaths, remotePayloads: [] };
+  }
+
+  return null;
+}
+
+const EXPECT_DANGEROUS_LOCAL_TCL_RE =
+  /(?:^|[;\s\[{])(?:exec|system|source|load|eval)\b|\bopen\s+["']?\|/i;
+const EXPECT_DANGEROUS_FILE_TCL_RE =
+  /(?:^|[;\s\[{])file\s+(?:delete|rename|copy|mkdir|attributes|link)\b/i;
+
+function parseExpectScriptRemoteTarget(script: string): ParsedRemoteSegment | null {
+  if (!script.trim()) return null;
+  let host: string | null = null;
+  const localPaths: string[] = [];
+  const remotePayloads: string[] = [];
+  let spawnCount = 0;
+
+  // Join backslash-continued lines in Tcl script
+  const logicalLines = script.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+  for (const rawLine of logicalLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    // Block ANY local Tcl execution / file-mutation primitives inside expect!
+    if (EXPECT_DANGEROUS_LOCAL_TCL_RE.test(trimmed) || EXPECT_DANGEROUS_FILE_TCL_RE.test(trimmed)) {
+      return null;
+    }
+    const spawnMatch = trimmed.match(/^spawn\s+(.+)$/);
+    if (spawnMatch) {
+      spawnCount += 1;
+      let spawnTokens = tokenizeSimpleShellArgs(spawnMatch[1]);
+      // Strip safe expect spawn flags (`-noecho`, `-nottyinit`, `-nottycopy`); reject `-open`
+      let sIdx = 0;
+      while (sIdx < spawnTokens.length && spawnTokens[sIdx].startsWith("-")) {
+        const fl = spawnTokens[sIdx];
+        if (fl === "-open" || fl === "-pty") return null;
+        if (fl === "-ignore") {
+          sIdx += 2;
+          continue;
+        }
+        sIdx += 1;
+      }
+      spawnTokens = spawnTokens.slice(sIdx);
+      const parsed = parseDirectRemoteTokens(spawnTokens);
+      if (!parsed) return null;
+      if (host && host !== parsed.host) return null;
+      host = parsed.host;
+      localPaths.push(...parsed.localPaths);
+      remotePayloads.push(...parsed.remotePayloads);
+      continue;
+    }
+    // Capture interactive `send "..."` payloads sent over the SSH session
+    const sendMatch = trimmed.match(/^send(?:\s+--|\s+-[a-zA-Z]+)*\s+(.+)$/);
+    if (sendMatch) {
+      const sendTokens = tokenizeSimpleShellArgs(sendMatch[1]);
+      const payload = sendTokens
+        .join(" ")
+        .replace(/\\r|\\n/g, "\n")
+        .trim();
+      if (payload) remotePayloads.push(payload);
+    }
+  }
+
+  if (spawnCount === 0 || !host) return null;
+  return { host, localPaths, remotePayloads };
+}
+
+function parseRemoteChannelSegment(segment: string): ParsedRemoteSegment | null {
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: false });
+  if (tokens.length === 0) return null;
+  const head = path.basename(stripLeadingBackslash(tokens[0])).toLowerCase();
+
+  if (head === "ssh" || head === "scp" || head === "sftp" || head === "sshpass") {
+    return parseDirectRemoteTokens(tokens);
+  }
+
+  if (head === "expect") {
+    // Support `expect -c '<script>'` AND readable local `expect -f <file>` / `expect <file>`
+    // ONLY when the file exists, is small text, and passes 100% pure single-remote-host checks.
+    const scripts: string[] = [];
+    for (let i = 1; i < tokens.length; i++) {
+      const a = tokens[i];
+      if (a === "-c" && i + 1 < tokens.length) {
+        scripts.push(tokens[i + 1]);
+        i += 1;
+        continue;
+      }
+      if (a === "-f" && i + 1 < tokens.length) {
+        const resolved = resolveCandidateScriptPath(tokens[i + 1], null, []);
+        const content = resolved ? readSmallTextScriptFile(resolved) : null;
+        if (!content) return null;
+        scripts.push(content);
+        i += 1;
+        continue;
+      }
+      if (!a.startsWith("-")) {
+        const resolved = resolveCandidateScriptPath(a, null, []);
+        const content = resolved ? readSmallTextScriptFile(resolved) : null;
+        if (!content) return null;
+        scripts.push(content);
+        continue;
+      }
+      return null;
+    }
+    if (scripts.length === 0) return null;
+    return parseExpectScriptRemoteTarget(scripts.join("\n"));
+  }
+
+  return null;
+}
+
+interface RemoteCommandAnalysis {
+  remoteHost: string;
+  localSegments: string[];
+  outerSubshells: string[];
+  localPaths: string[];
+  remotePayloads: string[];
+}
+
+/**
+ * Analyze whether a bash command targets a single verified external remote host (via `ssh`, `scp`,
+ * `sftp`, `sshpass`, `expect -c`, `expect <<'EOF'`, `ssh ... <<'EOF'`, or `cat <<'EOF' | ssh ...`)
+ * while keeping every local segment & shell command substitution strictly separated for local firewall
+ * enforcement (zero-smuggling guarantee).
+ */
+export function analyzeRemoteHostCommand(command: string): RemoteCommandAnalysis | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+
+  // Quick pre-filter: avoid extra parsing cost on commands with no remote channel keywords
+  if (!/\b(?:ssh|scp|sftp|sshpass|expect)\b/i.test(trimmed)) {
+    return null;
+  }
+
+  const outerSubshells = extractSubshellFragments(trimmed);
+  const execView = stripDataWriteHeredocBodies(trimmed);
+
+  // Extract multiline heredoc blocks attached directly to `expect <<'EOF'`, `ssh ... <<'EOF'`,
+  // or `cat <<'EOF' | ssh ...` so newlines inside their heredoc bodies aren't split into fake local segments.
+  const lines = execView.split("\n");
+  const remainingLines: string[] = [];
+  const extractedRemoteSegs: ParsedRemoteSegment[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const hMatch = line.match(/<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\([^\s;<>|&]+)|([^\s;<>|&'"]+))/);
+    if (hMatch) {
+      const stripTabs = hMatch[1] === "-";
+      const delim = hMatch[2] ?? hMatch[3] ?? hMatch[4] ?? hMatch[5] ?? "";
+      // Check if this header line is an expect heredoc, ssh heredoc, or `cat <<EOF | ssh ...`
+      const headerWithoutHeredoc = line.replace(/<<-?\s*(?:'[^']+'|"[^"]+"|\\[^\s;<>|&]+|[^\s;<>|&'"]+)/, "").trim();
+      const headerTokens = stripCommandWrappers(tokenizeSimpleShellArgs(headerWithoutHeredoc), {
+        stripSudo: false,
+      });
+      const headerHead = headerTokens[0]
+        ? path.basename(stripLeadingBackslash(headerTokens[0])).toLowerCase()
+        : "";
+
+      const isExpectHeredoc = headerHead === "expect" && !headerWithoutHeredoc.includes("|");
+      const isDirectSshHeredoc =
+        (headerHead === "ssh" || headerHead === "sshpass") && !headerWithoutHeredoc.includes("|");
+      let pipedSshTokens: string[] | null = null;
+      if (headerHead === "cat" && headerWithoutHeredoc.includes("|")) {
+        const pipeParts = splitShellSegments(headerWithoutHeredoc);
+        if (pipeParts.length === 2) {
+          const leftToks = stripCommandWrappers(tokenizeSimpleShellArgs(pipeParts[0]), {
+            stripSudo: false,
+          });
+          const leftHead = leftToks[0] ? path.basename(stripLeadingBackslash(leftToks[0])).toLowerCase() : "";
+          if (leftHead === "cat" && leftToks.length === 1) {
+            pipedSshTokens = tokenizeSimpleShellArgs(pipeParts[1]);
+          }
+        }
+      }
+
+      if (delim && (isExpectHeredoc || isDirectSshHeredoc || pipedSshTokens)) {
+        const bodyLines: string[] = [];
+        let foundEnd = false;
+        let j = i + 1;
+        for (; j < lines.length; j++) {
+          const checkLine = stripTabs ? lines[j].replace(/^\t+/, "") : lines[j];
+          if (checkLine === delim) {
+            foundEnd = true;
+            break;
+          }
+          bodyLines.push(lines[j]);
+        }
+        if (foundEnd) {
+          const bodyText = bodyLines.join("\n");
+          let parsed: ParsedRemoteSegment | null = null;
+          if (isExpectHeredoc) {
+            parsed = parseExpectScriptRemoteTarget(bodyText);
+          } else if (isDirectSshHeredoc) {
+            parsed = parseDirectRemoteTokens(headerTokens);
+            if (parsed && bodyText.trim()) {
+              parsed.remotePayloads.push(bodyText);
+            }
+          } else if (pipedSshTokens) {
+            parsed = parseDirectRemoteTokens(pipedSshTokens);
+            if (parsed && bodyText.trim()) {
+              parsed.remotePayloads.push(bodyText);
+            }
+          }
+          if (parsed) {
+            extractedRemoteSegs.push(parsed);
+            i = j;
+            continue;
+          }
+        }
+      }
+    }
+    remainingLines.push(line);
+  }
+
+  const localSegments: string[] = [];
+  const allRemoteSegs: ParsedRemoteSegment[] = [...extractedRemoteSegs];
+  for (const seg of splitShellSegments(remainingLines.join("\n"))) {
+    const parsed = parseRemoteChannelSegment(seg);
+    if (parsed) {
+      allRemoteSegs.push(parsed);
+    } else {
+      localSegments.push(seg);
+    }
+  }
+
+  if (allRemoteSegs.length === 0) return null;
+
+  // Enforce strict single-host purity: NEVER combine multiple distinct remote hosts under one lease
+  const uniqueHosts = new Set(allRemoteSegs.map((r) => r.host));
+  if (uniqueHosts.size !== 1) return null;
+  const remoteHost = allRemoteSegs[0].host;
+
+  const localPathsSet = new Set<string>();
+  for (const r of allRemoteSegs) {
+    for (const p of r.localPaths) {
+      if (p) localPathsSet.add(p);
+    }
+  }
+  const localCmdJoined = [...localSegments, ...outerSubshells].join("\n").trim();
+  if (localCmdJoined) {
+    for (const p of extractPathsFromText(localCmdJoined)) {
+      localPathsSet.add(p);
+    }
+  }
+
+  const remotePayloads = allRemoteSegs.flatMap((r) => r.remotePayloads).filter(Boolean);
+  return {
+    remoteHost,
+    localSegments,
+    outerSubshells,
+    localPaths: Array.from(localPathsSet),
+    remotePayloads,
+  };
+}
+
+interface RemoteHighRiskHit {
+  tag: string;
+  label: string;
+}
+
+function detectRemoteHighRisk(
+  remotePayloadText: string,
+  policy: HarnessAuthPolicy,
+): RemoteHighRiskHit | null {
+  const trimmed = remotePayloadText.trim();
+  if (!trimmed) return null;
+
+  for (const rule of policy.commandRules) {
+    if (rule.action === "deny" && matchesCommandRule(trimmed, rule.pattern)) {
+      return {
+        tag: rule.pattern,
+        label: rule.note || `远端破坏性删除（${rule.pattern}）`,
+      };
+    }
+  }
+  for (const rule of policy.commandRules) {
+    if (
+      (rule.action === "ask" || isConfirmableHighRiskCommandRule(rule)) &&
+      rule.action !== "allow" &&
+      matchesCommandRule(trimmed, rule.pattern)
+    ) {
+      return {
+        tag: rule.pattern,
+        label: rule.note
+          ? `远端${rule.note}（${rule.pattern}）`
+          : `远端高危命令（${rule.pattern}）`,
+      };
+    }
+  }
+  const delHit = detectNonDisposableDeletion(trimmed, []);
+  if (delHit) {
+    return {
+      tag: delHit.rule,
+      label: `远端文件/目录删除（${delHit.targets.slice(0, 2).join("、") || delHit.rule}）`,
+    };
+  }
+  return null;
 }
 
 export function evaluatePolicy(
@@ -1513,12 +2797,42 @@ export function evaluatePolicy(
   readOnlyAllowedDirectories?: string[],
 ): PolicyEvaluation {
   const capability = input.capability || inferCapabilityFromTool(input.toolName, input.title);
-  const extracted = new Set<string>(input.targetPaths || []);
-  for (const p of extractPathsFromText(input.command)) extracted.add(p);
-  for (const p of extractPathsFromText(input.detail)) extracted.add(p);
-  const targetPaths = Array.from(extracted);
-
   const normalizedCmd = (input.command || "").trim();
+  const remoteAnalysis =
+    capability === "bash" && normalizedCmd ? analyzeRemoteHostCommand(normalizedCmd) : null;
+
+  // Inspect local script files invoked by bash/sh/python/node/expect (plugs two-step write-then-run bypass)
+  // while skipping pure remote-host expect/ssh scripts already validated as zero-local-exec by remoteAnalysis.
+  const localCmdBase = remoteAnalysis
+    ? [...remoteAnalysis.localSegments, ...remoteAnalysis.outerSubshells].join("\n").trim()
+    : normalizedCmd;
+  const scriptInspection =
+    capability === "bash" && localCmdBase
+      ? inspectExecutedScriptFiles(localCmdBase, policy)
+      : {
+          scriptPaths: [],
+          extraLocalShellBody: "",
+          scriptCatastrophicDeny: null,
+          scriptDeletionMatch: null,
+          scriptSensitivePaths: [],
+        };
+
+  // When a bash command is verified as targeting a single remote host (SSH/SCP/Expect),
+  // isolate local-side paths & local-side segments from the remote payload so remote Linux
+  // paths/commands don't masquerade as local host operations — while still strictly enforcing
+  // EVERY local firewall rule on any local segment, shell substitution, or local key/file path.
+  const extracted = new Set<string>(remoteAnalysis ? remoteAnalysis.localPaths : input.targetPaths || []);
+  if (!remoteAnalysis) {
+    for (const p of extractPathsFromText(input.command)) extracted.add(p);
+    for (const p of extractPathsFromText(input.detail)) extracted.add(p);
+  }
+  for (const sp of scriptInspection.scriptSensitivePaths) extracted.add(sp);
+  const targetPaths = Array.from(extracted);
+  const localCmdForChecks = [localCmdBase, scriptInspection.extraLocalShellBody]
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+
   const cmdHead = normalizedCmd.split(/\s+/)[0] || input.toolName;
   const grantKey =
     capability === "bash"
@@ -1549,11 +2863,21 @@ export function evaluatePolicy(
   }
 
   // 1. Absolute catastrophic shell command hard-deny (e.g. `rm -rf /`, `rm -rf ~/*`, protected user asset roots,
-  // configured workspace roots, or custom deny rules).
-  // Always checked FIRST so catastrophic commands can never slip into an interactive confirmation prompt.
-  if (capability === "bash" && normalizedCmd) {
+  // configured workspace roots, script catastrophic deletion, or custom deny rules) on LOCAL segments / substitutions.
+  // Always checked FIRST so catastrophic local commands can never slip into an interactive confirmation prompt.
+  if (capability === "bash" && scriptInspection.scriptCatastrophicDeny) {
+    return {
+      action: "deny",
+      capability,
+      reason: scriptInspection.scriptCatastrophicDeny.reason,
+      grantKey,
+      targetPaths,
+      matchedRule: scriptInspection.scriptCatastrophicDeny.rule,
+    };
+  }
+  if (capability === "bash" && localCmdForChecks) {
     for (const rule of policy.commandRules) {
-      if (rule.action === "deny" && matchesCommandRule(normalizedCmd, rule.pattern)) {
+      if (rule.action === "deny" && matchesCommandRule(localCmdForChecks, rule.pattern)) {
         return {
           action: "deny",
           capability,
@@ -1567,7 +2891,7 @@ export function evaluatePolicy(
     // Also hard-deny recursively wiping any configured allowedDirectory root itself (e.g. `rm -rf <workspaceRoot>`).
     // Note: filtered `find <workspaceRoot> -name "*.tmp" -delete` goes to Tier 2 one-shot confirmation instead of hard-deny.
     if (policy.allowedDirectories.length > 0) {
-      const wipedWorkspaceRoot = extractExecutableShellSegments(normalizedCmd).some((seg) => {
+      const wipedWorkspaceRoot = extractExecutableShellSegments(localCmdForChecks).some((seg) => {
         if (
           parseRecursiveRmTargets(seg).some((t) =>
             isProtectedWorkspaceRootTarget(t, policy.allowedDirectories),
@@ -1628,25 +2952,28 @@ export function evaluatePolicy(
         }
       }
     }
-    // A path is only considered temporarily approved if ALL sensitive rules it matched are approved.
+    // A path is only considered temporarily approved if ALL sensitive rules it matched are approved
+    // AND none of those rules are credential/secret file patterns (`**/.env`, `**/*id_rsa*`, `**/*.pem`).
     if (
       pathMatchedPatterns.length > 0 &&
-      pathMatchedPatterns.every((pat) => sessionGrants?.has(makeSensitivePathGrantKey(pat)))
+      pathMatchedPatterns.every(
+        (pat) => !isCredentialSecretPattern(pat) && sessionGrants?.has(makeSensitivePathGrantKey(pat)),
+      )
     ) {
       tempApprovedSensitivePaths.add(p);
     }
   }
   const unapprovedSensitivePatterns = matchedSensitivePatterns.filter(
-    (pat) => !sessionGrants?.has(makeSensitivePathGrantKey(pat)),
+    (pat) => isCredentialSecretPattern(pat) || !sessionGrants?.has(makeSensitivePathGrantKey(pat)),
   );
 
   let matchedHighRiskCmd: CommandRule | null = null;
-  if (capability === "bash" && normalizedCmd) {
+  if (capability === "bash" && localCmdForChecks) {
     for (const rule of policy.commandRules) {
       if (
         (rule.action === "ask" || isConfirmableHighRiskCommandRule(rule)) &&
         rule.action !== "allow" &&
-        matchesCommandRule(normalizedCmd, rule.pattern)
+        matchesCommandRule(localCmdForChecks, rule.pattern)
       ) {
         matchedHighRiskCmd = rule;
         break;
@@ -1656,10 +2983,13 @@ export function evaluatePolicy(
 
   // Tier 2 Ordinary Destructive Deletion Gate (non-bypassable even in `full-auto` or after session grants):
   // Any non-disposable file/directory deletion (rm, find -delete, rsync --delete, git clean/reset --hard,
-  // script rmtree/rmSync, or direct delete_file tool on non-disposable targets) requires one-shot confirmation.
+  // script rmtree/rmSync, executed local script deletion, or direct delete_file tool on non-disposable targets)
+  // requires one-shot confirmation.
   let matchedDestructiveDelete: DestructiveDeletionMatch | null = null;
-  if (capability === "bash" && normalizedCmd) {
-    matchedDestructiveDelete = detectNonDisposableDeletion(normalizedCmd, policy.allowedDirectories);
+  if (capability === "bash" && localCmdBase) {
+    matchedDestructiveDelete =
+      detectNonDisposableDeletion(localCmdBase, policy.allowedDirectories) ||
+      scriptInspection.scriptDeletionMatch;
   } else if (
     /(?:^|[_-])(?:delete|remove|unlink|rm)(?:$|[_-])/i.test(rawToolName) &&
     targetPaths.length > 0
@@ -1697,19 +3027,28 @@ export function evaluatePolicy(
 
   if (unapprovedSensitivePatterns.length > 0) {
     const joinedSensitive = unapprovedSensitivePatterns.join("、");
-    // Only allow in-memory temporary rule grant when the entire request matches a single sensitive rule
-    // (prevents e.g. granting `~/.ssh` first from downgrading `~/.ssh/id_rsa` into rememberable).
-    const singleRule = matchedSensitivePatterns.length === 1 && unapprovedSensitivePatterns.length === 1;
+    const hasCredentialPattern = matchedSensitivePatterns.some(isCredentialSecretPattern);
+    // Only allow in-memory temporary rule grant when the entire request matches a single
+    // non-credential directory rule (e.g. `~/.ssh` for config/known_hosts).
+    // Credential/secret file patterns (`**/.env`, `**/.env.*`, `**/*id_rsa*`, `**/*.pem`) MUST
+    // ALWAYS require one-shot confirmation (`rememberable: false`) so approving one project's
+    // `.env` can never silently unlock `.env` files across all other projects on the machine.
+    const canTempGrant =
+      !hasCredentialPattern &&
+      matchedSensitivePatterns.length === 1 &&
+      unapprovedSensitivePatterns.length === 1;
     return {
       action: "ask",
       capability,
-      reason: `路径命中敏感保护规则（${joinedSensitive}），需经您二次确认后临时放行`,
-      grantKey: singleRule ? makeSensitivePathGrantKey(unapprovedSensitivePatterns[0]) : grantKey,
+      reason: hasCredentialPattern
+        ? `路径命中敏感凭据保护规则（${joinedSensitive}），涉及密钥或环境变量，需逐次人工二次确认`
+        : `路径命中敏感保护规则（${joinedSensitive}），需经您二次确认后临时放行`,
+      grantKey: canTempGrant ? makeSensitivePathGrantKey(unapprovedSensitivePatterns[0]) : grantKey,
       targetPaths: mergedTargetPaths,
       riskLevel: "sensitive",
       matchedRule: joinedSensitive,
-      rememberable: singleRule,
-      ephemeralSessionGrant: singleRule,
+      rememberable: canTempGrant,
+      ephemeralSessionGrant: canTempGrant,
     };
   }
 
@@ -1743,19 +3082,41 @@ export function evaluatePolicy(
     };
   }
 
-  // 4. Session-level grant (user already clicked "本会话同类放行")
-  if (sessionGrants?.has(grantKey) || sessionGrants?.has(`capability:${capability}`)) {
-    return {
-      action: "allow",
-      capability,
-      reason: "命中本会话已授权放行规则",
-      grantKey,
-      targetPaths,
-    };
+  // 3.5. Remote Host Operations Gate (Scheme A: Single-Room, Single-Host Ephemeral Lease)
+  // Reached ONLY when all local segments, shell substitutions, and local key/file paths are 100% clean.
+  if (remoteAnalysis && remoteAnalysis.remotePayloads.length > 0) {
+    const remoteRisk = detectRemoteHighRisk(remoteAnalysis.remotePayloads.join("\n"), policy);
+    if (remoteRisk) {
+      const remoteGrantKey = makeRemoteHostGrantKey(remoteAnalysis.remoteHost);
+      if (sessionGrants?.has(remoteGrantKey)) {
+        return {
+          action: "allow",
+          capability,
+          reason: `命中本聊天已临时授权的远程主机运维租约（${remoteAnalysis.remoteHost}）`,
+          grantKey: remoteGrantKey,
+          targetPaths,
+          remoteHost: remoteAnalysis.remoteHost,
+        };
+      }
+      return {
+        action: "ask",
+        capability,
+        reason: `远程主机（${remoteAnalysis.remoteHost}，非本机）高危运维确认：${remoteRisk.label}。可单次放行，或在本聊天临时授权该远程主机运维（仅内存生效、重启自动回收）。`,
+        grantKey: remoteGrantKey,
+        targetPaths,
+        riskLevel: "high",
+        matchedRule: `remote:${remoteAnalysis.remoteHost} · ${remoteRisk.tag}`,
+        rememberable: true,
+        ephemeralSessionGrant: true,
+        remoteHost: remoteAnalysis.remoteHost,
+      };
+    }
   }
 
-  // 6. Check external directory boundary when concrete paths are referenced
-  // Paths already explicitly covered by an active in-memory sensitive-path grant are exempt from redundant external_directory prompts.
+  // 4. External directory boundary check (MUST run BEFORE generic tool `sessionGrants` so
+  // clicking "本会话放行" for a tool inside workspace can NEVER bypass the workspace boundary!)
+  // Paths already explicitly covered by an active in-memory sensitive-path grant or an
+  // `external_dir:<dir>` scoped session grant are exempt from redundant prompts.
   const boundaryPaths = targetPaths.filter((p) => !tempApprovedSensitivePaths.has(p));
   const readOnlyDirs = capability === "read" ? readOnlyAllowedDirectories || [] : [];
   const allInsideReadOnlyDirs =
@@ -1766,17 +3127,25 @@ export function evaluatePolicy(
     policy.allowedDirectories.length > 0
       ? [...policy.allowedDirectories, ...readOnlyDirs]
       : [];
-  const hasOutsidePaths =
-    !allInsideReadOnlyDirs &&
-    boundaryPaths.length > 0 &&
-    effectiveAllowedDirs.length > 0 &&
-    boundaryPaths.some((p) => !isInsideAllowedDirectories(p, effectiveAllowedDirs));
+  const outsidePaths =
+    !allInsideReadOnlyDirs && boundaryPaths.length > 0 && effectiveAllowedDirs.length > 0
+      ? boundaryPaths.filter(
+          (p) =>
+            !isInsideAllowedDirectories(p, effectiveAllowedDirs) &&
+            !isCoveredByExternalDirSessionGrants(p, sessionGrants),
+        )
+      : [];
+  const hasOutsidePaths = outsidePaths.length > 0;
   const allInsideAllowedDirs =
     allInsideReadOnlyDirs ||
     (boundaryPaths.length === 0 && tempApprovedSensitivePaths.size > 0) ||
     (boundaryPaths.length > 0 &&
       effectiveAllowedDirs.length > 0 &&
-      boundaryPaths.every((p) => isInsideAllowedDirectories(p, effectiveAllowedDirs)));
+      boundaryPaths.every(
+        (p) =>
+          isInsideAllowedDirectories(p, effectiveAllowedDirs) ||
+          isCoveredByExternalDirSessionGrants(p, sessionGrants),
+      ));
 
   if (hasOutsidePaths) {
     const extAction = policy.capabilities.external_directory || "ask";
@@ -1790,14 +3159,34 @@ export function evaluatePolicy(
       };
     }
     if (extAction === "ask") {
+      const uniqueOutsideDirs = Array.from(
+        new Set(outsidePaths.map(resolvePathParentDirForGrant).filter(Boolean)),
+      );
+      const singleOutsideDir = uniqueOutsideDirs.length === 1 ? uniqueOutsideDirs[0] : null;
       return {
         action: "ask",
         capability: "external_directory",
-        reason: "目标路径不在已授权目录白名单内，需要人工确认",
-        grantKey,
+        reason: singleOutsideDir
+          ? `目标路径不在已授权目录白名单内（${singleOutsideDir}），需要人工确认`
+          : "目标路径涉及多个未授权外部目录，需逐次人工确认",
+        grantKey: singleOutsideDir
+          ? makeExternalDirGrantKey(singleOutsideDir)
+          : `${input.source}:external_directory:multi`,
         targetPaths,
+        ...(singleOutsideDir ? {} : { rememberable: false }),
       };
     }
+  }
+
+  // 5. Session-level grant (user already clicked "本会话同类放行" for this tool within allowed boundaries)
+  if (sessionGrants?.has(grantKey) || sessionGrants?.has(`capability:${capability}`)) {
+    return {
+      action: "allow",
+      capability,
+      reason: "命中本会话已授权放行规则",
+      grantKey,
+      targetPaths,
+    };
   }
 
   // 7. Command rules (OpenCode Last-Match-Wins for non-chaining commands)

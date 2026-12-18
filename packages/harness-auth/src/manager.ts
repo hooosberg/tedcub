@@ -16,6 +16,8 @@ import type {
   PendingApprovalRequest,
   PermissionCheckInput,
   PermissionProfilePreset,
+  SecondarySecurityReviewerFn,
+  SecuritySecondaryReview,
   ToolCapability,
 } from "./types.js";
 
@@ -66,6 +68,10 @@ export interface HarnessAuthManagerOptions {
   resolveRoomAuth?: RoomAuthResolver;
   /** Optional persistence hook when user clicks allow_session / allow_always inside a specific room. */
   onRoomAuthGrant?: RoomAuthGrantHandler;
+  /** Optional read-only secondary security reviewer invoked ONLY when `action === "ask"`. Advisory only. */
+  secondaryReviewer?: SecondarySecurityReviewerFn;
+  /** Hard timeout cap (ms) for secondary security review before falling back without blocking approval. Default 6500ms. */
+  secondaryReviewTimeoutMs?: number;
 }
 
 /**
@@ -85,6 +91,8 @@ export class HarnessAuthManager {
   private readonly listeners = new Set<AuthEventListener>();
   private resolveRoomAuth?: RoomAuthResolver;
   private onRoomAuthGrant?: RoomAuthGrantHandler;
+  private secondaryReviewer?: SecondarySecurityReviewerFn;
+  private secondaryReviewTimeoutMs: number;
 
   constructor(opts: HarnessAuthManagerOptions) {
     this.policyFilePath = path.join(opts.dataDir, "permissions.json");
@@ -94,6 +102,8 @@ export class HarnessAuthManager {
     );
     this.resolveRoomAuth = opts.resolveRoomAuth;
     this.onRoomAuthGrant = opts.onRoomAuthGrant;
+    this.secondaryReviewer = opts.secondaryReviewer;
+    this.secondaryReviewTimeoutMs = opts.secondaryReviewTimeoutMs ?? 6_500;
     this.policy = this.loadOrInitPolicy(opts.defaultAllowedDirectories || []);
   }
 
@@ -103,6 +113,16 @@ export class HarnessAuthManager {
   }): void {
     this.resolveRoomAuth = hooks.resolveRoomAuth;
     this.onRoomAuthGrant = hooks.onRoomAuthGrant;
+  }
+
+  setSecondaryReviewer(
+    reviewer?: SecondarySecurityReviewerFn,
+    options?: { timeoutMs?: number },
+  ): void {
+    this.secondaryReviewer = reviewer;
+    if (typeof options?.timeoutMs === "number" && options.timeoutMs > 0) {
+      this.secondaryReviewTimeoutMs = options.timeoutMs;
+    }
   }
 
   private loadOrInitPolicy(defaultAllowedDirs: string[]): HarnessAuthPolicy {
@@ -257,6 +277,23 @@ export class HarnessAuthManager {
     } else {
       this.sessionGrants.clear();
     }
+  }
+
+  /** Lists live in-memory session grants (including ephemeral remote_host:* and sensitive_path:* leases) for a room. */
+  listSessionGrants(roomId: string): string[] {
+    const set = this.sessionGrants.get(roomId);
+    return set ? Array.from(set) : [];
+  }
+
+  /** Revokes a single in-memory session grant (e.g. remote_host:192.168.50.34) for a room immediately. */
+  revokeSessionGrant(roomId: string, grantKey: string): boolean {
+    const set = this.sessionGrants.get(roomId);
+    if (!set) return false;
+    const removed = set.delete(grantKey);
+    if (set.size === 0) {
+      this.sessionGrants.delete(roomId);
+    }
+    return removed;
   }
 
   listPending(roomId?: string): PendingApprovalRequest[] {
@@ -495,7 +532,11 @@ export class HarnessAuthManager {
     input: PermissionCheckInput,
     options?: {
       signal?: AbortSignal;
+      onReviewing?: (draftRequest: PendingApprovalRequest) => void;
       onPending?: (request: PendingApprovalRequest) => void;
+      secondaryReviewer?: SecondarySecurityReviewerFn;
+      reviewTimeoutMs?: number;
+      skipSecondaryReview?: boolean;
     },
   ): Promise<AuthorizationResult> {
     const roomKey = input.roomId || "__global__";
@@ -536,7 +577,9 @@ export class HarnessAuthManager {
       return res;
     }
 
-    // Action === "ask": pause and request interactive user approval
+    // Action === "ask": optionally run read-only secondary security review BEFORE presenting the approval card.
+    // SECURITY INVARIANT: Secondary review is strictly advisory (fills `request.secondaryReview` only)
+    // and can NEVER convert `ask` into `allow` or bypass human confirmation.
     const requestId = `perm_${crypto.randomBytes(5).toString("hex")}`;
     const request: PendingApprovalRequest = {
       requestId,
@@ -556,7 +599,53 @@ export class HarnessAuthManager {
       ...(evaluated.ephemeralSessionGrant
         ? { ephemeralSessionGrant: evaluated.ephemeralSessionGrant }
         : {}),
+      ...(evaluated.remoteHost ? { remoteHost: evaluated.remoteHost } : {}),
     };
+
+    const activeReviewer = options?.skipSecondaryReview
+      ? undefined
+      : (options?.secondaryReviewer ?? this.secondaryReviewer);
+    if (activeReviewer && !options?.signal?.aborted) {
+      options?.onReviewing?.(request);
+      const timeoutMs = Math.max(500, options?.reviewTimeoutMs ?? this.secondaryReviewTimeoutMs);
+      const reviewCtrl = new AbortController();
+      const onParentAbort = () => reviewCtrl.abort();
+      options?.signal?.addEventListener("abort", onParentAbort, { once: true });
+      let reviewTimer: NodeJS.Timeout | undefined;
+      try {
+        const review = await Promise.race<SecuritySecondaryReview | null>([
+          activeReviewer({
+            request,
+            userIntent: input.userIntent,
+            signal: reviewCtrl.signal,
+          }).catch(() => null),
+          new Promise<null>((resolve) => {
+            reviewTimer = setTimeout(() => {
+              reviewCtrl.abort();
+              resolve(null);
+            }, timeoutMs);
+            reviewTimer.unref();
+          }),
+        ]);
+        if (review && typeof review === "object" && typeof review.plainSummary === "string") {
+          request.secondaryReview = review;
+        }
+      } finally {
+        if (reviewTimer) clearTimeout(reviewTimer);
+        options?.signal?.removeEventListener("abort", onParentAbort);
+      }
+      if (options?.signal?.aborted) {
+        const abortedRes: AuthorizationResult = {
+          allowed: false,
+          decision: "deny_aborted",
+          reason: "对话已中止，取消授权请求",
+          capability: evaluated.capability,
+          requestId,
+        };
+        this.recordAudit(input, abortedRes);
+        return abortedRes;
+      }
+    }
 
     const userOutcome = await this.awaitUserDecision(
       request,
@@ -569,9 +658,11 @@ export class HarnessAuthManager {
     if (userOutcome === "allow_once" || userOutcome === "allow_session" || userOutcome === "allow_always") {
       const reasonMap: Record<ApprovalDecision, string> = {
         allow_once: "用户已批准本次执行",
-        allow_session: request.ephemeralSessionGrant
-          ? `用户已批准本聊天临时放行敏感规则（${request.matchedRule || "受保护路径"}，仅内存生效、重启自动回收）`
-          : "用户已批准本会话同类操作放行",
+        allow_session: request.remoteHost
+          ? `用户已批准本聊天临时授权远程主机 ${request.remoteHost} 高危运维（仅内存生效、重启自动回收）`
+          : request.ephemeralSessionGrant
+            ? `用户已批准本聊天临时放行敏感规则（${request.matchedRule || "受保护路径"}，仅内存生效、重启自动回收）`
+            : "用户已批准本会话同类操作放行",
         allow_always: "用户已设为持久放行策略",
         deny: "用户拒绝了本次操作",
       };

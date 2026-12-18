@@ -88,13 +88,15 @@ export function resolveEffectiveRoomAuth(
   const explicitDirs = Array.isArray(rawState?.allowedDirectories)
     ? rawState.allowedDirectories
     : [];
-  // Ephemeral sensitive-path grants are strictly in-memory; strip any tampered persisted entries.
+  // Ephemeral sensitive-path & remote-host grants are strictly in-memory; strip any tampered persisted entries.
   const sessionGrants = Array.isArray(rawState?.sessionGrants)
     ? Array.from(
         new Set(
-          rawState.sessionGrants.filter(
-            (g) => Boolean(g) && !g.trim().toLowerCase().startsWith("sensitive_path:"),
-          ),
+          rawState.sessionGrants.filter((g) => {
+            if (!g) return false;
+            const low = g.trim().toLowerCase();
+            return !low.startsWith("sensitive_path:") && !low.startsWith("remote_host:");
+          }),
         ),
       )
     : [];
@@ -196,8 +198,9 @@ export function persistRoomAuthGrant(
   };
 
   if (params.decision === "allow_session") {
-    // Ephemeral sensitive-path grants must NEVER be persisted into room SQLite state.
-    if (params.grantKey.trim().toLowerCase().startsWith("sensitive_path:")) {
+    // Ephemeral sensitive-path & remote-host leases must NEVER be persisted into room SQLite state.
+    const lowKey = params.grantKey.trim().toLowerCase();
+    if (lowKey.startsWith("sensitive_path:") || lowKey.startsWith("remote_host:")) {
       return room;
     }
     const grants = new Set(next.sessionGrants || []);
@@ -252,7 +255,17 @@ export function updateRoomAuthState(
       },
     });
     const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
-    return { room: updated, snapshot };
+    const liveGrants = authManager.listSessionGrants(updated.id);
+    return {
+      room: updated,
+      snapshot:
+        liveGrants.length > 0
+          ? {
+              ...snapshot,
+              sessionGrants: Array.from(new Set([...snapshot.sessionGrants, ...liveGrants])),
+            }
+          : snapshot,
+    };
   }
 
   const parentGroup = room.parentGroupId ? kernel.getRoom(room.parentGroupId) : null;
@@ -302,6 +315,7 @@ export function updateRoomAuthState(
     : [...(base?.sessionGrants || [])];
   if (patch.removeSessionGrant) {
     nextGrants = nextGrants.filter((g) => g !== patch.removeSessionGrant);
+    authManager.revokeSessionGrant(roomId, patch.removeSessionGrant);
   }
   if (patch.clearSessionGrants) {
     authManager.clearSessionGrants(roomId);
@@ -321,5 +335,15 @@ export function updateRoomAuthState(
 
   const updated = kernel.updateRoom(roomId, { authState: nextState });
   const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
-  return { room: updated, snapshot };
+  const liveGrants = authManager.listSessionGrants(updated.id);
+  return {
+    room: updated,
+    snapshot:
+      liveGrants.length > 0
+        ? {
+            ...snapshot,
+            sessionGrants: Array.from(new Set([...snapshot.sessionGrants, ...liveGrants])),
+          }
+        : snapshot,
+  };
 }

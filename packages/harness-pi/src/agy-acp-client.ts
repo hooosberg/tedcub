@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ExecutionStep, InteractivePromptPayload } from "@chat-sop/sop-kernel";
+import { stripDataWriteHeredocBodies } from "@chat-sop/harness-auth";
 import {
   formatToolTitle,
   isBenignToolProbeMiss,
@@ -138,8 +139,11 @@ export function extractRawPathsFromToolInput(
   }
   // Extract quoted paths (supporting spaces & CJK folder names like "/workspace/sop 规范/check.py")
   // as well as unquoted absolute/relative script paths in shell commands.
+  // Strip pure data-writing heredoc bodies (`cat <<'EOF' > /tmp/script.sh`) so remote/static
+  // script contents never pollute local targetPaths or hot-context asset harvesting.
   if (command) {
-    for (const qm of command.matchAll(/["']([^"'\r\n]{2,320})["']/g)) {
+    const scanCommand = stripDataWriteHeredocBodies(command);
+    for (const qm of scanCommand.matchAll(/["']([^"'\r\n]{2,320})["']/g)) {
       const inner = qm[1]?.trim() || "";
       if (
         inner.startsWith("/") ||
@@ -150,7 +154,7 @@ export function extractRawPathsFromToolInput(
         if (resolved) out.add(resolved);
       }
     }
-    const strippedQuotes = command.replace(/["'][^"'\r\n]*["']/g, " ");
+    const strippedQuotes = scanCommand.replace(/["'][^"'\r\n]*["']/g, " ");
     for (const tok of strippedQuotes.split(/\s+/)) {
       const cleanTok = tok.replace(/^[\s"'=(]+/, "").replace(/[),;:]+$/, "");
       if (!cleanTok) continue;
@@ -452,6 +456,36 @@ function extractToolPreviewText(value: unknown, depth = 0): string | undefined {
     }
   }
   return undefined;
+}
+
+export function hasSubstantiveToolOutput(update: Record<string, any>): boolean {
+  const candidates = [update.rawOutput, update.output, update.content, update.result];
+  for (const c of candidates) {
+    if (c === undefined || c === null) continue;
+    if (typeof c === "string") {
+      if (c.trim().length > 0) return true;
+      continue;
+    }
+    if (typeof c === "number" || typeof c === "boolean") return true;
+    if (Array.isArray(c)) {
+      if (c.some((item) => hasSubstantiveToolOutput({ output: item }))) return true;
+      continue;
+    }
+    if (typeof c === "object") {
+      const obj = c as Record<string, unknown>;
+      for (const [k, v] of Object.entries(obj)) {
+        if (k === "isError" && v === false) continue;
+        if (typeof v === "string" && v.trim().length > 0) return true;
+        if (typeof v === "number") return true;
+        if (Array.isArray(v) && v.length > 0) {
+          if (hasSubstantiveToolOutput({ output: v })) return true;
+        } else if (v && typeof v === "object") {
+          if (hasSubstantiveToolOutput({ output: v })) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 export function extractToolOutputPreview(update: Record<string, any>): string | undefined {
@@ -1221,6 +1255,7 @@ export async function runAgyAcpTurn(
   let unregisterHandler: (() => void) | null = null;
   let unregisterPermissionHandler: (() => void) | null = null;
   let onAbortListener: (() => void) | null = null;
+  let clearAllBypassGraceTimers: () => void = () => {};
   let permStepSeq = 0;
 
   try {
@@ -1377,6 +1412,36 @@ export async function runAgyAcpTurn(
     const toolNameByCallId = new Map<string, string>();
     const rawInputByCallId = new Map<string, Record<string, unknown>>();
     const approvedPermissionCallIds = new Set<string>();
+    const pendingPermissionCallIds = new Set<string>();
+    const pendingPermissionCommands = new Map<string, number>();
+    const bypassGraceTimers = new Map<string, { timer: NodeJS.Timeout; commandKey?: string }>();
+    const activeRawInProgressByCallId = new Map<string, RawAgyToolCallEvent>();
+    let abortedByGuard = false;
+
+    const clearBypassGraceTimer = (key?: string, commandKey?: string) => {
+      if (key) {
+        const existing = bypassGraceTimers.get(key);
+        if (existing) {
+          clearTimeout(existing.timer);
+          bypassGraceTimers.delete(key);
+        }
+      }
+      if (commandKey) {
+        for (const [k, entry] of Array.from(bypassGraceTimers.entries())) {
+          if (entry.commandKey && entry.commandKey === commandKey) {
+            clearTimeout(entry.timer);
+            bypassGraceTimers.delete(k);
+          }
+        }
+      }
+    };
+    clearAllBypassGraceTimers = () => {
+      for (const entry of bypassGraceTimers.values()) {
+        clearTimeout(entry.timer);
+      }
+      bypassGraceTimers.clear();
+      activeRawInProgressByCallId.clear();
+    };
 
     // 3. Subscribe to live session/update events & unified permission gate for this session
     unregisterPermissionHandler = daemon.registerPermissionHandler(conversationId, async (params) => {
@@ -1389,6 +1454,10 @@ export async function runAgyAcpTurn(
       };
       const rejectOptionId = pickOption(/reject|deny|cancel/i, "reject_once");
       const allowOnceOptionId = pickOption(/allow_once|allow/i, "allow_once");
+
+      if (abortedByGuard || abortedByUser || timedOut) {
+        return { optionId: rejectOptionId };
+      }
 
       const toolCall = (params.toolCall && typeof params.toolCall === "object"
         ? params.toolCall
@@ -1431,38 +1500,81 @@ export async function runAgyAcpTurn(
       const permStepId = `agy_perm_${Date.now()}_${++permStepSeq}`;
       const permStartedAt = Date.now();
       let showedInteractiveStep = false;
+      let pausedWatchdogForPerm = false;
+      const permCmdKey = command ? command.trim() : "";
+      if (permCallId) {
+        pendingPermissionCallIds.add(permCallId);
+      }
+      if (permCmdKey) {
+        pendingPermissionCommands.set(permCmdKey, (pendingPermissionCommands.get(permCmdKey) || 0) + 1);
+      }
+      clearBypassGraceTimer(permCallId || undefined, permCmdKey || undefined);
 
-      const authRes = await opts.onPermissionRequest({
-        callId: permCallId || undefined,
-        toolName: rawToolName,
-        title,
-        detail,
-        command,
-        targetPaths,
-        rawInput,
-        rawOptions: options.map((o: any) => ({
-          optionId: String(o?.optionId || ""),
-          name: typeof o?.name === "string" ? o.name : undefined,
-          kind: typeof o?.kind === "string" ? o.kind : undefined,
-        })),
-        onPending: () => {
-          showedInteractiveStep = true;
+      const ensurePausedWatchdogForPerm = () => {
+        if (!pausedWatchdogForPerm) {
+          pausedWatchdogForPerm = true;
           pendingApprovalCount += 1;
           pauseIdleWatchdog();
-          stepStartTimes.set(permStepId, permStartedAt);
-          upsertStep({
-            id: permStepId,
-            kind: "tool",
-            title: `授权确认 · ${title}`,
-            detail: detail || command,
-            state: "active",
-          });
-          opts.onStatus?.(`等待授权确认：${title}…`);
-        },
-      });
+        }
+      };
 
-      if (showedInteractiveStep) {
-        pendingApprovalCount = Math.max(0, pendingApprovalCount - 1);
+      let authRes: Awaited<ReturnType<NonNullable<typeof opts.onPermissionRequest>>>;
+      try {
+        authRes = await opts.onPermissionRequest({
+          callId: permCallId || undefined,
+          toolName: rawToolName,
+          title,
+          detail,
+          command,
+          targetPaths,
+          rawInput,
+          rawOptions: options.map((o: any) => ({
+            optionId: String(o?.optionId || ""),
+            name: typeof o?.name === "string" ? o.name : undefined,
+            kind: typeof o?.kind === "string" ? o.kind : undefined,
+          })),
+          onReviewing: () => {
+            showedInteractiveStep = true;
+            ensurePausedWatchdogForPerm();
+            stepStartTimes.set(permStepId, permStartedAt);
+            upsertStep({
+              id: permStepId,
+              kind: "tool",
+              title: `AI 安全二次审查 · ${title}`,
+              detail: detail || command,
+              state: "active",
+            });
+            opts.onStatus?.(`🛡️ AI 安全审查官正在分析风险：${title}…`);
+          },
+          onPending: () => {
+            showedInteractiveStep = true;
+            ensurePausedWatchdogForPerm();
+            stepStartTimes.set(permStepId, permStartedAt);
+            upsertStep({
+              id: permStepId,
+              kind: "tool",
+              title: `授权确认 · ${title}`,
+              detail: detail || command,
+              state: "active",
+            });
+            opts.onStatus?.(`等待授权确认：${title}…`);
+          },
+        });
+        if (authRes.allowed && permCallId) {
+          approvedPermissionCallIds.add(permCallId);
+        }
+      } finally {
+        if (pausedWatchdogForPerm) {
+          pendingApprovalCount = Math.max(0, pendingApprovalCount - 1);
+        }
+        if (permCallId) {
+          pendingPermissionCallIds.delete(permCallId);
+        }
+        if (permCmdKey) {
+          const left = (pendingPermissionCommands.get(permCmdKey) || 1) - 1;
+          if (left <= 0) pendingPermissionCommands.delete(permCmdKey);
+          else pendingPermissionCommands.set(permCmdKey, left);
+        }
       }
       // Keep the inactivity watchdog alive across tool permission handshakes
       touchActivity();
@@ -1574,7 +1686,7 @@ export async function runAgyAcpTurn(
     };
 
     unregisterHandler = daemon.registerSessionHandler(conversationId, (u) => {
-      if (abortedByUser || timedOut) return;
+      if (abortedByUser || timedOut || abortedByGuard) return;
       touchActivity();
       applyUsageObj(u.usage || u._meta?.usage);
       const kind = String(u.sessionUpdate || u.type || "");
@@ -1680,7 +1792,9 @@ export async function runAgyAcpTurn(
 
         const rawId = String(u.toolCallId || u.id || `t_${Date.now()}`);
         const stepId = `agy_tool_${rawId}`;
-        const rawStatus = String(u.status || "in_progress").toLowerCase();
+        const rawStatus = String(
+          u.status || (kind === "tool_call" ? "pending" : "in_progress"),
+        ).toLowerCase();
         const rawInputCandidate = u.args ?? u.rawInput ?? u.parameters;
         let rawInputObj: Record<string, unknown> = {};
         if (rawInputCandidate && typeof rawInputCandidate === "object" && !Array.isArray(rawInputCandidate)) {
@@ -1712,10 +1826,17 @@ export async function runAgyAcpTurn(
 
         // Observe raw tool_call BEFORE display truncation so ALL file/script actions are captured
         // and SOP [x] hard-inhibited targets are enforced even when agy skips permission prompts.
-        const rawObsKey = `${rawId}:${rawPaths.join("|")}:${rawCommand || ""}:${rawStatus}`;
+        const hasOutput = hasSubstantiveToolOutput(u);
+        const dedupKey = callIdKey || rawId;
+        const isTerminalStatus =
+          rawStatus !== "in_progress" && rawStatus !== "pending";
+        if (isTerminalStatus) {
+          clearBypassGraceTimer(dedupKey, rawCommand ? rawCommand.trim() : undefined);
+          activeRawInProgressByCallId.delete(dedupKey);
+        }
+        const rawObsKey = `${rawId}:${rawPaths.join("|")}:${rawCommand || ""}:${rawStatus}:${hasOutput ? "1" : "0"}`;
         if (!observedRawCallKeys.has(rawObsKey)) {
           observedRawCallKeys.add(rawObsKey);
-          const dedupKey = callIdKey || rawId;
           const rawEvent: RawAgyToolCallEvent = {
             callId: rawId,
             toolName,
@@ -1723,15 +1844,23 @@ export async function runAgyAcpTurn(
             rawInput: rawInputObj,
             paths: rawPaths,
             command: rawCommand,
+            eventKind: kind === "tool_call" ? "tool_call" : "tool_call_update",
+            hasOutput,
             approvedByPermissionGate: Boolean(
               (callIdKey && approvedPermissionCallIds.has(callIdKey)) ||
                 approvedPermissionCallIds.has(rawId),
+            ),
+            inPermissionGate: Boolean(
+              (callIdKey && pendingPermissionCallIds.has(callIdKey)) ||
+                pendingPermissionCallIds.has(rawId) ||
+                (rawCommand && (pendingPermissionCommands.get(rawCommand.trim()) || 0) > 0),
             ),
           };
           const existingRaw = dedupKey ? capturedRawToolCallsById.get(dedupKey) : undefined;
           if (existingRaw) {
             // Merge updated status/paths/command without inflating tool count per status transition
             existingRaw.status = rawStatus;
+            existingRaw.hasOutput = existingRaw.hasOutput || hasOutput;
             if (Object.keys(rawInputObj).length > 0) {
               existingRaw.rawInput = { ...existingRaw.rawInput, ...rawInputObj };
             }
@@ -1743,33 +1872,90 @@ export async function runAgyAcpTurn(
             if (dedupKey) capturedRawToolCallsById.set(dedupKey, rawEvent);
             capturedRawToolCalls.push(rawEvent);
           }
-          const guardRes = opts.onRawToolCall?.(rawEvent);
-          if (guardRes?.blocked) {
-            const guardReason = guardRes.reason || `命中 SOP [x] 硬抑制红线（已记录告警：${toolName}）`;
-            upsertStep({
-              id: stepId,
-              kind: "tool",
-              title: `${guardRes.abortTurn ? "安全熔断" : "红线提示"} · ${formatToolTitle(toolName)}`,
-              detail: rawCommand || rawPaths[0] || toolName,
-              outputPreview: guardReason,
-              state: "blocked",
-            });
-            opts.onStatus?.(
-              guardRes.abortTurn
-                ? `安全熔断已中止执行：${guardReason}`
-                : `SOP 红线提示（仅跳过该受限项）：${guardReason}`,
-            );
-            // IMPORTANT: Do NOT blindly send `session/cancel` to kill the entire multi-step turn
-            // on an observational `tool_call` stream match! Only cancel when caller explicitly sets `abortTurn: true`
-            // (single-tool rejection is safely handled via `onPermissionRequest` reject_once without aborting the turn).
-            if (guardRes.abortTurn === true) {
-              permissionDenialCount += 1;
-              textCharsSinceLastDenial = 0;
-              lastDeniedByResource = false;
-              lastDeniedByPolicy = true;
-              lastDeniedReason = guardReason;
-              daemon.notify("session/cancel", { sessionId: conversationId });
+          if (rawStatus === "in_progress") {
+            activeRawInProgressByCallId.set(dedupKey, rawEvent);
+          }
+
+          const applyGuardDecision = (
+            guardRes:
+              | { blocked?: boolean; reason?: string; abortTurn?: boolean; deferBypassCheckMs?: number }
+              | void,
+            fromGraceTimer = false,
+          ): boolean => {
+            if (guardRes?.blocked) {
+              const guardReason =
+                guardRes.reason || `命中 SOP [x] 硬抑制红线（已记录告警：${toolName}）`;
+              upsertStep({
+                id: stepId,
+                kind: "tool",
+                title: `${guardRes.abortTurn ? "安全熔断" : "红线提示"} · ${formatToolTitle(toolName)}`,
+                detail: rawCommand || rawPaths[0] || toolName,
+                outputPreview: guardReason,
+                state: "blocked",
+              });
+              opts.onStatus?.(
+                guardRes.abortTurn
+                  ? `安全熔断已中止执行：${guardReason}`
+                  : `SOP 红线提示（仅跳过该受限项）：${guardReason}`,
+              );
+              // IMPORTANT: Do NOT blindly send `session/cancel` to kill the entire multi-step turn
+              // on an observational `tool_call` stream match! Only cancel when caller explicitly sets `abortTurn: true`
+              // (single-tool rejection is safely handled via `onPermissionRequest` reject_once without aborting the turn).
+              if (guardRes.abortTurn === true) {
+                abortedByGuard = true;
+                clearAllBypassGraceTimers();
+                // Immediately detach permission handler so late-arriving `session/request_permission` frames
+                // (e.g. 100ms in flight from agy) are rejected immediately and NEVER leak into pending approvals.
+                unregisterPermissionHandler?.();
+                unregisterPermissionHandler = null;
+                permissionDenialCount += 1;
+                textCharsSinceLastDenial = 0;
+                lastDeniedByResource = false;
+                lastDeniedByPolicy = true;
+                lastDeniedReason = guardReason;
+                daemon.notify("session/cancel", { sessionId: conversationId });
+              }
+              return true;
             }
+            if (
+              !fromGraceTimer &&
+              guardRes?.deferBypassCheckMs &&
+              guardRes.deferBypassCheckMs > 0 &&
+              rawStatus === "in_progress" &&
+              !bypassGraceTimers.has(dedupKey)
+            ) {
+              const cmdTrim = rawCommand ? rawCommand.trim() : undefined;
+              const timer = setTimeout(() => {
+                bypassGraceTimers.delete(dedupKey);
+                if (abortedByGuard || abortedByUser || timedOut) return;
+                const liveRaw = activeRawInProgressByCallId.get(dedupKey);
+                if (!liveRaw) return;
+                const nowApproved = Boolean(
+                  (callIdKey && approvedPermissionCallIds.has(callIdKey)) ||
+                    approvedPermissionCallIds.has(rawId),
+                );
+                const nowInGate = Boolean(
+                  (callIdKey && pendingPermissionCallIds.has(callIdKey)) ||
+                    pendingPermissionCallIds.has(rawId) ||
+                    (cmdTrim && (pendingPermissionCommands.get(cmdTrim) || 0) > 0),
+                );
+                if (nowApproved || nowInGate) return;
+                const recheckRes = opts.onRawToolCall?.({
+                  ...liveRaw,
+                  approvedByPermissionGate: false,
+                  inPermissionGate: false,
+                  bypassGraceElapsed: true,
+                });
+                applyGuardDecision(recheckRes, true);
+              }, guardRes.deferBypassCheckMs);
+              timer.unref();
+              bypassGraceTimers.set(dedupKey, { timer, commandKey: cmdTrim });
+            }
+            return false;
+          };
+
+          const guardRes = opts.onRawToolCall?.(rawEvent);
+          if (applyGuardDecision(guardRes, false)) {
             return;
           }
         }
@@ -2260,6 +2446,7 @@ export async function runAgyAcpTurn(
       },
     };
   } finally {
+    clearAllBypassGraceTimers();
     triggerWatchdogTimeout = null;
     if (idleTimeoutTimer) clearTimeout(idleTimeoutTimer);
     stopToolHeartbeat();

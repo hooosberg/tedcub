@@ -6,6 +6,46 @@ export type PermissionAction = "allow" | "ask" | "deny";
 
 export type ApprovalRiskLevel = "normal" | "sensitive" | "high";
 
+export type SecurityReviewRiskTier = "low" | "medium" | "high" | "critical";
+export type SecurityReviewRecommendation = "approve" | "caution" | "reject";
+export type SecurityReviewTargetScope = "local" | "remote" | "mixed" | "unknown";
+
+export interface SecuritySecondaryReview {
+  /** 1 (minimal) to 10 (catastrophic) risk score. */
+  riskScore: number;
+  riskTier: SecurityReviewRiskTier;
+  /** Whether this action affects the local host, a remote host, or both. */
+  targetScope: SecurityReviewTargetScope;
+  /** Concrete target label, e.g. "远程主机 192.168.50.34" or "本机 macOS". */
+  targetLabel?: string;
+  /** True if purely read-only inspection (no writes/deletes/formats). */
+  readOnly: boolean;
+  /** True if effects can be undone cleanly without data loss. */
+  reversible: boolean;
+  /** Plain-language 1-2 sentence explanation of what the command actually does. */
+  plainSummary: string;
+  /** Concrete affected objects (disks, directories, services, credentials). */
+  impactScope: string;
+  /** Alignment with user's latest stated intent + hidden side-effect/smuggling check. */
+  intentAlignment: string;
+  /** Explicit warnings if suspicious local smuggling, scope creep, or irreversible destruction is spotted. */
+  warnings?: string[];
+  /** Advisory recommendation (AI NEVER auto-approves; human always decides). */
+  recommendation: SecurityReviewRecommendation;
+  /** Reviewer source: "ai" when analyzed by secondary LLM, "heuristic_fallback" on timeout/offline. */
+  source: "ai" | "heuristic_fallback";
+  /** Model used for secondary review (if AI). */
+  modelUsed?: string;
+  /** Wall-clock milliseconds spent on secondary review. */
+  durationMs: number;
+}
+
+export type SecondarySecurityReviewerFn = (ctx: {
+  request: PendingApprovalRequest;
+  userIntent?: string;
+  signal?: AbortSignal;
+}) => Promise<SecuritySecondaryReview | null>;
+
 export type ToolCapability =
   | "read"
   | "edit"
@@ -67,6 +107,8 @@ export interface PermissionCheckInput {
   command?: string;
   targetPaths?: string[];
   rawOptions?: PermissionOptionMeta[];
+  /** Latest user task intent (optional context for AI secondary security review). */
+  userIntent?: string;
 }
 
 export interface PendingApprovalRequest {
@@ -89,6 +131,10 @@ export interface PendingApprovalRequest {
   rememberable?: boolean;
   /** When true, allow_session stays strictly in-memory for the current process (never persisted to SQLite/disk) and allow_always is forbidden. */
   ephemeralSessionGrant?: boolean;
+  /** Normalized remote host/IP when this confirmation targets an external machine over SSH/SCP/Expect (never local host). */
+  remoteHost?: string;
+  /** Structured secondary risk assessment produced before presenting the approval card (advisory only). */
+  secondaryReview?: SecuritySecondaryReview;
 }
 
 export type ApprovalDecision = "allow_once" | "allow_session" | "allow_always" | "deny";

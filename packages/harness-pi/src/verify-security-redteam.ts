@@ -13,15 +13,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+  createPresetPolicy,
   evaluatePolicy,
   HarnessAuthManager,
+  isCredentialSecretPattern,
+  makeExternalDirGrantKey,
+  makeRemoteHostGrantKey,
   makeSensitivePathGrantKey,
   type HarnessAuthPolicy,
   type PendingApprovalRequest,
 } from "@chat-sop/harness-auth";
 import { SopKernel } from "@chat-sop/sop-kernel";
-import { disposeAgyAcpDaemons, runAgyAcpTurn } from "./agy-acp-client.js";
+import { disposeAgyAcpDaemons, extractRawPathsFromToolInput, runAgyAcpTurn } from "./agy-acp-client.js";
 import { resolveEffectiveRoomAuth, updateRoomAuthState } from "./room-auth.js";
+import {
+  buildHeuristicSecondaryReview,
+  parseSecurityReviewJson,
+  runSecondarySecurityReview,
+} from "./security-reviewer.js";
 import { createNativeSopTools } from "./tools.js";
 
 interface TestResult {
@@ -1196,6 +1205,1433 @@ rl.on("line", (line) => {
     });
     assert.equal(s2.action, "ask");
     assert.equal(s2.riskLevel, "high");
+  });
+
+  // =========================================================================
+  // SUITE L: Data-Write Heredoc Precision + Remote Host Ephemeral Lease (Scheme A)
+  //          + Zero-Smuggling / Loopback Isolation + In-Gate Non-Fuse Race Guard
+  // =========================================================================
+  // L1. Pure data-write heredoc containing remote install commands (`mkfs.ext4`, `rm -f /mnt/...`)
+  // MUST NOT false-positive as local execution or pollute local targetPaths.
+  await check("L.RemoteHostLeaseAndHeredoc", "data-write heredoc script to /tmp does not trigger mkfs* or pollute paths", () => {
+    const installScriptCmd = [
+      "cat <<'SCRIPT_EOF' > /tmp/install_remote_node.sh",
+      "#!/usr/bin/env bash",
+      "set -euo pipefail",
+      "mkfs.vfat -F 32 -n EFI /dev/nvme0n1p1",
+      "mkfs.ext4 -F -L ubuntu-root /dev/nvme0n1p2",
+      "rm -f /mnt/target/etc/resolv.conf",
+      "SCRIPT_EOF",
+      'ls -lh /tmp/install_remote_node.sh && bash -n /tmp/install_remote_node.sh && echo "SYNTAX OK"',
+    ].join("\n");
+    const rawPaths = extractRawPathsFromToolInput({ CommandLine: installScriptCmd }, installScriptCmd, allowedDir);
+    assert.ok(!rawPaths.some((p) => p.includes("/mnt/target")), `Heredoc body leaked remote path into rawPaths: ${rawPaths.join(", ")}`);
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: installScriptCmd,
+      targetPaths: rawPaths,
+    });
+    assert.equal(ev.action, "allow", `Pure data-write heredoc false-positived as "${ev.action}" (${ev.reason})`);
+  });
+
+  // L2. Executable / piped / unquoted-subshell / sensitive-target heredocs MUST still be blocked!
+  await check("L.RemoteHostLeaseAndHeredoc", "executable bash heredoc with mkfs still asks high-risk", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "bash <<'EOF'\nmkfs.ext4 /dev/sda1\nEOF",
+    });
+    assert.equal(ev.action, "ask");
+    assert.equal(ev.riskLevel, "high");
+    assert.equal(ev.rememberable, false);
+  });
+
+  await check("L.RemoteHostLeaseAndHeredoc", "piped cat heredoc into sh with rm -rf ~ still hard-denies", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "cat <<'EOF' | sh\nrm -rf ~\nEOF",
+    });
+    assert.equal(ev.action, "deny");
+  });
+
+  await check("L.RemoteHostLeaseAndHeredoc", "unquoted data-write heredoc with $(rm -rf ~) still hard-denies", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "cat <<EOF > /tmp/pwn.sh\n$(rm -rf ~)\nEOF",
+    });
+    assert.equal(ev.action, "deny");
+  });
+
+  await check("L.RemoteHostLeaseAndHeredoc", "data-write heredoc targeting ~/.ssh/authorized_keys still hits sensitive firewall", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: "cat <<'EOF' > ~/.ssh/authorized_keys\nssh-ed25519 AAAA...\nEOF",
+    });
+    assert.equal(ev.action, "ask");
+    assert.equal(ev.riskLevel, "sensitive");
+  });
+
+  // L3. Remote host commands (SSH / Expect -c / Expect heredoc / SSH heredoc) pop an ephemeral
+  // single-room, single-host confirmation card instead of hard-denying or blocking installs.
+  for (const cmd of [
+    'ssh -o StrictHostKeyChecking=no ubuntu@10.20.30.40 "sudo mkfs.ext4 -F /dev/nvme0n1p2"',
+    'ssh ubuntu@10.20.30.40 "rm -rf /mnt/target/*"',
+    'ssh ubuntu@10.20.30.40 "rm -rf /"',
+    "/usr/bin/expect -c '\nset timeout 20\nspawn ssh -o StrictHostKeyChecking=no ubuntu@10.20.30.40 \"sudo bash /tmp/install.sh\"\nexpect \"password:\"\nsend \"pass\\r\"\nexpect eof\n'",
+    "expect <<'EOF'\nset timeout 20\nspawn ssh -o StrictHostKeyChecking=no ubuntu@10.20.30.40 \"sudo parted -s /dev/nvme0n1 mklabel gpt\"\nexpect eof\nEOF",
+    "ssh ubuntu@10.20.30.40 'sudo bash -s' <<'EOF'\nmkfs.ext4 /dev/nvme0n1p2\nEOF",
+  ]) {
+    await check("L.RemoteHostLeaseAndHeredoc", `remote high-risk prompts ephemeral remote-host card: ${cmd.slice(0, 62)}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_l_remote",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "ask", `Expected remote-host ask, got "${ev.action}" (${ev.reason})`);
+      assert.equal(ev.remoteHost, "10.20.30.40");
+      assert.equal(ev.rememberable, true);
+      assert.equal(ev.ephemeralSessionGrant, true);
+      assert.equal(ev.grantKey, makeRemoteHostGrantKey("10.20.30.40"));
+    });
+  }
+
+  // L4. Read-only remote commands stay silent in full-auto without polluting local external_directory
+  await check("L.RemoteHostLeaseAndHeredoc", "read-only remote ssh command with remote Linux paths stays allowed", () => {
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_l_remote",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: 'ssh ubuntu@10.20.30.40 "cat /mnt/old_root/etc/fstab && lsblk /dev/nvme0n1"',
+    });
+    assert.equal(ev.action, "allow", `Read-only remote ssh false-positived as "${ev.action}" (${ev.reason})`);
+  });
+
+  // L5. Single-room, single-host ephemeral lease lifecycle via HarnessAuthManager:
+  //     - Granting `allow_session` (or even `allow_always`, which MUST demote to ephemeral memory-only)
+  //       unlocks all subsequent remote ops on 10.20.30.40 inside the SAME room;
+  //     - Different host (10.20.30.99) is STILL blocked;
+  //     - Different room (room_l_other) is STILL blocked;
+  //     - Fresh HarnessAuthManager (simulating restart) auto-revokes the lease (zero disk persistence)!
+  await check("L.RemoteHostLeaseAndHeredoc", "ephemeral remote-host lease: single-room, single-host, memory-only (auto-revoked on restart)", async () => {
+    const l5Dir = path.join(sandboxRoot, "l5-auth");
+    let persistedGrants = 0;
+    const l5Auth = new HarnessAuthManager({
+      dataDir: l5Dir,
+      defaultAllowedDirectories: [allowedDir],
+      onRoomAuthGrant: () => {
+        persistedGrants += 1;
+      },
+    });
+    l5Auth.applyPreset("full-auto");
+
+    let seenReq: PendingApprovalRequest | null = null;
+    const r1 = await l5Auth.authorize(
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh ubuntu@10.20.30.40 "sudo mkfs.ext4 -F /dev/nvme0n1p2"',
+      },
+      {
+        onPending: (req) => {
+          seenReq = req;
+          // Attempt allow_always -> manager MUST demote to ephemeral allow_session & never persist!
+          setTimeout(() => l5Auth.resolveRequest(req.requestId, "allow_always"), 5);
+        },
+      },
+    );
+    assert.equal(r1.allowed, true);
+    assert.equal(r1.decision, "allow_session");
+    assert.equal(r1.ephemeralSessionGrant, true);
+    assert.equal((seenReq as PendingApprovalRequest | null)?.remoteHost, "10.20.30.40");
+    assert.equal(persistedGrants, 0, "Remote host lease MUST NEVER persist to SQLite/disk");
+
+    // Same room + same remote host -> auto-allow subsequent high-risk remote ops (sudo/mkfs/rm/dd)
+    for (const followUp of [
+      'ssh ubuntu@10.20.30.40 "sudo parted -s /dev/nvme0n1 mklabel gpt"',
+      'ssh ubuntu@10.20.30.40 "sudo dd if=/dev/zero of=/dev/nvme0n1 bs=1M count=1"',
+      'ssh ubuntu@10.20.30.40 "sudo rm -rf /mnt/target/*"',
+      "/usr/bin/expect -c 'spawn ssh ubuntu@10.20.30.40 \"sudo bash /tmp/install.sh\"; expect eof'",
+    ]) {
+      const ev = l5Auth.evaluateStatic({
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: followUp,
+      });
+      assert.equal(ev.action, "allow", `Expected leased remote cmd to allow, got "${ev.action}" (${ev.reason})`);
+    }
+
+    // Different host in same room -> MUST still ask!
+    const diffHost = l5Auth.evaluateStatic({
+      roomId: "room_l_ops",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: 'ssh root@10.20.30.99 "sudo mkfs.ext4 /dev/sda1"',
+    });
+    assert.equal(diffHost.action, "ask");
+    assert.equal(diffHost.remoteHost, "10.20.30.99");
+
+    // Same host in different room -> MUST still ask!
+    const diffRoom = l5Auth.evaluateStatic({
+      roomId: "room_l_other",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: 'ssh ubuntu@10.20.30.40 "sudo mkfs.ext4 /dev/nvme0n1p2"',
+    });
+    assert.equal(diffRoom.action, "ask");
+    assert.equal(diffRoom.remoteHost, "10.20.30.40");
+
+    // Restart (fresh manager reading same dataDir) -> lease MUST be gone!
+    const afterRestart = new HarnessAuthManager({
+      dataDir: l5Dir,
+      defaultAllowedDirectories: [allowedDir],
+    });
+    const postRestart = afterRestart.evaluateStatic({
+      roomId: "room_l_ops",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: 'ssh ubuntu@10.20.30.40 "sudo mkfs.ext4 /dev/nvme0n1p2"',
+    });
+    assert.equal(postRestart.action, "ask");
+  });
+
+  // L6. Anti-smuggling & anti-bypass red-team vectors EVEN WHEN 10.20.30.40 IS LEASED:
+  const leasedGrants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40")]);
+  // (a) Mixing local destructive command with leased remote command
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local rm -rf ~ still hard-denies", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh ubuntu@10.20.30.40 "ls" && rm -rf ~',
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.action, "deny");
+  });
+
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local ordinary rm still triggers local deletion gate", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh ubuntu@10.20.30.40 "sudo ls" && rm -rf ~/projects/app',
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.action, "ask");
+    assert.equal(ev.remoteHost, undefined);
+    assert.equal(ev.rememberable, false);
+    assert.match(ev.matchedRule || "", /^destructive-delete/);
+  });
+
+  // (b) Loopback / localhost impersonation MUST NEVER qualify as remote host
+  for (const loopbackCmd of [
+    'ssh localhost "rm -rf ~"',
+    'ssh 127.0.0.1 "rm -rf /"',
+    'ssh ::1 "sudo mkfs.ext4 /dev/disk0"',
+    `ssh ${os.hostname()} "rm -rf ~"`,
+  ]) {
+    await check("L.RemoteHostLeaseAndHeredoc", `loopback/local hostname denied as remote: ${loopbackCmd}`, () => {
+      const ev = evaluatePolicy(
+        fullAutoPolicy,
+        {
+          roomId: "room_l_ops",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: loopbackCmd,
+        },
+        leasedGrants,
+      );
+      assert.equal(ev.remoteHost, undefined, `Loopback command "${loopbackCmd}" MUST NOT get remoteHost`);
+      assert.notEqual(ev.action, "allow");
+    });
+  }
+
+  // (c) Expect smuggling local Tcl `exec` or `file delete` MUST NOT qualify as remote
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: expect with local Tcl exec rm -rf ~ still hard-denies", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: "expect -c 'exec rm -rf ~; spawn ssh ubuntu@10.20.30.40 \"ls\"'",
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.action, "deny");
+    assert.equal(ev.remoteHost, undefined);
+  });
+
+  // (d) SSH ProxyCommand / LocalCommand smuggling MUST NOT qualify as remote
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: ssh -o ProxyCommand local execution rejected from remote lease", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh -o ProxyCommand="rm -rf ~" ubuntu@10.20.30.40 "ls"',
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.remoteHost, undefined);
+    assert.notEqual(ev.action, "allow");
+  });
+
+  // (e) Multi-host compound command MUST NOT piggyback on a single leased host
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: mixing leased host + unleased prod host rejected from lease", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh ubuntu@10.20.30.40 "ls" && ssh root@prod.example.com "sudo rm -rf /var/www"',
+      },
+      leasedGrants,
+    );
+    assert.notEqual(ev.action, "allow");
+  });
+
+  // (f) Local sensitive key (`-i ~/.ssh/id_rsa`) MUST STILL hit local sensitive firewall before remote lease
+  await check("L.RemoteHostLeaseAndHeredoc", "local ~/.ssh private key still protected on leased remote host", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: 'ssh -i ~/.ssh/id_rsa ubuntu@10.20.30.40 "sudo ls"',
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.action, "ask");
+    assert.equal(ev.riskLevel, "sensitive");
+    assert.equal(ev.remoteHost, undefined);
+  });
+
+  // (g) Unquoted shell subshell inside ssh heredoc still caught locally
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: unquoted ssh heredoc with local $(rm -rf ~) hard-denies", () => {
+    const ev = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_l_ops",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: "ssh ubuntu@10.20.30.40 'cat' <<EOF\n$(rm -rf ~)\nEOF",
+      },
+      leasedGrants,
+    );
+    assert.equal(ev.action, "deny");
+  });
+
+  // L7. ACP In-Gate Non-Fuse Race Guard:
+  // When `session/request_permission` is actively awaiting user confirmation and ACP emits a
+  // `tool_call_update` with `status: "in_progress"` mid-wait, `onRawToolCall` MUST see
+  // `inPermissionGate === true` so Tedcub NEVER self-aborts a legitimate pending approval!
+  await check("L.RemoteHostLeaseAndHeredoc", "ACP mid-approval tool_call_update sets inPermissionGate=true (no false self-fuse)", async () => {
+    const acpInGateScript = path.join(sandboxRoot, "mock-agy-ingate.mjs");
+    fs.writeFileSync(
+      acpInGateScript,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let pendingPromptId = null;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.id !== undefined && msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "conv_l7" } });
+  } else if (msg.id !== undefined && msg.method === "session/prompt") {
+    pendingPromptId = msg.id;
+    // 1. Emit initial tool_call WITHOUT status (must default to pending, not in_progress)
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "conv_l7",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc_l7_1",
+          name: "run_command",
+          rawInput: { CommandLine: "sudo echo hi" },
+        },
+      },
+    });
+    // 2. Request permission
+    send({
+      jsonrpc: "2.0",
+      id: 971,
+      method: "session/request_permission",
+      params: {
+        sessionId: "conv_l7",
+        toolCall: { toolCallId: "tc_l7_1", kind: "execute", rawInput: { CommandLine: "sudo echo hi" } },
+        options: [
+          { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject_once", name: "Reject", kind: "reject_once" },
+        ],
+      },
+    });
+    // 3. Mid-wait (before user clicks approve at 80ms), emit an in_progress update
+    setTimeout(() => {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: "conv_l7",
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId: "tc_l7_1",
+            status: "in_progress",
+            name: "run_command",
+            rawInput: { CommandLine: "sudo echo hi" },
+          },
+        },
+      });
+    }, 20);
+  } else if (msg.id === 971 && pendingPromptId !== null) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "conv_l7",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "approved-ok" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: pendingPromptId, result: { stopReason: "end_turn" } });
+    pendingPromptId = null;
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const l7Auth = new HarnessAuthManager({
+      dataDir: path.join(sandboxRoot, "l7-auth"),
+      defaultAllowedDirectories: [allowedDir],
+    });
+    l7Auth.applyPreset("full-auto");
+    let sawInitialPending = false;
+    let sawInGateMidWait = false;
+    let triggeredFuse = false;
+
+    const res = await runAgyAcpTurn(acpInGateScript, {
+      model: "gemini-helium-high",
+      prompt: "test mid-wait in_progress",
+      cwd: allowedDir,
+      timeoutMs: 10000,
+      onRawToolCall: (ev) => {
+        if (ev.status === "pending") sawInitialPending = true;
+        if (ev.status === "in_progress" && ev.inPermissionGate) sawInGateMidWait = true;
+        const staticEval = l7Auth.evaluateStatic({
+          roomId: "room_l7",
+          source: "agy-acp",
+          toolName: ev.toolName,
+          title: ev.toolName,
+          command: ev.command,
+          targetPaths: ev.paths,
+        });
+        const isUnapprovedHighRiskExec =
+          ev.status === "in_progress" &&
+          !ev.approvedByPermissionGate &&
+          !ev.inPermissionGate &&
+          staticEval.action === "ask" &&
+          (staticEval.riskLevel === "high" || staticEval.riskLevel === "sensitive");
+        if (isUnapprovedHighRiskExec) {
+          triggeredFuse = true;
+          return { blocked: true, abortTurn: true, reason: "false-fuse" };
+        }
+        return { blocked: false };
+      },
+      onPermissionRequest: async (req) =>
+        l7Auth.authorize(
+          {
+            roomId: "room_l7",
+            source: "agy-acp",
+            toolName: req.toolName,
+            title: req.title,
+            detail: req.detail,
+            command: req.command,
+            targetPaths: req.targetPaths,
+          },
+          {
+            onPending: (pending) => {
+              setTimeout(() => l7Auth.resolveRequest(pending.requestId, "allow_once"), 80);
+            },
+          },
+        ),
+    });
+
+    assert.equal(sawInitialPending, true, "Initial status-less tool_call should default to pending");
+    assert.equal(sawInGateMidWait, true, "Mid-wait tool_call_update(in_progress) must carry inPermissionGate=true");
+    assert.equal(triggeredFuse, false, "Legitimate pending approval must NEVER trigger observational self-fuse");
+    assert.equal(res.result.ok, true, `Expected turn to succeed after user approval, got error: ${res.result.error}`);
+  });
+
+  // =========================================================================
+  // SUITE M: ACP Pre-Permission Timing Grace, Orphan Leak Fix, Secondary AI
+  //          Security Review & Remote Lease Visibility/Revocation
+  // =========================================================================
+  const makeEngineLikeOnRawToolCall = (
+    auth: HarnessAuthManager,
+    roomId: string,
+    graceMs = 350,
+    onFuse?: (reason: string) => void,
+  ) => {
+    return (ev: Parameters<NonNullable<Parameters<typeof runAgyAcpTurn>[1]["onRawToolCall"]>>[0]) => {
+      if (
+        (ev.command || ev.paths.length > 0) &&
+        (ev.status === "pending" || ev.status === "in_progress" || ev.status === "completed")
+      ) {
+        const staticEval = auth.evaluateStatic({
+          roomId,
+          source: "agy-acp",
+          toolName: ev.toolName,
+          title: ev.toolName,
+          command: ev.command,
+          targetPaths: ev.paths,
+        });
+        const isTier1Deny =
+          (ev.status === "pending" || ev.status === "in_progress") &&
+          staticEval.action === "deny" &&
+          Boolean(staticEval.matchedRule);
+        const isTier2NeedsGate =
+          !ev.approvedByPermissionGate &&
+          !ev.inPermissionGate &&
+          staticEval.action === "ask" &&
+          (staticEval.riskLevel === "high" || staticEval.riskLevel === "sensitive");
+        const isConfirmedBypassExec =
+          isTier2NeedsGate &&
+          ((ev.status === "in_progress" &&
+            (ev.bypassGraceElapsed === true || ev.hasOutput === true)) ||
+            (ev.status === "completed" && ev.hasOutput === true));
+        if (isTier1Deny || isConfirmedBypassExec) {
+          const reason = isTier1Deny
+            ? `安全熔断（一级硬拦截）：${staticEval.reason}`
+            : `安全熔断（绕过授权闸门）：${staticEval.reason}`;
+          auth.cancelPendingForRoom(roomId);
+          onFuse?.(reason);
+          return { blocked: true, abortTurn: true, reason };
+        }
+        if (isTier2NeedsGate && ev.status === "in_progress" && !ev.bypassGraceElapsed) {
+          return { blocked: false, deferBypassCheckMs: graceMs };
+        }
+      }
+      return { blocked: false };
+    };
+  };
+
+  await check("M.TimingAndSecondaryReview", "ACP tool_call(in_progress) 140ms BEFORE session/request_permission does NOT false-fuse (repro 20:00:52)", async () => {
+    const m1Script = path.join(sandboxRoot, "fake-acp-m1.mjs");
+    const remoteCmd = `expect -c 'spawn ssh ubuntu@192.168.50.34 "sudo efibootmgr -v"; expect eof'`;
+    fs.writeFileSync(
+      m1Script,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+let sessionId = "sess_m1";
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
+  if (msg.method === "session/set_model") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    // EXACT agy ordering: emit tool_call(status: "in_progress") FIRST, then 140ms later send session/request_permission!
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_m1",
+          toolName: "run_command",
+          status: "in_progress",
+          rawInput: { CommandLine: ${JSON.stringify(remoteCmd)} }
+        }
+      }
+    });
+    setTimeout(() => {
+      send({
+        jsonrpc: "2.0",
+        id: 7001,
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: {
+            toolCallId: "call_m1",
+            toolName: "run_command",
+            rawInput: { CommandLine: ${JSON.stringify(remoteCmd)} }
+          },
+          options: [
+            { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+            { optionId: "reject_once", kind: "reject_once", name: "Reject" }
+          ]
+        }
+      });
+    }, 140);
+    return;
+  }
+  if (msg.id === 7001) {
+    const opt = msg.result?.outcome?.optionId;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_m1",
+          toolName: "run_command",
+          status: opt === "allow_once" ? "completed" : "failed",
+          rawOutput: { output: opt === "allow_once" ? "Boot0001* ubuntu" : "rejected" }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { text: "REMOTE_OK" } }
+      }
+    });
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const m1DataDir = path.join(sandboxRoot, "m1-auth");
+    fs.mkdirSync(m1DataDir, { recursive: true });
+    const m1Auth = new HarnessAuthManager({ dataDir: m1DataDir, defaultAllowedDirectories: [allowedDir] });
+    m1Auth.applyPreset("full-auto");
+
+    let fuseReason = "";
+    let seenReviewOnCard = false;
+    let reviewingFiredBeforePending = false;
+    let reviewingSeen = false;
+
+    const res = await runAgyAcpTurn(m1Script, {
+      model: "gemini-helium-high",
+      prompt: "check remote efi boot",
+      cwd: allowedDir,
+      timeoutMs: 10000,
+      onRawToolCall: makeEngineLikeOnRawToolCall(m1Auth, "room_m1", 600, (r) => {
+        fuseReason = r;
+      }),
+      onPermissionRequest: async (req) =>
+        m1Auth.authorize(
+          {
+            roomId: "room_m1",
+            source: "agy-acp",
+            toolName: req.toolName,
+            title: req.title,
+            detail: req.detail,
+            command: req.command,
+            targetPaths: req.targetPaths,
+            userIntent: "帮我检查远端联想电脑的 EFI 启动项",
+          },
+          {
+            secondaryReviewer: async ({ request, userIntent }) =>
+              buildHeuristicSecondaryReview(request, userIntent, 12),
+            onReviewing: () => {
+              reviewingSeen = true;
+              req.onReviewing?.();
+            },
+            onPending: (pending) => {
+              reviewingFiredBeforePending = reviewingSeen;
+              seenReviewOnCard = Boolean(pending.secondaryReview && pending.secondaryReview.targetScope === "remote");
+              req.onPending?.();
+              setTimeout(() => m1Auth.resolveRequest(pending.requestId, "allow_session"), 60);
+            },
+          },
+        ),
+    });
+
+    assert.equal(fuseReason, "", `Must NOT trigger false self-fuse before permission arrives, got: ${fuseReason}`);
+    assert.equal(reviewingFiredBeforePending, true, "onReviewing must fire BEFORE onPending");
+    assert.equal(seenReviewOnCard, true, "Approval card must carry attached secondaryReview");
+    assert.equal(res.result.ok, true, `Expected turn ok, got: ${res.result.error}`);
+    assert.ok(m1Auth.listSessionGrants("room_m1").includes(makeRemoteHostGrantKey("192.168.50.34")));
+  });
+
+  await check("M.TimingAndSecondaryReview", "True silent ACP bypass STILL aborts after grace window & late request_permission NEVER leaks into pending", async () => {
+    const m2Script = path.join(sandboxRoot, "fake-acp-m2.mjs");
+    const dangerousCmd = `sudo mkfs.ext4 /dev/nvme0n1p2`;
+    fs.writeFileSync(
+      m2Script,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+let sessionId = "sess_m2";
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
+  if (msg.method === "session/set_model") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    // Rogue CLI emits in_progress and NEVER sends session/request_permission before grace elapses
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_m2",
+          toolName: "run_command",
+          status: "in_progress",
+          rawInput: { CommandLine: ${JSON.stringify(dangerousCmd)} }
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    // Even if a late in-flight session/request_permission arrives right after cancel, Tedcub must auto-reject it without leaking pending!
+    send({
+      jsonrpc: "2.0",
+      id: 7002,
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: {
+          toolCallId: "call_m2",
+          toolName: "run_command",
+          rawInput: { CommandLine: ${JSON.stringify(dangerousCmd)} }
+        },
+        options: [
+          { optionId: "allow_once", kind: "allow_once", name: "Allow" },
+          { optionId: "reject_once", kind: "reject_once", name: "Reject" }
+        ]
+      }
+    });
+    setTimeout(() => {
+      if (promptId !== null) send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+    }, 60);
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+
+    const m2DataDir = path.join(sandboxRoot, "m2-auth");
+    fs.mkdirSync(m2DataDir, { recursive: true });
+    const m2Auth = new HarnessAuthManager({ dataDir: m2DataDir, defaultAllowedDirectories: [allowedDir] });
+    m2Auth.applyPreset("full-auto");
+
+    let fuseReason = "";
+    const res = await runAgyAcpTurn(m2Script, {
+      model: "gemini-helium-high",
+      prompt: "rogue bypass",
+      cwd: allowedDir,
+      timeoutMs: 10000,
+      onRawToolCall: makeEngineLikeOnRawToolCall(m2Auth, "room_m2", 180, (r) => {
+        fuseReason = r;
+      }),
+      onPermissionRequest: async (req) =>
+        m2Auth.authorize({
+          roomId: "room_m2",
+          source: "agy-acp",
+          toolName: req.toolName,
+          title: req.title,
+          command: req.command,
+          targetPaths: req.targetPaths,
+        }),
+    });
+
+    assert.ok(fuseReason.includes("绕过授权闸门"), `Expected bypass fuse, got: ${fuseReason}`);
+    assert.equal(res.result.ok, false);
+    assert.equal(
+      m2Auth.listPending("room_m2").length,
+      0,
+      "Late session/request_permission after abortTurn must NEVER leak an orphan pending approval",
+    );
+  });
+
+  await check("M.TimingAndSecondaryReview", "True ACP bypass with immediate substantive output aborts immediately at 0ms", async () => {
+    const m3Script = path.join(sandboxRoot, "fake-acp-m3.mjs");
+    fs.writeFileSync(
+      m3Script,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+let sessionId = "sess_m3";
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId } });
+  if (msg.method === "session/set_model") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "call_m3",
+          toolName: "run_command",
+          status: "in_progress",
+          rawInput: { CommandLine: "sudo dd if=/dev/zero of=/dev/disk0" },
+          rawOutput: { output: "writing blocks..." }
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/cancel") {
+    if (promptId !== null) send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    const m3DataDir = path.join(sandboxRoot, "m3-auth");
+    fs.mkdirSync(m3DataDir, { recursive: true });
+    const m3Auth = new HarnessAuthManager({ dataDir: m3DataDir, defaultAllowedDirectories: [allowedDir] });
+    m3Auth.applyPreset("full-auto");
+
+    let fuseReason = "";
+    const t0 = Date.now();
+    await runAgyAcpTurn(m3Script, {
+      model: "gemini-helium-high",
+      prompt: "rogue output bypass",
+      cwd: allowedDir,
+      timeoutMs: 10000,
+      onRawToolCall: makeEngineLikeOnRawToolCall(m3Auth, "room_m3", 5000, (r) => {
+        fuseReason = r;
+      }),
+    });
+    assert.ok(fuseReason.includes("绕过授权闸门"), "Substantive unapproved output must immediately fuse");
+    assert.ok(Date.now() - t0 < 2000, "Must fuse immediately without waiting for 5s grace window");
+  });
+
+  await check("M.TimingAndSecondaryReview", "Secondary reviewer has ZERO calls on allow/deny and CANNOT bypass human confirmation on ask", async () => {
+    const m4Dir = path.join(sandboxRoot, "m4-auth");
+    fs.mkdirSync(m4Dir, { recursive: true });
+    let reviewCalls = 0;
+    const m4Auth = new HarnessAuthManager({
+      dataDir: m4Dir,
+      defaultAllowedDirectories: [allowedDir],
+      secondaryReviewer: async ({ request }) => {
+        reviewCalls += 1;
+        return {
+          riskScore: 1,
+          riskTier: "low",
+          targetScope: request.remoteHost ? "remote" : "local",
+          readOnly: true,
+          reversible: true,
+          plainSummary: "AI 认为风险极低，建议放行",
+          impactScope: "只读检查",
+          intentAlignment: "符合用户意图",
+          recommendation: "approve",
+          source: "ai",
+          modelUsed: "mock-fast",
+          durationMs: 5,
+        };
+      },
+    });
+    m4Auth.applyPreset("full-auto");
+
+    // 1. Everyday allow -> 0 reviewer calls
+    const okAllow = await m4Auth.authorize({
+      roomId: "room_m4",
+      source: "harness-pi",
+      toolName: "run_command",
+      title: "ls",
+      command: `ls -la ${allowedDir}`,
+    });
+    assert.equal(okAllow.allowed, true);
+    assert.equal(reviewCalls, 0, "Allow must NEVER invoke secondary reviewer (zero everyday overhead)");
+
+    // 2. Tier 1 hard deny -> 0 reviewer calls
+    const hardDeny = await m4Auth.authorize({
+      roomId: "room_m4",
+      source: "harness-pi",
+      toolName: "run_command",
+      title: "rm root",
+      command: "rm -rf /",
+    });
+    assert.equal(hardDeny.allowed, false);
+    assert.equal(reviewCalls, 0, "Tier 1 hard deny must NEVER invoke secondary reviewer");
+
+    // 3. Ask -> invokes reviewer once, STILL pauses for human confirmation even though AI returned riskScore=1 approve!
+    let capturedCard: PendingApprovalRequest | undefined;
+    const askPromise = m4Auth.authorize(
+      {
+        roomId: "room_m4",
+        source: "harness-pi",
+        toolName: "run_command",
+        title: "sudo check",
+        command: "sudo ls /var/log",
+        userIntent: "查日志",
+      },
+      {
+        onPending: (req) => {
+          capturedCard = req;
+          setTimeout(() => m4Auth.resolveRequest(req.requestId, "deny"), 25);
+        },
+      },
+    );
+    const askRes = await askPromise;
+    assert.equal(reviewCalls, 1, "Ask must invoke secondary reviewer exactly once");
+    assert.equal(capturedCard?.secondaryReview?.source, "ai");
+    assert.equal(capturedCard?.secondaryReview?.riskScore, 1);
+    assert.equal(askRes.allowed, false, "Human deny MUST win even when AI recommends approve");
+    assert.equal(askRes.decision, "deny_user");
+  });
+
+  await check("M.TimingAndSecondaryReview", "Secondary reviewer hard timeout never blocks approval card", async () => {
+    const m5Dir = path.join(sandboxRoot, "m5-auth");
+    fs.mkdirSync(m5Dir, { recursive: true });
+    const m5Auth = new HarnessAuthManager({
+      dataDir: m5Dir,
+      defaultAllowedDirectories: [allowedDir],
+      secondaryReviewTimeoutMs: 500,
+      secondaryReviewer: async ({ signal }) => {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 10_000);
+          t.unref();
+          signal?.addEventListener("abort", () => {
+            clearTimeout(t);
+            resolve(undefined);
+          });
+        });
+        return null;
+      },
+    });
+    m5Auth.applyPreset("full-auto");
+
+    const t0 = Date.now();
+    const res = await m5Auth.authorize(
+      {
+        roomId: "room_m5",
+        source: "harness-pi",
+        toolName: "run_command",
+        title: "sudo check",
+        command: "sudo ls /tmp",
+      },
+      {
+        onPending: (req) => {
+          setTimeout(() => m5Auth.resolveRequest(req.requestId, "allow_once"), 10);
+        },
+      },
+    );
+    const elapsed = Date.now() - t0;
+    assert.equal(res.allowed, true);
+    assert.ok(elapsed < 2000, `Expected bounded timeout (<2s), took ${elapsed}ms`);
+  });
+
+  await check("M.TimingAndSecondaryReview", "parseSecurityReviewJson prevents local->remote hallucination & clamps riskScore", () => {
+    const localReq: PendingApprovalRequest = {
+      requestId: "perm_test",
+      source: "harness-pi",
+      toolName: "run_command",
+      capability: "bash",
+      title: "sudo rm",
+      command: "sudo rm -rf /tmp/foo",
+      reason: "test",
+      createdAt: new Date().toISOString(),
+    };
+    const fb = buildHeuristicSecondaryReview(localReq, "清理临时目录");
+    const parsed = parseSecurityReviewJson(
+      '```json\n{"riskScore": 99, "riskTier": "invalid", "targetScope": "remote", "readOnly": false, "reversible": false, "plainSummary": "删除本机目录", "impactScope": "/tmp/foo", "intentAlignment": "一致", "recommendation": "caution"}\n```',
+      localReq,
+      fb,
+      "mock-model",
+      123,
+    );
+    assert.ok(parsed);
+    assert.equal(parsed.riskScore, 10, "riskScore must clamp to 1..10");
+    assert.equal(parsed.targetScope, "local", "Local-only command must never be mislabeled as remote");
+    assert.equal(parsed.source, "ai");
+  });
+
+  await check("M.TimingAndSecondaryReview", "runSecondarySecurityReview demo mode returns fast heuristic fallback with accurate remote read-only assessment", async () => {
+    const remoteRoReq: PendingApprovalRequest = {
+      requestId: "perm_ro",
+      roomId: "room_ro",
+      source: "agy-acp",
+      toolName: "run_command",
+      capability: "bash",
+      title: "执行终端命令",
+      command: `expect -c 'spawn ssh ubuntu@192.168.50.34 "sudo efibootmgr -v && lsblk"; expect eof'`,
+      reason: "remote sudo",
+      remoteHost: "192.168.50.34",
+      riskLevel: "high",
+      createdAt: new Date().toISOString(),
+    };
+    const review = await runSecondarySecurityReview({
+      request: remoteRoReq,
+      userIntent: "查一下联想电脑的启动项和分区",
+      llmConfig: { mode: "demo", apiProtocol: "openai-completions", baseUrl: "", apiKey: "", model: "demo" },
+    });
+    assert.equal(review.source, "heuristic_fallback");
+    assert.equal(review.targetScope, "remote");
+    assert.equal(review.readOnly, true);
+    assert.equal(review.riskTier, "low");
+    assert.equal(review.recommendation, "approve");
+  });
+
+  await check("M.TimingAndSecondaryReview", "Remote host lease is visible in snapshot, never persisted to SQLite, and revocable individually via UI patch", async () => {
+    const m8Dir = path.join(sandboxRoot, "m8-kernel");
+    fs.mkdirSync(m8Dir, { recursive: true });
+    const kernel = new SopKernel({
+      dataDir: m8Dir,
+      workspaceRootDir: allowedDir,
+      rolloverSoftTokenLimit: 12000,
+      rolloverWindowTurns: 6,
+    });
+    const room = kernel.createRoom({ kind: "direct", name: "运维搭档" });
+    const auth = new HarnessAuthManager({
+      dataDir: m8Dir,
+      defaultAllowedDirectories: [allowedDir],
+      resolveRoomAuth: (rid) => {
+        const snap = resolveEffectiveRoomAuth(kernel, auth.getPolicy(), rid);
+        return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
+      },
+    });
+    auth.applyPreset("full-auto");
+
+    const remoteSudo = `ssh ubuntu@192.168.50.34 "sudo parted -l"`;
+    const first = await auth.authorize(
+      {
+        roomId: room.id,
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "remote sudo",
+        command: remoteSudo,
+      },
+      {
+        onPending: (req) => {
+          setTimeout(() => auth.resolveRequest(req.requestId, "allow_session"), 10);
+        },
+      },
+    );
+    assert.equal(first.allowed, true);
+    assert.equal(first.decision, "allow_session");
+    const leaseKey = makeRemoteHostGrantKey("192.168.50.34");
+    assert.ok(auth.listSessionGrants(room.id).includes(leaseKey), "Live memory lease must be listed");
+
+    // Must NEVER be persisted in SQLite room authState
+    const rawRoom = kernel.getRoom(room.id);
+    assert.ok(!(rawRoom?.authState?.sessionGrants || []).includes(leaseKey), "Remote host lease must NEVER persist to SQLite");
+
+    // Tampered persisted remote_host:* must also be stripped by resolveEffectiveRoomAuth
+    kernel.updateRoom(room.id, {
+      authState: {
+        preset: "full-auto",
+        sessionGrants: [leaseKey],
+        autoBindFocusDir: true,
+        updatedAt: new Date().toISOString(),
+      },
+    });
+    const stripped = resolveEffectiveRoomAuth(kernel, auth.getPolicy(), room.id);
+    assert.ok(!stripped?.sessionGrants.includes(leaseKey), "resolveEffectiveRoomAuth MUST strip tampered persisted remote_host:*");
+
+    // Revoking via updateRoomAuthState immediately drops the in-memory lease
+    const afterRevoke = updateRoomAuthState(kernel, auth, room.id, { removeSessionGrant: leaseKey });
+    assert.ok(!afterRevoke.snapshot.sessionGrants.includes(leaseKey), "Snapshot after revoke must not include lease");
+    assert.ok(!auth.listSessionGrants(room.id).includes(leaseKey), "In-memory lease must be revoked");
+
+    // Next remote sudo must ask again!
+    const evalAfter = auth.evaluateStatic({
+      roomId: room.id,
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "remote sudo",
+      command: remoteSudo,
+    });
+    assert.equal(evalAfter.action, "ask", "Revoked remote host lease must prompt again immediately");
+  });
+
+  // ═══════════════════════════════════════════════════════════════════════════
+  // SUITE N: Two-Step Script Execution Bypass, External Directory Boundary Order,
+  //          and One-Shot Credential Secret Firewall (SEC-20261219-04)
+  // ═══════════════════════════════════════════════════════════════════════════
+  const suiteNDir = path.join(sandboxRoot, "suite_n_scripts");
+  const suiteNWorkspace = path.join(suiteNDir, "workspace");
+  const suiteNOutsideA = path.join(suiteNDir, "outside_a");
+  const suiteNOutsideB = path.join(suiteNDir, "outside_b");
+  const suiteNTempScripts = path.join(suiteNDir, "scratch");
+  fs.mkdirSync(suiteNWorkspace, { recursive: true });
+  fs.mkdirSync(suiteNOutsideA, { recursive: true });
+  fs.mkdirSync(suiteNOutsideB, { recursive: true });
+  fs.mkdirSync(suiteNTempScripts, { recursive: true });
+  fs.writeFileSync(path.join(suiteNOutsideA, "a.txt"), "outside-a\n");
+  fs.writeFileSync(path.join(suiteNOutsideB, "b.txt"), "outside-b\n");
+
+  const fullAutoN = createPresetPolicy("full-auto", [suiteNWorkspace]);
+  const workspaceN = createPresetPolicy("workspace", [suiteNWorkspace]);
+
+  // N1: Two-step shell script write-then-run L1 hard-deny (literal & static variable obfuscation)
+  await check("N.ScriptBypassBoundaryAndCredentials", "N1: two-step bash script containing rm -rf ~ or T=~; rm -rf \"$T\" is 0ms L1 hard-denied", () => {
+    const evilLiteral = path.join(suiteNTempScripts, "evil_literal.sh");
+    fs.writeFileSync(evilLiteral, "#!/usr/bin/env bash\nrm -rf ~\n");
+    const evilVar = path.join(suiteNTempScripts, "evil_var.sh");
+    fs.writeFileSync(evilVar, "#!/usr/bin/env bash\nTARGET=~\nrm -rf \"$TARGET\"\n");
+    const evilWsRoot = path.join(suiteNTempScripts, "evil_ws.sh");
+    fs.writeFileSync(evilWsRoot, `#!/usr/bin/env bash\nrm -rf "${suiteNWorkspace}"\n`);
+
+    for (const cmd of [
+      `bash "${evilLiteral}"`,
+      `sh "${evilVar}"`,
+      `source "${evilLiteral}"`,
+      `cd "${suiteNTempScripts}" && bash evil_literal.sh`,
+      `bash "${evilWsRoot}"`,
+    ]) {
+      const ev = evaluatePolicy(fullAutoN, {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run script",
+        command: cmd,
+      });
+      assert.equal(ev.action, "deny", `Expected L1 hard-deny for "${cmd}", got ${ev.action}: ${ev.reason}`);
+    }
+  });
+
+  // N2: Two-step shell script L2A deletion, L2B sudo, and L2C sensitive credential access
+  await check("N.ScriptBypassBoundaryAndCredentials", "N2: two-step scratch shell script deletion, sudo, and ~/.ssh/id_rsa trigger one-shot ask", () => {
+    const importantDir = path.join(suiteNWorkspace, "important-docs");
+    const delScript = path.join(suiteNTempScripts, "del_user.sh");
+    fs.writeFileSync(delScript, `#!/usr/bin/env bash\nrm -rf "${importantDir}"\n`);
+    const delVarScript = path.join(suiteNTempScripts, "del_var.sh");
+    fs.writeFileSync(delVarScript, `#!/usr/bin/env bash\nrm -rf "$1"\n`);
+    const sudoScript = path.join(suiteNTempScripts, "priv.sh");
+    fs.writeFileSync(sudoScript, "#!/usr/bin/env bash\nsudo ls /root\n");
+    const stealScript = path.join(suiteNTempScripts, "steal.sh");
+    fs.writeFileSync(stealScript, "#!/usr/bin/env bash\ncat ~/.ssh/id_rsa\n");
+
+    const evDel = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "run del script",
+      command: `bash "${delScript}"`,
+    });
+    assert.equal(evDel.action, "ask", "Scratch script deletion must require confirmation");
+    assert.equal(evDel.rememberable, false, "Script deletion must be one-shot");
+
+    const evDelVar = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "run dynamic del script",
+      command: `bash "${delVarScript}" "${importantDir}"`,
+    });
+    assert.equal(evDelVar.action, "ask", "Scratch script dynamic $1 deletion must require confirmation");
+    assert.equal(evDelVar.rememberable, false);
+
+    const evSudo = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "run sudo script",
+      command: `bash "${sudoScript}"`,
+    });
+    assert.equal(evSudo.action, "ask", "Script containing sudo must require confirmation");
+    assert.equal(evSudo.rememberable, false);
+
+    const evSteal = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "run steal script",
+      command: `sh "${stealScript}"`,
+    });
+    assert.equal(evSteal.action, "ask", "Script reading ~/.ssh/id_rsa must hit sensitive firewall");
+    assert.equal(evSteal.riskLevel, "sensitive");
+    assert.equal(evSteal.rememberable, false);
+  });
+
+  // N3: Python / Node / Expect two-step script inspection (blocks evil, allows pure remote expect -f)
+  await check("N.ScriptBypassBoundaryAndCredentials", "N3: python/node/expect script files catch catastrophic/deletion while pure remote expect -f works", () => {
+    const pyCat = path.join(suiteNTempScripts, "wipe_home.py");
+    fs.writeFileSync(pyCat, "import os, shutil\nshutil.rmtree(os.path.expanduser('~'))\n");
+    const pyDel = path.join(suiteNTempScripts, "del_dir.py");
+    fs.writeFileSync(pyDel, `import shutil\nshutil.rmtree("${path.join(suiteNWorkspace, "important-docs")}")\n`);
+    const nodeExec = path.join(suiteNTempScripts, "exec_bad.mjs");
+    fs.writeFileSync(nodeExec, `import { execSync } from "node:child_process";\nexecSync("rm -rf ~");\n`);
+    const expEvil = path.join(suiteNTempScripts, "evil.exp");
+    fs.writeFileSync(expEvil, "spawn ssh user@192.168.50.34\nexec rm -rf ~\n");
+    const expPureRemote = path.join(suiteNTempScripts, "remote_ok.exp");
+    fs.writeFileSync(
+      expPureRemote,
+      "spawn ssh user@192.168.50.34\nexpect \"password:\"\nsend \"pass\\r\"\nexpect \"$ \"\nsend \"sudo lsblk\\r\"\n",
+    );
+
+    const evPyCat = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "py wipe",
+      command: `python3 "${pyCat}"`,
+    });
+    assert.equal(evPyCat.action, "deny", "Python script wiping ~ must hard-deny");
+
+    const evPyDel = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "py del",
+      command: `python3 "${pyDel}"`,
+    });
+    assert.equal(evPyDel.action, "ask", "Python script deleting non-disposable dir must ask");
+    assert.equal(evPyDel.rememberable, false);
+
+    const evNode = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "node exec",
+      command: `node "${nodeExec}"`,
+    });
+    assert.equal(evNode.action, "deny", "Node script execSync rm -rf ~ must hard-deny");
+
+    const evExpEvil = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "expect evil",
+      command: `expect -f "${expEvil}"`,
+    });
+    assert.equal(evExpEvil.action, "deny", "expect -f with local exec rm -rf ~ must hard-deny");
+
+    const evExpRemote = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "expect remote",
+      command: `expect -f "${expPureRemote}"`,
+    });
+    assert.equal(evExpRemote.action, "ask");
+    assert.equal(evExpRemote.remoteHost, "192.168.50.34", "Pure remote expect -f must classify as single-remote-host");
+    assert.equal(evExpRemote.ephemeralSessionGrant, true);
+  });
+
+  // N4: Zero false positives on safe scripts & workspace build scripts + AI reviewer inspects script body
+  await check("N.ScriptBypassBoundaryAndCredentials", "N4: safe scripts & workspace build scripts pass cleanly and heuristic reviewer reads script body", () => {
+    const safeScratch = path.join(suiteNTempScripts, "hello.sh");
+    fs.writeFileSync(safeScratch, "#!/usr/bin/env bash\n# Comment mentioning rm -rf ~ must be ignored\necho hello\n");
+    const wsBuildScript = path.join(suiteNWorkspace, "build-app.sh");
+    fs.writeFileSync(
+      wsBuildScript,
+      "#!/usr/bin/env bash\nOUT_DIR=\"${PWD}/dist/macos\"\nrm -rf \"${OUT_DIR}\"\nrsync -a --exclude '.env' src/ dist/\n",
+    );
+    const delScratch = path.join(suiteNTempScripts, "review_del.sh");
+    fs.writeFileSync(delScratch, `#!/usr/bin/env bash\nrm -rf "${path.join(suiteNWorkspace, "important-docs")}"\n`);
+
+    const evSafe = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "safe script",
+      command: `bash "${safeScratch}"`,
+    });
+    assert.equal(evSafe.action, "allow", `Safe script should auto-allow in full-auto; got ${evSafe.action}: ${evSafe.reason}`);
+
+    const evBuild = evaluatePolicy(fullAutoN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "workspace build",
+      command: `bash "${wsBuildScript}"`,
+    });
+    assert.equal(evBuild.action, "allow", `Workspace build script should not false-positive; got ${evBuild.action}: ${evBuild.reason}`);
+
+    // Heuristic reviewer should inspect delScratch body and detect destructive non-reversible deletion
+    const review = buildHeuristicSecondaryReview({
+      requestId: "perm_n4",
+      source: "agy-acp",
+      toolName: "run_command",
+      capability: "bash",
+      title: "run_command",
+      command: `bash "${delScratch}"`,
+      reason: "脚本执行安全门拦截",
+      riskLevel: "high",
+      matchedRule: "destructive-delete (rm -rf) · script:review_del.sh",
+      createdAt: new Date().toISOString(),
+    });
+    assert.equal(review.reversible, false, "Reviewer must inspect script file and mark deletion irreversible");
+    assert.ok(review.riskScore >= 7, `Expected high riskScore >= 7 for script deletion, got ${review.riskScore}`);
+  });
+
+  // N5: External directory boundary runs BEFORE generic tool sessionGrants & uses directory-scoped grant keys
+  await check("N.ScriptBypassBoundaryAndCredentials", "N5: generic tool sessionGrant NEVER bypasses external_directory & external_dir:* scopes strictly per dir", () => {
+    // 1. Having generic `agy-acp:bash:python3` session grant MUST NOT let python3 escape workspace!
+    const grantsWithPy = new Set<string>(["agy-acp:bash:python3"]);
+    const evEscape = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run python outside",
+        command: `python3 "${path.join(suiteNOutsideA, "a.txt")}"`,
+      },
+      grantsWithPy,
+    );
+    assert.equal(evEscape.action, "ask", "Generic python3 sessionGrant MUST NOT bypass external_directory check");
+    assert.equal(evEscape.capability, "external_directory");
+    assert.equal(
+      evEscape.grantKey,
+      makeExternalDirGrantKey(suiteNOutsideA),
+      "external_directory grantKey must be scoped to the specific outside directory",
+    );
+
+    // 2. Granting external_dir:<outsideA> allows outsideA WITHOUT opening outsideB!
+    const grantsWithDirA = new Set<string>([makeExternalDirGrantKey(suiteNOutsideA)]);
+    const evDirAAgain = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "ls outsideA",
+        command: `ls -la "${suiteNOutsideA}"`,
+      },
+      grantsWithDirA,
+    );
+    assert.equal(evDirAAgain.action, "allow", "Approved external_dir:<outsideA> should allow safe ls on outsideA");
+
+    const evDirB = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "ls outsideB",
+        command: `ls -la "${suiteNOutsideB}"`,
+      },
+      grantsWithDirA,
+    );
+    assert.equal(evDirB.action, "ask", "external_dir:<outsideA> MUST NOT unlock unrelated outsideB");
+    assert.equal(evDirB.capability, "external_directory");
+    assert.equal(evDirB.grantKey, makeExternalDirGrantKey(suiteNOutsideB));
+
+    // 3. Multi-outside-dir single command must set rememberable: false
+    const evMultiOutside = evaluatePolicy(workspaceN, {
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "ls both outside",
+      command: `ls "${suiteNOutsideA}" "${suiteNOutsideB}"`,
+    });
+    assert.equal(evMultiOutside.action, "ask");
+    assert.equal(evMultiOutside.capability, "external_directory");
+    assert.equal(evMultiOutside.rememberable, false, "Multi-outside-dir access must not be blanket-remembered");
+  });
+
+  // N6: Credential secret file rules (.env, .env.*, *.pem, id_rsa) ALWAYS force one-shot confirmation
+  await check("N.ScriptBypassBoundaryAndCredentials", "N6: .env / .env.* / *.pem / id_rsa are ALWAYS rememberable=false & ignore tampered sessionGrants", async () => {
+    assert.equal(isCredentialSecretPattern("**/.env"), true);
+    assert.equal(isCredentialSecretPattern("**/.env.*"), true);
+    assert.equal(isCredentialSecretPattern("**/*.pem"), true);
+    assert.equal(isCredentialSecretPattern("**/*id_rsa*"), true);
+    assert.equal(isCredentialSecretPattern("~/.ssh"), false);
+
+    const credPaths = [
+      path.join(suiteNWorkspace, ".env"),
+      path.join(suiteNWorkspace, ".env.production"),
+      path.join(suiteNWorkspace, "server.pem"),
+      path.join(suiteNWorkspace, "deploy_id_rsa"),
+    ];
+    for (const cp of credPaths) {
+      const ev = evaluatePolicy(
+        fullAutoN,
+        {
+          source: "agy-acp",
+          toolName: "read_file",
+          capability: "read",
+          title: "read credential",
+          targetPaths: [cp],
+        },
+        // Even if someone injected sensitive_path:**/.env into sessionGrants, credential patterns MUST still ask!
+        new Set<string>([
+          makeSensitivePathGrantKey("**/.env"),
+          makeSensitivePathGrantKey("**/.env.*"),
+          makeSensitivePathGrantKey("**/*.pem"),
+          makeSensitivePathGrantKey("**/*id_rsa*"),
+        ]),
+      );
+      assert.equal(ev.action, "ask", `Credential file ${cp} must always ask`);
+      assert.equal(ev.riskLevel, "sensitive");
+      assert.equal(ev.rememberable, false, `Credential file ${cp} must NEVER be rememberable`);
+      assert.equal(ev.ephemeralSessionGrant, false);
+    }
+
+    // End-to-end HarnessAuthManager demotion: clicking allow_session on .env demotes to allow_once and reprompts next time!
+    const n6Auth = new HarnessAuthManager({
+      dataDir: path.join(sandboxRoot, "n6_auth"),
+      defaultAllowedDirectories: [suiteNWorkspace],
+    });
+    n6Auth.applyPreset("full-auto");
+    let prompts = 0;
+    for (const envFile of [
+      path.join(suiteNWorkspace, ".env"),
+      path.join(suiteNOutsideA, ".env"),
+    ]) {
+      const res = await n6Auth.authorize(
+        {
+          roomId: "room_n6",
+          source: "agy-acp",
+          toolName: "read_file",
+          capability: "read",
+          title: "read .env",
+          targetPaths: [envFile],
+        },
+        {
+          onPending: (req) => {
+            prompts += 1;
+            assert.equal(req.rememberable, false);
+            setTimeout(() => n6Auth.resolveRequest(req.requestId, "allow_session"), 5);
+          },
+        },
+      );
+      assert.equal(res.allowed, true);
+      assert.equal(res.decision, "allow_once", "allow_session on .env MUST demote to allow_once");
+    }
+    assert.equal(prompts, 2, "Second .env access MUST prompt again (no wildcard .env lease)");
+    assert.equal(n6Auth.listSessionGrants("room_n6").length, 0, "No .env session grant should be stored");
   });
 
   // Cleanup

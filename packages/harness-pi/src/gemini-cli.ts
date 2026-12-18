@@ -63,6 +63,14 @@ export interface RawAgyToolCallEvent {
   command?: string;
   /** True when this exact callId already passed Tedcub's interactive/policy `onPermissionRequest` gate. */
   approvedByPermissionGate?: boolean;
+  /** True when this exact callId/command is currently paused inside `onPermissionRequest` awaiting user approval. */
+  inPermissionGate?: boolean;
+  /** Raw ACP session update kind ("tool_call" vs "tool_call_update"). */
+  eventKind?: "tool_call" | "tool_call_update";
+  /** True when the update carries concrete non-empty execution output (proving execution started). */
+  hasOutput?: boolean;
+  /** True when re-evaluated after the ACP permission-handshake grace window elapsed with still no `session/request_permission`. */
+  bypassGraceElapsed?: boolean;
 }
 
 export interface AgyPermissionPrompt {
@@ -74,6 +82,8 @@ export interface AgyPermissionPrompt {
   targetPaths?: string[];
   rawInput?: Record<string, unknown>;
   rawOptions: PermissionOptionMeta[];
+  /** Invoked when secondary AI security review begins prior to presenting the approval card. */
+  onReviewing?: () => void;
   /** Invoked only when the permission check actually pauses for interactive user approval. */
   onPending?: () => void;
 }
@@ -111,7 +121,9 @@ export interface AgyCliRunOptions {
   onStatus?: (status: string) => void;
   onStep?: (step: ExecutionStep) => void;
   /** Invoked on raw ACP tool_call / tool_call_update BEFORE display truncation (for full asset capture & [x] guard). */
-  onRawToolCall?: (ev: RawAgyToolCallEvent) => { blocked?: boolean; reason?: string; abortTurn?: boolean } | void;
+  onRawToolCall?: (
+    ev: RawAgyToolCallEvent,
+  ) => { blocked?: boolean; reason?: string; abortTurn?: boolean; deferBypassCheckMs?: number } | void;
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
   onPermissionRequest?: (req: AgyPermissionPrompt) => Promise<AuthorizationResult>;
