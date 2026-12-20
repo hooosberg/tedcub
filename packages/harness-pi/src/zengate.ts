@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { ZENGATE_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
 import { findExecutableInPath } from "./external-cli.js";
+import { getGatewayPlatformAdapter } from "./platform/index.js";
 import { resolvePlatformSpawn } from "./process-guard.js";
 import {
   isManagedServiceRunning,
@@ -34,18 +34,11 @@ export interface ZenGateRuntimeInfo {
   models: ZenGateModelInfo[];
 }
 
-function getZenHome(): string {
-  if (process.env.ZEN_GATE_HOME) return process.env.ZEN_GATE_HOME;
-  if (process.platform === "win32") {
-    return path.join(
-      process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"),
-      "zen-gate",
-    );
-  }
-  return path.join(os.homedir(), "Library", "Application Support", "zen-gate");
+export function getZenHome(): string {
+  return getGatewayPlatformAdapter().getZenGateHomeDir();
 }
 
-function readZenConfig(): { port: number; mainKey: string; exists: boolean } {
+export function readZenConfig(): { port: number; mainKey: string; exists: boolean } {
   const cfgPath = path.join(getZenHome(), "config.json");
   if (!fs.existsSync(cfgPath)) {
     return { port: 8787, mainKey: "", exists: false };
@@ -62,17 +55,13 @@ function readZenConfig(): { port: number; mainKey: string; exists: boolean } {
   }
 }
 
-function findZenBinary(): string | null {
+export function findZenBinary(): string | null {
   if (process.env.ZEN_GATE_BIN && fs.existsSync(process.env.ZEN_GATE_BIN)) {
     return process.env.ZEN_GATE_BIN;
   }
   const found = findExecutableInPath("zen-gate") || findExecutableInPath("zengate");
   if (found) return found;
-  const homeBin = path.join(
-    os.homedir(),
-    "bin",
-    process.platform === "win32" ? "zen-gate.exe" : "zen-gate",
-  );
+  const homeBin = getGatewayPlatformAdapter().getZenGateDefaultBinPath();
   if (fs.existsSync(homeBin)) return homeBin;
   return null;
 }
@@ -89,12 +78,12 @@ async function isHealthOk(baseUrl: string): Promise<boolean> {
 export async function ensureZenGateRunning(options?: {
   autoStart?: boolean;
 }): Promise<ZenGateRuntimeInfo> {
-  const cfg = readZenConfig();
-  const baseUrl = `http://127.0.0.1:${cfg.port}`;
+  let cfg = readZenConfig();
+  let baseUrl = `http://127.0.0.1:${cfg.port}`;
+  const bin = findZenBinary();
   let running = await isHealthOk(baseUrl);
 
   if (!running && options?.autoStart !== false) {
-    const bin = findZenBinary();
     if (bin) {
       const zenHome = getZenHome();
       fs.mkdirSync(zenHome, { recursive: true });
@@ -117,13 +106,33 @@ export async function ensureZenGateRunning(options?: {
       child.unref();
       fs.closeSync(logFd);
 
-      for (let i = 0; i < 16 && !spawnFailed; i += 1) {
-        await new Promise((r) => setTimeout(r, 400));
+      const adapter = getGatewayPlatformAdapter();
+      for (let i = 0; i < adapter.zenGateStartMaxTicks && !spawnFailed; i += 1) {
+        await new Promise((r) => setTimeout(r, adapter.zenGatePollIntervalMs));
+        // Re-read config on each probe in case ZenGate freshly generated config.json / port / mainKey on first run
+        const freshCfg = readZenConfig();
+        if (freshCfg.exists) {
+          cfg = freshCfg;
+          baseUrl = `http://127.0.0.1:${cfg.port}`;
+        }
         if (await isHealthOk(baseUrl)) {
           running = true;
           break;
         }
       }
+    }
+  }
+
+  // First-ever launch may flush config.json slightly after /health comes up; poll briefly for mainKey
+  if (running && !cfg.mainKey) {
+    for (let i = 0; i < 8; i += 1) {
+      const freshCfg = readZenConfig();
+      if (freshCfg.mainKey) {
+        cfg = freshCfg;
+        baseUrl = `http://127.0.0.1:${cfg.port}`;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
     }
   }
 
@@ -195,7 +204,7 @@ export async function ensureZenGateRunning(options?: {
   }
 
   return {
-    detected: cfg.exists || running,
+    detected: Boolean(bin) || cfg.exists || running,
     running,
     managedByTedcub: running && isManagedServiceRunning("zengate"),
     baseUrl,

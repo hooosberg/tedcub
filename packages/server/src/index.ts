@@ -76,8 +76,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.39";
-  let build = "047";
+  let version = "0.1.40";
+  let build = "048";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -3842,6 +3842,98 @@ app.patch("/api/config/llm/modules/:id", async (c) => {
     modules: engine.getModulesPublicState(),
     providers: engine.listProviderPlugins(),
     detectedClis: detectInstalledExternalClis(),
+  });
+});
+
+app.post("/api/config/llm/modules/:id/install", async (c) => {
+  const rawId = c.req.param("id");
+  if (rawId !== "zengate" && rawId !== "ninerouter") {
+    return c.json(
+      { ok: false, error: `Module '${rawId}' does not support built-in one-click script installation.` },
+      400,
+    );
+  }
+  const targetId = rawId;
+  let body: {
+    forceReinstall?: boolean;
+    lang?: "zh" | "en";
+    activateAsDefault?: boolean;
+  } = {};
+  try {
+    body = (await c.req.json()) as typeof body;
+  } catch {
+    body = {};
+  }
+
+  return streamSSE(c, async (stream) => {
+    const abortController = new AbortController();
+    stream.onAbort(() => abortController.abort());
+
+    const writeQueue: Array<Promise<void>> = [];
+    const enqueueEvent = (eventName: string, data: unknown) => {
+      const p = stream
+        .writeSSE({
+          event: eventName,
+          data: JSON.stringify(data),
+        })
+        .catch(() => {
+          // client disconnected
+        });
+      writeQueue.push(p);
+    };
+
+    try {
+      const result = await engine.installProviderModule(
+        targetId,
+        {
+          forceReinstall: Boolean(body.forceReinstall),
+          lang: body.lang === "en" ? "en" : "zh",
+          activateAsDefault: Boolean(body.activateAsDefault),
+          signal: abortController.signal,
+        },
+        (evt) => {
+          enqueueEvent(evt.type, evt);
+        },
+      );
+
+      if (result.ok) {
+        const effective = engine.getLlmPublicConfig();
+        const fbCfg = engine.getPersistedFallbackConfig();
+        savePersistedLlmConfig({
+          mode: effective.mode,
+          baseUrl: effective.baseUrl || undefined,
+          model: effective.model,
+          modules: engine.getPersistedModulesSnapshot(),
+          fallbackModule: fbCfg.fallbackModule,
+          lastWorking: fbCfg.lastWorking,
+        });
+      }
+
+      enqueueEvent("done", {
+        type: "done",
+        ok: result.ok,
+        gateway: result.gateway,
+        installedNow: result.installedNow,
+        warning: result.warning || null,
+        error: result.error || null,
+        vcRedistNeeded: Boolean(result.vcRedistNeeded),
+        vcRedistInstalled: Boolean(result.vcRedistInstalled),
+        module: result.module || null,
+        llm: result.llm,
+        modules: result.modules,
+        providers: engine.listProviderPlugins(),
+        detectedClis: detectInstalledExternalClis(),
+      });
+    } catch (err) {
+      if (!abortController.signal.aborted) {
+        enqueueEvent("error", {
+          type: "error",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    } finally {
+      await Promise.allSettled(writeQueue);
+    }
   });
 });
 

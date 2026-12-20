@@ -1,10 +1,10 @@
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { NINEROUTER_FREE_MODELS_INTEL_ORDER } from "@chat-sop/provider-plugins";
 import { findExecutableInPath } from "./external-cli.js";
+import { getGatewayPlatformAdapter } from "./platform/index.js";
 import { resolvePlatformSpawn } from "./process-guard.js";
 import {
   isManagedServiceRunning,
@@ -29,23 +29,19 @@ export interface NineRouterRuntimeInfo {
 const CLI_TOKEN_SALT = "9r-cli-auth";
 const OPENCODE_MODELS_URL = "https://opencode.ai/zen/v1/models";
 
-// Models verified unusable or poor reasoning on OpenCode Free (avoid cluttering free list)
+// Models verified unusable, deprecated, or poor reasoning on OpenCode Free (avoid cluttering free list)
 const EXCLUDED_OPENCODE_FREE_IDS = new Set([
   "jev-1.13-free",
   "flint-v1.1-free",
   "mimo-v2.6-flash-free",
   "muse-spark-1.2-contributor-free",
   "muse-spark-1.3-contributor-free",
+  "seaglass-alpha-free",
   "union-alpha",
 ]);
 
-function getNineRouterDataDir(): string {
-  if (process.env.NINEROUTER_DATA_DIR?.trim()) return process.env.NINEROUTER_DATA_DIR.trim();
-  if (process.env.DATA_DIR?.trim()) return process.env.DATA_DIR.trim();
-  if (process.platform === "win32") {
-    return path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "9router");
-  }
-  return path.join(os.homedir(), ".9router");
+export function getNineRouterDataDir(): string {
+  return getGatewayPlatformAdapter().getNineRouterDataDir();
 }
 
 function getNineRouterPort(): number {
@@ -53,7 +49,7 @@ function getNineRouterPort(): number {
   return Number.isFinite(port) && port > 0 ? port : 20128;
 }
 
-function findNineRouterBinary(): string | null {
+export function findNineRouterBinary(): string | null {
   if (process.env.NINEROUTER_BIN?.trim()) {
     const custom = process.env.NINEROUTER_BIN.trim();
     const resolved = findExecutableInPath(custom);
@@ -317,6 +313,10 @@ export async function ensureNineRouterRunning(options?: {
           shell: launch.shell,
           windowsVerbatimArguments: launch.windowsVerbatimArguments,
           windowsHide: true,
+          env: {
+            ...process.env,
+            DATA_DIR: dataDir,
+          },
           stdio: ["ignore", logFd, logFd],
         },
       );
@@ -330,8 +330,10 @@ export async function ensureNineRouterRunning(options?: {
       child.unref();
       fs.closeSync(logFd);
 
-      for (let i = 0; i < 24 && !spawnFailed; i += 1) {
-        await new Promise((r) => setTimeout(r, 400));
+      // Cold-start wait window is governed by platform adapter (e.g. 30s on macOS for first-run sqlite/tray self-heal; 12s on Windows)
+      const adapter = getGatewayPlatformAdapter();
+      for (let i = 0; i < adapter.nineRouterColdStartMaxTicks && !spawnFailed; i += 1) {
+        await new Promise((r) => setTimeout(r, adapter.nineRouterPollIntervalMs));
         if (await isNineRouterAlive(origin)) {
           running = true;
           break;

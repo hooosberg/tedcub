@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
@@ -40,9 +41,9 @@ const MODULE_GROUPS: Array<{
   },
   {
     key: "gateway",
-    titleZh: "本地网关渠道",
-    titleEn: "Local Gateway Channels",
-    ids: ["ninerouter", "zengate"],
+    titleZh: "本地免费聚合网关（仅供测试与调试 · 支持一键安装）",
+    titleEn: "Local Free Gateways (Testing & Debugging Only · 1-Click Install)",
+    ids: ["zengate", "ninerouter"],
   },
   {
     key: "custom",
@@ -246,9 +247,21 @@ export function LlmSettingsDialog({
   const [ollamaCustomModel, setOllamaCustomModel] = useState("");
   const ollamaPullAbortRef = useRef<AbortController | null>(null);
 
+  const [gatewayInstallState, setGatewayInstallState] = useState<{
+    id: "zengate" | "ninerouter";
+    running: boolean;
+    percent: number;
+    message: string;
+    logs: Array<{ id: number; level: string; tag: string; text: string }>;
+    error?: string;
+  } | null>(null);
+  const gatewayInstallAbortRef = useRef<AbortController | null>(null);
+  const gatewayInstallSeqRef = useRef(0);
+
   useEffect(() => {
     return () => {
       ollamaPullAbortRef.current?.abort();
+      gatewayInstallAbortRef.current?.abort();
     };
   }, []);
 
@@ -521,6 +534,136 @@ export function LlmSettingsDialog({
     setOllamaPullState(null);
   };
 
+  const handleStartGatewayInstall = async (
+    id: "zengate" | "ninerouter",
+    forceReinstall = false,
+  ) => {
+    gatewayInstallAbortRef.current?.abort();
+    const controller = new AbortController();
+    gatewayInstallAbortRef.current = controller;
+    setExpandedModuleId(id);
+    setModuleNotice(null);
+    setGatewayInstallState({
+      id,
+      running: true,
+      percent: 4,
+      message: isZh
+        ? `正在启动 ${id === "zengate" ? "ZenGate" : "9Router"} 一键安装脚本…`
+        : `Starting ${id === "zengate" ? "ZenGate" : "9Router"} installer…`,
+      logs: [],
+    });
+
+    try {
+      let doneResult: {
+        ok: boolean;
+        warning: string | null;
+        error: string | null;
+      } | null = null;
+
+      await api.installProviderModuleStream(
+        id,
+        {
+          forceReinstall,
+          lang: isZh ? "zh" : "en",
+        },
+        {
+          onProgress: (ev) => {
+            setGatewayInstallState((prev) =>
+              prev && prev.id === id
+                ? {
+                    ...prev,
+                    percent: Math.max(0, Math.min(100, ev.percent)),
+                    message: ev.message || prev.message,
+                  }
+                : prev,
+            );
+          },
+          onLog: (ev) => {
+            gatewayInstallSeqRef.current += 1;
+            const seq = gatewayInstallSeqRef.current;
+            setGatewayInstallState((prev) =>
+              prev && prev.id === id
+                ? {
+                    ...prev,
+                    logs: [
+                      ...prev.logs.slice(-40),
+                      { id: seq, level: ev.level, tag: ev.tag, text: ev.text },
+                    ],
+                  }
+                : prev,
+            );
+          },
+          onDone: (ev) => {
+            doneResult = { ok: ev.ok, warning: ev.warning, error: ev.error };
+          },
+          onError: (msg) => {
+            doneResult = { ok: false, warning: null, error: msg };
+          },
+        },
+        controller.signal,
+      );
+
+      if (controller.signal.aborted) return;
+
+      await onRefreshHealth?.();
+      const finalRes = doneResult as {
+        ok: boolean;
+        warning: string | null;
+        error: string | null;
+      } | null;
+
+      if (finalRes?.ok) {
+        setGatewayInstallState((prev) =>
+          prev && prev.id === id
+            ? {
+                ...prev,
+                running: false,
+                percent: 100,
+                message: isZh ? "安装并启动完成" : "Installed & running",
+              }
+            : prev,
+        );
+        setModuleNotice({
+          id,
+          kind: finalRes.warning ? "warn" : "ok",
+          text:
+            finalRes.warning ||
+            (isZh
+              ? `${id === "zengate" ? "ZenGate" : "9Router"} 已自动安装并启动就绪，可在聊天窗口底部直接选用。`
+              : `${id === "zengate" ? "ZenGate" : "9Router"} installed and running. Ready in chat picker.`),
+        });
+      } else {
+        const errText =
+          finalRes?.error ||
+          (isZh ? "一键安装未能完成，请查看上方日志后重试。" : "Installation failed. Check logs above and retry.");
+        setGatewayInstallState((prev) =>
+          prev && prev.id === id
+            ? {
+                ...prev,
+                running: false,
+                error: errText,
+              }
+            : prev,
+        );
+        setModuleNotice({ id, kind: "warn", text: errText });
+      }
+    } catch (err) {
+      if (!controller.signal.aborted) {
+        const errText = (err as Error)?.message || (isZh ? "安装连接中断" : "Install stream interrupted");
+        setGatewayInstallState((prev) =>
+          prev && prev.id === id ? { ...prev, running: false, error: errText } : prev,
+        );
+        setModuleNotice({ id, kind: "warn", text: errText });
+      }
+    }
+  };
+
+  const handleCancelGatewayInstall = () => {
+    gatewayInstallAbortRef.current?.abort();
+    gatewayInstallAbortRef.current = null;
+    setGatewayInstallState(null);
+  };
+
   const handleSaveCustomApiModule = async (enableAfterSave: boolean) => {
     const parsedModels = Array.from(
       new Set(
@@ -622,8 +765,15 @@ export function LlmSettingsDialog({
           : meta?.presetModels || [];
     const noticeForThis = moduleNotice?.id === id ? moduleNotice : null;
     const canShowSwitch = available || enabled;
-    const setupButtonLabel =
-      lifecycle === "resident-service"
+    const isScriptInstallableGateway = id === "zengate" || id === "ninerouter";
+    const thisGatewayInstall =
+      isScriptInstallableGateway && gatewayInstallState?.id === id ? gatewayInstallState : null;
+    const isInstallingThisGateway = Boolean(thisGatewayInstall?.running);
+    const setupButtonLabel = isScriptInstallableGateway
+      ? isZh
+        ? "一键安装"
+        : "1-Click Install"
+      : lifecycle === "resident-service"
         ? isZh
           ? "安装 / 启动"
           : "Install / Start"
@@ -670,6 +820,11 @@ export function LlmSettingsDialog({
                 {isDefault && (
                   <span className="rounded-md bg-slate-900 px-1.5 py-0.5 text-[10px] font-medium text-white">
                     {isZh ? "默认" : "Default"}
+                  </span>
+                )}
+                {isScriptInstallableGateway && (
+                  <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 ring-1 ring-amber-200/70">
+                    {isZh ? "仅供测试" : "Test Only"}
                   </span>
                 )}
                 {id === "ollama" && (
@@ -810,120 +965,296 @@ export function LlmSettingsDialog({
                 </div>
               </div>
             ) : !available ? (
-              <div className="space-y-2 rounded-xl border border-amber-200/80 bg-amber-50/60 p-2.5">
+              <div className="space-y-2.5 rounded-xl border border-amber-200/80 bg-amber-50/60 p-2.5">
                 <div className="text-[11px] leading-relaxed text-amber-900">
                   {setupHint ||
                     (isZh
                       ? "本机暂未检测到该通道运行环境，安装或登录后即可开启。"
                       : "This provider runtime was not detected locally. Install or sign in first.")}
                 </div>
-                {(installCommand || loginCommand) && (
-                  <div className="space-y-1.5">
-                    {installCommand && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[9.5px] font-medium text-slate-400">
-                            {isZh ? "安装命令" : "Install"}
+
+                {isScriptInstallableGateway ? (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(gatewayInstallState?.running)}
+                        onClick={() =>
+                          void handleStartGatewayInstall(id as "zengate" | "ninerouter", false)
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-white shadow-2xs transition hover:bg-slate-800 disabled:opacity-50"
+                      >
+                        {isInstallingThisGateway ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>
+                          {isInstallingThisGateway
+                            ? isZh
+                              ? "正在自动安装…"
+                              : "Installing…"
+                            : isZh
+                              ? "一键自动安装并启动"
+                              : "One-Click Install & Start"}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRechecking || isInstallingThisGateway}
+                        onClick={() => void handleRecheckModule(id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isRechecking ? "animate-spin" : ""}`} />
+                        <span>{isZh ? "重新检测" : "Recheck"}</span>
+                      </button>
+                    </div>
+
+                    {thisGatewayInstall && (
+                      <div className="overflow-hidden rounded-xl border border-slate-800/85 bg-[#0d1117] text-slate-100">
+                        <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#161b22] px-2.5 py-1.5 text-[10.5px]">
+                          <span className="truncate text-slate-300">
+                            {thisGatewayInstall.message}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-2 font-mono">
+                            <span
+                              className={
+                                thisGatewayInstall.error
+                                  ? "text-rose-400"
+                                  : thisGatewayInstall.running
+                                    ? "text-sky-300"
+                                    : "text-emerald-400"
+                              }
+                            >
+                              {thisGatewayInstall.error
+                                ? "ERR"
+                                : `${thisGatewayInstall.percent}%`}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleCancelGatewayInstall}
+                              className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                            >
+                              {thisGatewayInstall.running
+                                ? isZh
+                                  ? "取消"
+                                  : "Cancel"
+                                : isZh
+                                  ? "关闭"
+                                  : "Dismiss"}
+                            </button>
                           </div>
-                          <code className="block truncate font-mono text-[11px] text-slate-800">
-                            {installCommand}
-                          </code>
                         </div>
+                        <div className="h-1 w-full bg-slate-800">
+                          <div
+                            className={`h-full transition-all duration-200 ${
+                              thisGatewayInstall.error
+                                ? "bg-rose-500"
+                                : thisGatewayInstall.running
+                                  ? "bg-sky-400"
+                                  : "bg-emerald-400"
+                            }`}
+                            style={{ width: `${Math.max(4, thisGatewayInstall.percent)}%` }}
+                          />
+                        </div>
+                        {thisGatewayInstall.logs.length > 0 && (
+                          <div className="max-h-32 overflow-y-auto px-2.5 py-2 font-mono text-[10.5px] leading-relaxed">
+                            {thisGatewayInstall.logs.map((line) => (
+                              <div key={line.id} className="flex items-start gap-1.5 py-0.5">
+                                <span className="shrink-0 rounded bg-slate-800 px-1 text-[9px] text-slate-400">
+                                  {line.tag}
+                                </span>
+                                <span
+                                  className={
+                                    line.level === "ok"
+                                      ? "text-emerald-300"
+                                      : line.level === "warn"
+                                        ? "text-amber-300"
+                                        : line.level === "error"
+                                          ? "text-rose-300"
+                                          : line.level === "cmd"
+                                            ? "text-sky-300"
+                                            : "text-slate-300"
+                                  }
+                                >
+                                  {line.text}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    <details className="rounded-lg border border-amber-200/70 bg-white/70 px-2.5 py-1.5 text-[10.5px] text-slate-600">
+                      <summary className="cursor-pointer select-none font-medium text-slate-600 hover:text-slate-800">
+                        {isZh ? "高级：手动命令或外部 AI 代配" : "Advanced: Manual commands / AI prompt"}
+                      </summary>
+                      <div className="mt-2 space-y-1.5">
+                        {installCommand && (
+                          <div className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2 py-1">
+                            <code className="truncate font-mono text-[10.5px] text-slate-700">
+                              {installCommand}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand(`${id}:install`, installCommand)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] text-slate-600 hover:bg-slate-100"
+                            >
+                              {copiedCmdKey === `${id}:install` ? (
+                                <Check className="h-2.5 w-2.5 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-2.5 w-2.5" />
+                              )}
+                              <span>{copiedCmdKey === `${id}:install` ? (isZh ? "已复制" : "Copied") : (isZh ? "复制" : "Copy")}</span>
+                            </button>
+                          </div>
+                        )}
                         <button
                           type="button"
-                          onClick={() => void handleCopyCommand(`${id}:install`, installCommand)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
+                          onClick={() =>
+                            void handleCopyCommand(
+                              `${id}:ai_prompt`,
+                              buildModuleAiSetupPrompt({
+                                id,
+                                title,
+                                installCommand,
+                                loginCommand,
+                                isZh,
+                              }),
+                            )
+                          }
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-medium text-slate-700 hover:bg-slate-50"
                         >
-                          {copiedCmdKey === `${id}:install` ? (
+                          {copiedCmdKey === `${id}:ai_prompt` ? (
                             <Check className="h-3 w-3 text-emerald-600" />
                           ) : (
-                            <Copy className="h-3 w-3" />
+                            <Sparkles className="h-3 w-3 text-slate-500" />
                           )}
                           <span>
-                            {copiedCmdKey === `${id}:install`
+                            {copiedCmdKey === `${id}:ai_prompt`
                               ? isZh
-                                ? "已复制"
-                                : "Copied"
+                                ? "已复制提示词"
+                                : "Copied Prompt"
                               : isZh
-                                ? "复制"
-                                : "Copy"}
+                                ? "复制外部 AI 代配提示词"
+                                : "Copy AI Setup Prompt"}
                           </span>
                         </button>
                       </div>
-                    )}
-                    {loginCommand && (
-                      <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
-                        <div className="min-w-0 flex-1">
-                          <div className="text-[9.5px] font-medium text-slate-400">
-                            {isZh ? "登录 / 启动命令" : "Sign in / Start"}
-                          </div>
-                          <code className="block truncate font-mono text-[11px] text-slate-800">
-                            {loginCommand}
-                          </code>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyCommand(`${id}:login`, loginCommand)}
-                          className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
-                        >
-                          {copiedCmdKey === `${id}:login` ? (
-                            <Check className="h-3 w-3 text-emerald-600" />
-                          ) : (
-                            <Copy className="h-3 w-3" />
-                          )}
-                          <span>
-                            {copiedCmdKey === `${id}:login`
-                              ? isZh
-                                ? "已复制"
-                                : "Copied"
-                              : isZh
-                                ? "复制"
-                                : "Copy"}
-                          </span>
-                        </button>
-                      </div>
-                    )}
+                    </details>
                   </div>
-                )}
-                <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void handleCopyCommand(
-                        `${id}:ai_prompt`,
-                        buildModuleAiSetupPrompt({
-                          id,
-                          title,
-                          installCommand,
-                          loginCommand,
-                          isZh,
-                        }),
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800"
-                  >
-                    {copiedCmdKey === `${id}:ai_prompt` ? (
-                      <>
-                        <Check className="h-3 w-3 text-emerald-400" />
-                        <span>{isZh ? "已复制，粘给外部 AI 即可" : "Copied! Paste to AI"}</span>
-                      </>
-                    ) : (
-                      <>
-                        <Sparkles className="h-3 w-3" />
-                        <span>{isZh ? "复制外部 AI 代配提示词" : "Copy AI Setup Prompt"}</span>
-                      </>
+                ) : (
+                  <>
+                    {(installCommand || loginCommand) && (
+                      <div className="space-y-1.5">
+                        {installCommand && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[9.5px] font-medium text-slate-400">
+                                {isZh ? "安装命令" : "Install"}
+                              </div>
+                              <code className="block truncate font-mono text-[11px] text-slate-800">
+                                {installCommand}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand(`${id}:install`, installCommand)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
+                            >
+                              {copiedCmdKey === `${id}:install` ? (
+                                <Check className="h-3 w-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>
+                                {copiedCmdKey === `${id}:install`
+                                  ? isZh
+                                    ? "已复制"
+                                    : "Copied"
+                                  : isZh
+                                    ? "复制"
+                                    : "Copy"}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                        {loginCommand && (
+                          <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-200/70 bg-white/90 px-2.5 py-1.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="text-[9.5px] font-medium text-slate-400">
+                                {isZh ? "登录 / 启动命令" : "Sign in / Start"}
+                              </div>
+                              <code className="block truncate font-mono text-[11px] text-slate-800">
+                                {loginCommand}
+                              </code>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => void handleCopyCommand(`${id}:login`, loginCommand)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100"
+                            >
+                              {copiedCmdKey === `${id}:login` ? (
+                                <Check className="h-3 w-3 text-emerald-600" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                              <span>
+                                {copiedCmdKey === `${id}:login`
+                                  ? isZh
+                                    ? "已复制"
+                                    : "Copied"
+                                  : isZh
+                                    ? "复制"
+                                    : "Copy"}
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                     )}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isRechecking}
-                    onClick={() => void handleRecheckModule(id)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
-                  >
-                    <RefreshCw className={`h-3 w-3 ${isRechecking ? "animate-spin" : ""}`} />
-                    <span>{isZh ? "重新检测" : "Recheck"}</span>
-                  </button>
-                </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleCopyCommand(
+                            `${id}:ai_prompt`,
+                            buildModuleAiSetupPrompt({
+                              id,
+                              title,
+                              installCommand,
+                              loginCommand,
+                              isZh,
+                            }),
+                          )
+                        }
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800"
+                      >
+                        {copiedCmdKey === `${id}:ai_prompt` ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-400" />
+                            <span>{isZh ? "已复制，粘给外部 AI 即可" : "Copied! Paste to AI"}</span>
+                          </>
+                        ) : (
+                          <>
+                            <Sparkles className="h-3 w-3" />
+                            <span>{isZh ? "复制外部 AI 代配提示词" : "Copy AI Setup Prompt"}</span>
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRechecking}
+                        onClick={() => void handleRecheckModule(id)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isRechecking ? "animate-spin" : ""}`} />
+                        <span>{isZh ? "重新检测" : "Recheck"}</span>
+                      </button>
+                    </div>
+                  </>
+                )}
               </div>
             ) : (
               <div className="space-y-2.5">
@@ -958,6 +1289,28 @@ export function LlmSettingsDialog({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {isScriptInstallableGateway && (
+                      <button
+                        type="button"
+                        disabled={Boolean(gatewayInstallState?.running) || isBusy}
+                        onClick={() =>
+                          void handleStartGatewayInstall(id as "zengate" | "ninerouter", true)
+                        }
+                        title={
+                          isZh
+                            ? "重新安装/更新二进制并补齐运行库依赖"
+                            : "Reinstall/update binary and repair runtime dependencies"
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        {isInstallingThisGateway ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Wrench className="h-3 w-3" />
+                        )}
+                        <span>{isZh ? "修复 / 重装" : "Repair"}</span>
+                      </button>
+                    )}
                     {enabled && !isDefault && (
                       <button
                         type="button"
@@ -970,6 +1323,78 @@ export function LlmSettingsDialog({
                     )}
                   </div>
                 </div>
+
+                {thisGatewayInstall && (
+                  <div className="overflow-hidden rounded-xl border border-slate-800/85 bg-[#0d1117] text-slate-100">
+                    <div className="flex items-center justify-between gap-2 border-b border-slate-800 bg-[#161b22] px-2.5 py-1.5 text-[10.5px]">
+                      <span className="truncate text-slate-300">{thisGatewayInstall.message}</span>
+                      <div className="flex shrink-0 items-center gap-2 font-mono">
+                        <span
+                          className={
+                            thisGatewayInstall.error
+                              ? "text-rose-400"
+                              : thisGatewayInstall.running
+                                ? "text-sky-300"
+                                : "text-emerald-400"
+                          }
+                        >
+                          {thisGatewayInstall.error ? "ERR" : `${thisGatewayInstall.percent}%`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleCancelGatewayInstall}
+                          className="rounded border border-slate-700 bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300 hover:bg-slate-700"
+                        >
+                          {thisGatewayInstall.running
+                            ? isZh
+                              ? "取消"
+                              : "Cancel"
+                            : isZh
+                              ? "关闭"
+                              : "Dismiss"}
+                        </button>
+                      </div>
+                    </div>
+                    <div className="h-1 w-full bg-slate-800">
+                      <div
+                        className={`h-full transition-all duration-200 ${
+                          thisGatewayInstall.error
+                            ? "bg-rose-500"
+                            : thisGatewayInstall.running
+                              ? "bg-sky-400"
+                              : "bg-emerald-400"
+                        }`}
+                        style={{ width: `${Math.max(4, thisGatewayInstall.percent)}%` }}
+                      />
+                    </div>
+                    {thisGatewayInstall.logs.length > 0 && (
+                      <div className="max-h-32 overflow-y-auto px-2.5 py-2 font-mono text-[10.5px] leading-relaxed">
+                        {thisGatewayInstall.logs.map((line) => (
+                          <div key={line.id} className="flex items-start gap-1.5 py-0.5">
+                            <span className="shrink-0 rounded bg-slate-800 px-1 text-[9px] text-slate-400">
+                              {line.tag}
+                            </span>
+                            <span
+                              className={
+                                line.level === "ok"
+                                  ? "text-emerald-300"
+                                  : line.level === "warn"
+                                    ? "text-amber-300"
+                                    : line.level === "error"
+                                      ? "text-rose-300"
+                                      : line.level === "cmd"
+                                        ? "text-sky-300"
+                                        : "text-slate-300"
+                              }
+                            >
+                              {line.text}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Ollama Thin Bridge: Single-Row Native Pull */}
                 {id === "ollama" && (
@@ -1104,6 +1529,19 @@ export function LlmSettingsDialog({
                   {isZh ? group.titleZh : group.titleEn}
                 </div>
                 <div className="space-y-1.5">{group.ids.map((id) => renderModuleCard(id))}</div>
+                {group.key === "gateway" && (
+                  <div className="flex items-start gap-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-[11px] leading-relaxed text-amber-800">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" />
+                    <div>
+                      <span className="font-semibold text-amber-900">
+                        {isZh ? "仅供测试与调试使用：" : "For testing & debugging only: "}
+                      </span>
+                      {isZh
+                        ? "ZenGate 与 9Router 为第三方开源免费模型聚合器，受上游免费额度、地域网络或模型下线影响，不保证长期稳定可用。正式日常使用建议配置本机 CLI、独立 API 或本地离线模型。"
+                        : "ZenGate and 9Router are third-party open-source free model aggregators. Availability depends on upstream free tiers and is not guaranteed. For reliable daily work, configure a local CLI, custom API key, or offline model."}
+                    </div>
+                  </div>
+                )}
               </div>
             ))}
 

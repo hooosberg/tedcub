@@ -151,6 +151,13 @@ import {
   type AutoBootstrapSummary,
 } from "./auto-bootstrap.js";
 import {
+  installNineRouterGateway,
+  installZenGateGateway,
+  type GatewayInstallEvent,
+  type GatewayInstallOptions,
+  type InstallableGatewayId,
+} from "./gateway-installer.js";
+import {
   ChannelHealthMonitor,
   formatStructuredChannelError,
   type ChannelHealthStatus,
@@ -1532,8 +1539,8 @@ export class ChatSopEngine {
     const detected = detectInstalledExternalClis();
     const detectedById = new Map(detected.map((d) => [d.id, d]));
     const orderedIds: ProviderPluginId[] = [
-      "ninerouter",
       "zengate",
+      "ninerouter",
       "gemini-cli",
       "claude-cli",
       "codex-cli",
@@ -1573,14 +1580,14 @@ export class ChatSopEngine {
               : `Connected (external) · ${models.length} free models`
             : installed
               ? "Installed · Starts on enable, stops on disable"
-              : "Not installed (`npm i -g 9router`)",
+              : "Not installed · 1-click install available",
           statusHintZh: running
             ? managed
               ? `运行中 · ${models.length} 个免费模型 · 关开关自动停服`
               : `已连接（外部进程）· ${models.length} 个免费模型`
             : installed
               ? "已安装 · 开启自动拉起，关闭自动停服"
-              : "未安装（npm i -g 9router）",
+              : "未安装 · 支持一键自动安装",
           installCommand: descriptor.installCommand,
           loginCommand: descriptor.loginCommand,
           setupHint: descriptor.setupHint,
@@ -1613,14 +1620,14 @@ export class ChatSopEngine {
               : `Connected (external) · ${models.length} free models`
             : installed
               ? "Installed · Starts on enable, stops on disable"
-              : "Not installed",
+              : "Not installed · 1-click install available",
           statusHintZh: running
             ? managed
               ? `运行中 · ${models.length} 个免费模型 · 关开关自动停服`
               : `已连接（外部进程）· ${models.length} 个免费模型`
             : installed
               ? "已安装 · 开启自动拉起，关闭自动停服"
-              : "未安装",
+              : "未安装 · 支持一键自动安装",
           installCommand: descriptor.installCommand,
           loginCommand: descriptor.loginCommand,
           setupHint: descriptor.setupHint,
@@ -1849,7 +1856,7 @@ export class ChatSopEngine {
         return {
           applied: false,
           warning:
-            "9Router 本地网关未运行。请先安装并启动 9Router（npm i -g 9router），或改开 ZenGate / 本机 CLI 模块。",
+            "9Router 本地网关尚未就绪。请展开卡片点击「一键自动安装并启动」，或改开零依赖的 ZenGate 通道。",
           module: this.getModulesPublicState().find((m) => m.id === id),
         };
       }
@@ -1863,7 +1870,8 @@ export class ChatSopEngine {
         this.moduleConfigs[id] = { ...prev, enabled: false, defaultModel: nextDefaultModel };
         return {
           applied: false,
-          warning: "ZenGate 本地网关未运行，请先启动 ZenGate 或改开 9Router / 本机 CLI 模块。",
+          warning:
+            "ZenGate 本地网关尚未就绪。请展开卡片点击「一键自动安装并启动」，或改开 9Router / 本机 CLI 模块。",
           module: this.getModulesPublicState().find((m) => m.id === id),
         };
       }
@@ -1961,6 +1969,104 @@ export class ChatSopEngine {
       ...(notice ? { notice } : {}),
       ...(serviceAction ? { serviceAction } : {}),
       module: this.getModulesPublicState().find((m) => m.id === id),
+    };
+  }
+
+  /**
+   * Native one-click script installer / repairer for local free gateways (`zengate` / `ninerouter`).
+   * Streams progress & terminal logs, starts the gateway, enables the module, and activates it if currently on demo.
+   */
+  async installProviderModule(
+    id: InstallableGatewayId,
+    options?: GatewayInstallOptions & { activateAsDefault?: boolean },
+    onEvent?: (ev: GatewayInstallEvent) => void,
+  ): Promise<{
+    ok: boolean;
+    gateway: InstallableGatewayId;
+    installedNow: boolean;
+    warning?: string;
+    error?: string;
+    vcRedistNeeded?: boolean;
+    vcRedistInstalled?: boolean;
+    module?: ProviderModulePublicState;
+    modules: ProviderModulePublicState[];
+    llm: ReturnType<ChatSopEngine["getLlmPublicConfig"]>;
+  }> {
+    if (id === "zengate") {
+      const res = await installZenGateGateway(options, onEvent);
+      if (res.zenGate) {
+        this.syncModuleStateFromZenGate(res.zenGate);
+      }
+      if (res.ok && res.zenGate && res.zenGate.running && res.zenGate.apiKey) {
+        const nextDefault =
+          this.moduleConfigs.zengate?.defaultModel ||
+          res.zenGate.defaultModel ||
+          this.getDefaultModelForMode("zengate");
+        this.moduleConfigs.zengate = {
+          ...this.moduleConfigs.zengate,
+          enabled: true,
+          defaultModel: nextDefault,
+        };
+        if (
+          options?.activateAsDefault ||
+          this.llmConfig.mode === "demo" ||
+          this.llmConfig.mode === "zengate"
+        ) {
+          this.activateModuleAsDefault("zengate", nextDefault);
+        }
+      }
+      const modules = this.getModulesPublicState();
+      return {
+        ok: res.ok,
+        gateway: id,
+        installedNow: res.installedNow,
+        warning: res.warning,
+        error: res.error,
+        module: modules.find((m) => m.id === id),
+        modules,
+        llm: this.getLlmPublicConfig(),
+      };
+    }
+
+    const res = await installNineRouterGateway(options, onEvent);
+    if (res.nineRouter) {
+      this.syncModuleStateFromNineRouter(res.nineRouter);
+    }
+    if (res.ok && res.nineRouter && res.nineRouter.running && res.nineRouter.apiKey) {
+      const preferredDefault =
+        res.nineRouter.defaultModel || this.getDefaultModelForMode("ninerouter");
+      const existingDefault = this.moduleConfigs.ninerouter?.defaultModel;
+      const nextDefault =
+        existingDefault &&
+        existingDefault !== "oc/seaglass-alpha-free" &&
+        existingDefault !== "oc/muse-ember-1.1-free"
+          ? existingDefault
+          : preferredDefault;
+      this.moduleConfigs.ninerouter = {
+        ...this.moduleConfigs.ninerouter,
+        enabled: true,
+        defaultModel: nextDefault,
+      };
+      if (
+        options?.activateAsDefault ||
+        this.llmConfig.mode === "demo" ||
+        this.llmConfig.mode === "ninerouter"
+      ) {
+        this.activateModuleAsDefault("ninerouter", nextDefault);
+      }
+    }
+    const modules = this.getModulesPublicState();
+    return {
+      ok: res.ok,
+      gateway: id,
+      installedNow: res.installedNow,
+      warning: res.warning,
+      error: res.error,
+      vcRedistNeeded: res.vcRedistNeeded,
+      vcRedistInstalled: res.vcRedistInstalled,
+      module: modules.find((m) => m.id === id),
+      modules,
+      llm: this.getLlmPublicConfig(),
     };
   }
 
@@ -2200,6 +2306,7 @@ export class ChatSopEngine {
       nineRouter: raw.nineRouter,
       zenGate: raw.zenGate,
       ollama: raw.ollama,
+      installedZenGateNow: raw.installedZenGateNow,
       installedNineRouterNow: raw.installedNineRouterNow,
       durationMs: raw.durationMs,
     };

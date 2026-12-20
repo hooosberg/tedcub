@@ -1,12 +1,14 @@
-import { spawn } from "node:child_process";
 import type { ExternalCliPluginId, ProviderPluginId } from "@chat-sop/provider-plugins";
-import { findExecutableInPath, probeExternalCliHealth } from "./external-cli.js";
+import { probeExternalCliHealth } from "./external-cli.js";
+import {
+  installNineRouterGateway,
+  installZenGateGateway,
+} from "./gateway-installer.js";
 import { ensureNineRouterRunning, type NineRouterRuntimeInfo } from "./ninerouter.js";
 import { ensureOllamaRunning, type OllamaRuntimeInfo } from "./ollama.js";
-import { killProcessTree, resolvePlatformSpawn } from "./process-guard.js";
 import { ensureZenGateRunning, type ZenGateRuntimeInfo } from "./zengate.js";
 
-export type BootstrapNodeId = "cli" | "ninerouter" | "zengate" | "ollama";
+export type BootstrapNodeId = "cli" | "zengate" | "ninerouter" | "ollama";
 export type BootstrapNodeStatus =
   | "pending"
   | "checking"
@@ -25,11 +27,12 @@ export interface AutoBootstrapSummary {
     label: string;
     version?: string;
   }>;
-  freeFallbackChain: Array<"ninerouter" | "zengate">;
+  freeFallbackChain: Array<"zengate" | "ninerouter">;
   fallbackModule: ProviderPluginId | null;
   nineRouter: NineRouterRuntimeInfo | null;
   zenGate: ZenGateRuntimeInfo | null;
   ollama: OllamaRuntimeInfo | null;
+  installedZenGateNow: boolean;
   installedNineRouterNow: boolean;
   durationMs: number;
 }
@@ -74,120 +77,6 @@ const CLI_SCAN_ORDER: Array<{ id: ExternalCliPluginId; label: string; bin: strin
   { id: "opencode-cli", label: "OpenCode CLI", bin: "opencode" },
 ];
 
-async function runStreamingCliInstall(options: {
-  bin: string;
-  args: string[];
-  displayCmd: string;
-  logTag: string;
-  timeoutMs: number;
-  extraEnv?: Record<string, string>;
-  emitLog: (level: "cmd" | "info" | "ok" | "warn" | "error", tag: string, text: string) => void;
-  signal?: AbortSignal;
-}): Promise<{ ok: boolean; error?: string }> {
-  const { bin, args, displayCmd, logTag, timeoutMs, extraEnv, emitLog, signal } = options;
-  emitLog("cmd", "INSTALL", `$ ${displayCmd}`);
-
-  return await new Promise((resolve) => {
-    const launch = resolvePlatformSpawn(bin, args);
-    const child = spawn(launch.command, launch.args, {
-      env: { ...process.env, NO_COLOR: "1", CI: "1", ...(extraEnv || {}) },
-      stdio: ["ignore", "pipe", "pipe"],
-      shell: launch.shell,
-      windowsVerbatimArguments: launch.windowsVerbatimArguments,
-      windowsHide: true,
-    });
-
-    let finished = false;
-    let lastErrorLine = "";
-    let lineCount = 0;
-
-    const finish = (res: { ok: boolean; error?: string }) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolve(res);
-    };
-
-    const onAbort = () => {
-      if (child.pid) {
-        void killProcessTree(child.pid, { graceMs: 300, detached: false });
-      } else {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-      }
-      finish({ ok: false, error: "aborted" });
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-
-    const timer = setTimeout(() => {
-      if (child.pid) {
-        void killProcessTree(child.pid, { graceMs: 300, detached: false });
-      } else {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-      }
-      finish({ ok: false, error: `install timeout (${Math.round(timeoutMs / 1000)}s)` });
-    }, timeoutMs);
-
-    const handleChunk = (buf: Buffer, isErr: boolean) => {
-      const lines = buf
-        .toString("utf8")
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      for (const line of lines) {
-        if (isErr) lastErrorLine = line.slice(0, 140);
-        if (/^npm (notice|http)/i.test(line)) continue;
-        lineCount += 1;
-        if (lineCount <= 18 || /added \d+|changed \d+|Pouring|Summary|ERR!|Error:/i.test(line)) {
-          emitLog(
-            /ERR!|Error:/i.test(line) ? "warn" : "info",
-            logTag,
-            line.slice(0, 160),
-          );
-        }
-      }
-    };
-
-    child.stdout?.on("data", (buf: Buffer) => handleChunk(buf, false));
-    child.stderr?.on("data", (buf: Buffer) => handleChunk(buf, true));
-    child.on("error", (err) => finish({ ok: false, error: err.message }));
-    child.on("close", (code) => {
-      if (code === 0) {
-        finish({ ok: true });
-      } else {
-        finish({ ok: false, error: lastErrorLine || `exit code ${code}` });
-      }
-    });
-  });
-}
-
-async function installNineRouterViaNpm(
-  emitLog: (level: "cmd" | "info" | "ok" | "warn" | "error", tag: string, text: string) => void,
-  signal?: AbortSignal,
-): Promise<{ ok: boolean; error?: string }> {
-  const npmBin = findExecutableInPath(process.platform === "win32" ? "npm.cmd" : "npm");
-  if (!npmBin) {
-    return { ok: false, error: "npm not found" };
-  }
-  return runStreamingCliInstall({
-    bin: npmBin,
-    args: ["install", "-g", "9router", "--no-audit", "--no-fund"],
-    displayCmd: "npm install -g 9router --no-audit --no-fund",
-    logTag: "NPM",
-    timeoutMs: 90_000,
-    emitLog,
-    signal,
-  });
-}
-
 export interface AutoBootstrapRawResult {
   detectedClis: Array<{
     id: ExternalCliPluginId;
@@ -197,7 +86,8 @@ export interface AutoBootstrapRawResult {
   nineRouter: NineRouterRuntimeInfo | null;
   zenGate: ZenGateRuntimeInfo | null;
   ollama: OllamaRuntimeInfo | null;
-  freeFallbackChain: Array<"ninerouter" | "zengate">;
+  freeFallbackChain: Array<"zengate" | "ninerouter">;
+  installedZenGateNow: boolean;
   installedNineRouterNow: boolean;
   durationMs: number;
 }
@@ -205,9 +95,9 @@ export interface AutoBootstrapRawResult {
 /**
  * Runs the self-driving zero-friction onboarding & environment probe pipeline:
  * 1) Scans local external CLIs (Antigravity / Claude Code / Codex / OpenCode)
- * 2) Bootstraps #1 9Router (auto-installs via npm if missing and allowed)
- * 3) Bootstraps #2 ZenGate (optional second free fallback gateway)
- * 4) Probes local Ollama CLI (zero-power offline model option; never auto-installed or mixed into fallback)
+ * 2) Bootstraps #1 ZenGate (zero-dep Go single binary; auto-installs if missing and allowed)
+ * 3) Probes #2 9Router (attaches if already installed; auto-installs only if #1 ZenGate failed so first-run stays fast and UAC-free; users can also one-click install either gateway anytime in Settings)
+ * 4) Probes local Ollama CLI (zero-power offline model option; never auto-installed)
  */
 export async function executeAutoBootstrapProbe(
   options: AutoBootstrapOptions = {},
@@ -245,21 +135,21 @@ export async function executeAutoBootstrapProbe(
     "info",
     "BOOT",
     isZh
-      ? "Tedcub 自驱动初始化启动 · 将自动扫描本机 AI 工具并串联 9Router → ZenGate 双路免费保底链（顺手探测本机离线模型）"
-      : "Tedcub self-driving bootstrap started · scanning local AI CLIs & 9Router → ZenGate free fallback chain",
+      ? "Tedcub 自驱动初始化启动 · 自动扫描本机 AI 工具，并优先配置零依赖免费网关 ZenGate（失败自动回退 9Router，同时零功耗探测本机 Ollama）"
+      : "Tedcub self-driving bootstrap started · scanning local AI CLIs & provisioning zero-dep ZenGate (with 9Router fallback and zero-power Ollama probe)",
   );
 
   // Initialize node strip
   node("cli", "pending", isZh ? "待扫描" : "Queued");
-  node("ninerouter", "pending", isZh ? "#1 免费保底" : "#1 Free Fallback");
-  node("zengate", "pending", isZh ? "#2 免费保底" : "#2 Free Fallback");
+  node("zengate", "pending", isZh ? "#1 零依赖免费" : "#1 Zero-Dep Free");
+  node("ninerouter", "pending", isZh ? "#2 免费聚合" : "#2 Free Gateway");
   node("ollama", "pending", isZh ? "离线模型（可选）" : "Offline AI (Optional)");
 
   // ---------------------------------------------------------------------------
   // Stage 1: Scan local external AI CLIs
   // ---------------------------------------------------------------------------
   progress(
-    12,
+    10,
     "scan_cli",
     isZh ? "扫描本机已有 AI CLI 工具（Antigravity / Claude / Codex / OpenCode）…" : "Scanning local AI CLIs…",
   );
@@ -322,123 +212,73 @@ export async function executeAutoBootstrapProbe(
     node(
       "cli",
       "skipped",
-      isZh ? "无外部 CLI · 由免费保底链驱动" : "No host CLI · using free chain",
+      isZh ? "无外部 CLI · 由内置免费网关驱动" : "No host CLI · using free gateway",
       0,
     );
   }
 
+  const freeFallbackChain: Array<"zengate" | "ninerouter"> = [];
+
   // ---------------------------------------------------------------------------
-  // Stage 2: #1 Primary Free Gateway — 9Router
+  // Stage 2: #1 Primary Free Gateway — ZenGate (Zero-Dependency Single Binary)
   // ---------------------------------------------------------------------------
   progress(
-    32,
-    "ninerouter",
-    isZh ? "检测第 1 顺位免费首选网关：9Router…" : "Checking #1 primary free gateway: 9Router…",
+    24,
+    "zengate",
+    isZh ? "检测第 1 顺位零依赖免费网关：ZenGate…" : "Checking #1 zero-dependency free gateway: ZenGate…",
   );
-  node("ninerouter", "checking", isZh ? "探测服务与模型池…" : "Probing daemon & models…");
-  log("cmd", "FREE#1", "$ probe 9router (http://127.0.0.1:20128/v1)");
+  node("zengate", "checking", isZh ? "探测本机 ZenGate…" : "Probing local ZenGate…");
+  log("cmd", "FREE#1", "$ probe zen-gate (http://127.0.0.1:8787/health)");
 
-  let installedNineRouterNow = false;
-  let nrInfo: NineRouterRuntimeInfo | null = null;
+  let installedZenGateNow = false;
+  let zgInfo: ZenGateRuntimeInfo | null = null;
   try {
-    nrInfo = await ensureNineRouterRunning();
+    zgInfo = await ensureZenGateRunning({ autoStart: true });
   } catch {
-    nrInfo = null;
+    zgInfo = null;
   }
 
-  if ((!nrInfo || (!nrInfo.running && !nrInfo.detected)) && allowAutoInstall && !options.signal?.aborted) {
+  if ((!zgInfo || !zgInfo.running || !zgInfo.apiKey) && allowAutoInstall && !options.signal?.aborted) {
     log(
       "info",
       "FREE#1",
       isZh
-        ? "本机尚未安装 9Router，尝试通过 npm 自动安装第 1 顺位免费网关…"
-        : "9Router not found locally; attempting automatic install via npm…",
+        ? "本机尚未就绪 ZenGate，开始一键下载单文件零依赖网关（免 Node/npm/运行库）…"
+        : "ZenGate not ready locally; downloading zero-dependency single binary…",
     );
-    progress(
-      42,
-      "ninerouter_install",
-      isZh ? "正在自动安装 9Router 免费聚合网关…" : "Installing 9Router free gateway…",
+    node("zengate", "installing", isZh ? "正在下载并校验 ZenGate…" : "Downloading & verifying ZenGate…");
+
+    const zgInstall = await installZenGateGateway(
+      { lang: options.lang, signal: options.signal },
+      (ev) => {
+        if (ev.type === "progress") {
+          const mapped = 28 + Math.round((ev.percent / 100) * 32);
+          progress(mapped, ev.stage, ev.message);
+        } else {
+          log(ev.level, ev.tag, ev.text);
+        }
+      },
     );
-    node("ninerouter", "installing", isZh ? "正在安装 npm -g 9router…" : "Installing via npm…");
-    const installRes = await installNineRouterViaNpm(log, options.signal);
-    if (installRes.ok) {
-      installedNineRouterNow = true;
-      log(
-        "ok",
-        "FREE#1",
-        isZh ? "9Router 安装完成，正在后台拉起服务并签发本地密钥…" : "9Router installed; starting daemon & provisioning key…",
-      );
-      progress(
-        54,
-        "ninerouter_start",
-        isZh ? "正在启动 9Router 服务…" : "Starting 9Router daemon…",
-      );
-      try {
-        nrInfo = await ensureNineRouterRunning();
-      } catch {
-        nrInfo = null;
-      }
+
+    if (zgInstall.ok && zgInstall.zenGate) {
+      installedZenGateNow = zgInstall.installedNow;
+      zgInfo = zgInstall.zenGate;
     } else {
       log(
         "warn",
         "FREE#1",
         isZh
-          ? `自动安装 9Router 未成功（${installRes.error || "未知原因"}），将继续检测第 2 保底通道 ZenGate`
-          : `9Router auto-install skipped (${installRes.error || "failed"}); continuing to #2 fallback ZenGate`,
+          ? `自动安装 ZenGate 未完成（${zgInstall.error || "未知原因"}），将自动回退安装第 2 通道 9Router`
+          : `ZenGate auto-install unavailable (${zgInstall.error || "failed"}); falling back to #2 gateway 9Router`,
       );
     }
-  }
-
-  const freeFallbackChain: Array<"ninerouter" | "zengate"> = [];
-  if (nrInfo && nrInfo.running && nrInfo.apiKey) {
-    freeFallbackChain.push("ninerouter");
-    log(
-      "ok",
-      "FREE#1",
-      isZh
-        ? `9Router 已就绪 · 免费模型池 ${nrInfo.models.length} 个（默认 ${nrInfo.defaultModel}）`
-        : `9Router ready · ${nrInfo.models.length} free models (default ${nrInfo.defaultModel})`,
-    );
-    node(
-      "ninerouter",
-      "ready",
-      isZh ? `已就绪 · ${nrInfo.models.length} 个免费模型` : `Ready · ${nrInfo.models.length} free models`,
-      nrInfo.models.length,
-    );
-  } else {
-    log(
-      "warn",
-      "FREE#1",
-      isZh
-        ? "9Router 暂未就绪，自动流转检测第 2 顺位保底 ZenGate…"
-        : "9Router unavailable; probing #2 fallback ZenGate…",
-    );
-    node("ninerouter", "skipped", isZh ? "未就绪（可稍后安装）" : "Not ready");
-  }
-
-  // ---------------------------------------------------------------------------
-  // Stage 3: #2 Secondary Free Gateway — ZenGate
-  // ---------------------------------------------------------------------------
-  progress(
-    64,
-    "zengate",
-    isZh ? "检测第 2 顺位免费保底网关：ZenGate…" : "Checking #2 fallback free gateway: ZenGate…",
-  );
-  node("zengate", "checking", isZh ? "探测本机 ZenGate…" : "Probing local ZenGate…");
-  log("cmd", "FREE#2", "$ probe zen-gate (http://127.0.0.1:8787/health)");
-
-  let zgInfo: ZenGateRuntimeInfo | null = null;
-  try {
-    zgInfo = await ensureZenGateRunning();
-  } catch {
-    zgInfo = null;
   }
 
   if (zgInfo && zgInfo.running && zgInfo.apiKey) {
     freeFallbackChain.push("zengate");
     log(
       "ok",
-      "FREE#2",
+      "FREE#1",
       isZh
         ? `ZenGate 已就绪 · 免费模型 ${zgInfo.models.length} 个（默认 ${zgInfo.defaultModel}）`
         : `ZenGate ready · ${zgInfo.models.length} free models (default ${zgInfo.defaultModel})`,
@@ -450,21 +290,106 @@ export async function executeAutoBootstrapProbe(
       zgInfo.models.length,
     );
   } else {
+    node("zengate", "skipped", isZh ? "未就绪（可在设置页一键安装）" : "Not ready (1-click in Settings)");
+  }
+
+  // ---------------------------------------------------------------------------
+  // Stage 3: #2 Secondary Free Gateway — 9Router
+  // - If already installed locally: start & attach it
+  // - If not installed AND #1 ZenGate failed: auto-install via npm + VC++ runtime check + wreq-js pre-warm
+  // - If #1 ZenGate is already ready: skip auto-install during onboarding to keep first-run instant & UAC-free
+  // ---------------------------------------------------------------------------
+  progress(
+    64,
+    "ninerouter",
+    isZh ? "检测第 2 免费网关：9Router…" : "Checking #2 free gateway: 9Router…",
+  );
+  node("ninerouter", "checking", isZh ? "探测本机 9Router…" : "Probing local 9Router…");
+  log("cmd", "FREE#2", "$ probe 9router (http://127.0.0.1:20128/v1)");
+
+  let installedNineRouterNow = false;
+  let nrInfo: NineRouterRuntimeInfo | null = null;
+  try {
+    nrInfo = await ensureNineRouterRunning({ autoStart: true });
+  } catch {
+    nrInfo = null;
+  }
+
+  const needFallbackNineRouterInstall =
+    (!nrInfo || !nrInfo.running || !nrInfo.apiKey) &&
+    freeFallbackChain.length === 0 &&
+    allowAutoInstall &&
+    !options.signal?.aborted;
+
+  if (needFallbackNineRouterInstall) {
     log(
       "info",
       "FREE#2",
       isZh
-        ? "未检测到本机 ZenGate 服务（可选第 2 保底），继续检查本机离线模型选项…"
-        : "ZenGate not detected (optional #2 fallback); checking local offline model option…",
+        ? "第 1 通道未就绪，自动启动 9Router 一键脚本安装（自动测速选源 + 依赖预热）…"
+        : "#1 gateway unavailable; starting automatic 9Router install (mirror select + runtime setup)…",
     );
-    node("zengate", "skipped", isZh ? "未安装（可选）" : "Not installed");
+    node("ninerouter", "installing", isZh ? "正在安装 9Router 与运行库…" : "Installing 9Router & runtime…");
+
+    const nrInstall = await installNineRouterGateway(
+      { lang: options.lang, signal: options.signal },
+      (ev) => {
+        if (ev.type === "progress") {
+          const mapped = 66 + Math.round((ev.percent / 100) * 16);
+          progress(mapped, ev.stage, ev.message);
+        } else {
+          log(ev.level, ev.tag, ev.text);
+        }
+      },
+    );
+
+    if (nrInstall.ok && nrInstall.nineRouter) {
+      installedNineRouterNow = nrInstall.installedNow;
+      nrInfo = nrInstall.nineRouter;
+    } else {
+      log(
+        "warn",
+        "FREE#2",
+        isZh
+          ? `自动安装 9Router 未完成（${nrInstall.error || "未知原因"}）`
+          : `9Router auto-install skipped (${nrInstall.error || "failed"})`,
+      );
+    }
+  }
+
+  if (nrInfo && nrInfo.running && nrInfo.apiKey) {
+    freeFallbackChain.push("ninerouter");
+    log(
+      "ok",
+      "FREE#2",
+      isZh
+        ? `9Router 已就绪 · 免费模型池 ${nrInfo.models.length} 个（默认 ${nrInfo.defaultModel}）`
+        : `9Router ready · ${nrInfo.models.length} free models (default ${nrInfo.defaultModel})`,
+    );
+    node(
+      "ninerouter",
+      "ready",
+      isZh ? `已就绪 · ${nrInfo.models.length} 个免费模型` : `Ready · ${nrInfo.models.length} free models`,
+      nrInfo.models.length,
+    );
+  } else if (freeFallbackChain.includes("zengate")) {
+    log(
+      "info",
+      "FREE#2",
+      isZh
+        ? "ZenGate 已就绪，首次引导跳过 9Router 安装（随时可在「设置 → 模型渠道」一键安装启用）"
+        : "ZenGate is ready; skipping 9Router install during onboarding (1-click install available anytime in Settings)",
+    );
+    node("ninerouter", "skipped", isZh ? "未安装（设置页可一键装）" : "Optional (1-click in Settings)");
+  } else {
+    node("ninerouter", "skipped", isZh ? "未就绪（可在设置页一键装）" : "Not ready (1-click in Settings)");
   }
 
   // ---------------------------------------------------------------------------
-  // Stage 4: Optional Offline Local Models — Pure Ollama CLI (zero auto-install, not a fallback)
+  // Stage 4: Optional Offline Local Models — Pure Ollama CLI (zero auto-install)
   // ---------------------------------------------------------------------------
   progress(
-    80,
+    84,
     "ollama",
     isZh
       ? "零功耗探测本机离线模型环境：Ollama CLI…"
@@ -484,12 +409,8 @@ export async function executeAutoBootstrapProbe(
     const countDesc = isZh
       ? `${ollamaInfo.models.length} 个本地离线模型`
       : `${ollamaInfo.models.length} local offline models`;
-    const modeSuffixZh = ollamaInfo.running
-      ? "运行中"
-      : "休眠待命 · 断网可用";
-    const modeSuffixEn = ollamaInfo.running
-      ? "running"
-      : "standby · offline-ready";
+    const modeSuffixZh = ollamaInfo.running ? "运行中" : "休眠待命 · 断网可用";
+    const modeSuffixEn = ollamaInfo.running ? "running" : "standby · offline-ready";
     log(
       "ok",
       "OFFLINE",
@@ -500,9 +421,7 @@ export async function executeAutoBootstrapProbe(
     node(
       "ollama",
       "ready",
-      isZh
-        ? `离线可用 · ${countDesc}`
-        : `Offline ready · ${countDesc}`,
+      isZh ? `离线可用 · ${countDesc}` : `Offline ready · ${countDesc}`,
       ollamaInfo.models.length,
     );
   } else if (ollamaInfo && ollamaInfo.detected) {
@@ -519,16 +438,16 @@ export async function executeAutoBootstrapProbe(
       "info",
       "OFFLINE",
       isZh
-        ? "未安装 Ollama（仅在需要纯断网离线使用时才需选装，不影响在线保底）"
+        ? "未安装 Ollama（仅在需要纯断网离线使用时才需选装，不影响在线渠道）"
         : "Ollama not installed (optional for air-gapped offline use only)",
     );
     node("ollama", "skipped", isZh ? "未安装（离线选装）" : "Not installed (offline only)", 0);
   }
 
   progress(
-    94,
+    95,
     "finalize",
-    isZh ? "正在串联多跳循环保底路由并持久化配置…" : "Wiring multi-hop fallback routing & saving config…",
+    isZh ? "正在保存已就绪的模型渠道配置…" : "Saving ready model channels configuration…",
   );
 
   return {
@@ -537,6 +456,7 @@ export async function executeAutoBootstrapProbe(
     zenGate: zgInfo,
     ollama: ollamaInfo,
     freeFallbackChain,
+    installedZenGateNow,
     installedNineRouterNow,
     durationMs: Date.now() - startedAt,
   };

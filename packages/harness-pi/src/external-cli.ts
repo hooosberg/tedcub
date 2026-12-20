@@ -338,6 +338,9 @@ export function resolveExternalCliBinary(
       "bin",
       process.platform === "win32" ? "zen-gate.exe" : "zen-gate",
     );
+    if (process.platform === "win32") {
+      return isWindowsExecutableFile(homeBin) ? homeBin : null;
+    }
     try {
       if (fs.existsSync(homeBin)) {
         fs.accessSync(homeBin, fs.constants.X_OK);

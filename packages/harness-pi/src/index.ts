@@ -14,6 +14,8 @@ export * from "./service-lifecycle.js";
 export * from "./ios-simulator-plugin.js";
 export * from "./core-capabilities.js";
 export * from "./auto-bootstrap.js";
+export * from "./platform/index.js";
+export * from "./gateway-installer.js";
 export * from "./process-guard.js";
 export * from "./resource-gate.js";
 export * from "./sensory-membrane.js";

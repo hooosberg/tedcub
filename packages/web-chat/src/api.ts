@@ -2143,6 +2143,71 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  installProviderModuleStream: async (
+    id: "zengate" | "ninerouter",
+    payload: { forceReinstall?: boolean; lang?: "zh" | "en"; activateAsDefault?: boolean },
+    handlers: {
+      onProgress?: (ev: { percent: number; stage: string; message: string }) => void;
+      onLog?: (ev: {
+        level: "cmd" | "info" | "ok" | "warn" | "error";
+        tag: string;
+        text: string;
+        ts: number;
+      }) => void;
+      onDone?: (ev: {
+        ok: boolean;
+        gateway: "zengate" | "ninerouter";
+        installedNow: boolean;
+        warning: string | null;
+        error: string | null;
+        vcRedistNeeded?: boolean;
+        vcRedistInstalled?: boolean;
+        module: ProviderModulePublicState | null;
+        llm: HealthInfo["llm"];
+        modules: ProviderModulePublicState[];
+      }) => void | Promise<void>;
+      onError?: (message: string) => void;
+    },
+    signal?: AbortSignal,
+  ) => {
+    await consumeRawSseStream(
+      `/api/config/llm/modules/${encodeURIComponent(id)}/install`,
+      payload,
+      async (ev) => {
+        if (ev.type === "progress") {
+          handlers.onProgress?.({
+            percent: Number(ev.percent) || 0,
+            stage: String(ev.stage || ""),
+            message: String(ev.message || ""),
+          });
+        } else if (ev.type === "log") {
+          handlers.onLog?.({
+            level: (ev.level || "info") as "cmd" | "info" | "ok" | "warn" | "error",
+            tag: String(ev.tag || "INFO"),
+            text: String(ev.text || ""),
+            ts: Number(ev.ts) || Date.now(),
+          });
+        } else if (ev.type === "done") {
+          await handlers.onDone?.({
+            ok: Boolean(ev.ok),
+            gateway: (ev.gateway || id) as "zengate" | "ninerouter",
+            installedNow: Boolean(ev.installedNow),
+            warning: ev.warning ? String(ev.warning) : null,
+            error: ev.error ? String(ev.error) : null,
+            vcRedistNeeded: Boolean(ev.vcRedistNeeded),
+            vcRedistInstalled: Boolean(ev.vcRedistInstalled),
+            module: ev.module || null,
+            llm: ev.llm,
+            modules: Array.isArray(ev.modules) ? ev.modules : [],
+          });
+        } else if (ev.type === "error") {
+          handlers.onError?.(String(ev.message || "Gateway install failed"));
+        }
+      },
+      signal,
+    );
+  },
+
   pullOllamaModelStream: async (
     payload: { model: string; autoSelect?: boolean; activateAsDefault?: boolean },
     handlers: {
@@ -2492,8 +2557,9 @@ export const api = {
         activeModel: string;
         enabledModules: LlmProviderMode[];
         detectedClis: Array<{ id: LlmProviderMode; label: string; version?: string }>;
-        freeFallbackChain: Array<"ninerouter" | "zengate">;
+        freeFallbackChain: Array<"zengate" | "ninerouter">;
         fallbackModule: LlmProviderMode | null;
+        installedZenGateNow?: boolean;
         installedNineRouterNow: boolean;
         durationMs: number;
       }) => void;

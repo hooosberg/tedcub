@@ -47,18 +47,19 @@ export const OPENCODE_CLI_PRESET_MODELS = [
 
 /**
  * Verified zero-cost, tool-capable OpenCode Free models via 9Router, ordered by live
- * reasoning quality, JSON adherence, and streaming tool-call speed.
+ * mainland-China reachability, reasoning quality, JSON adherence, and streaming tool-call speed.
+ * Note: `oc/muse-ember-1.1-free` returns HTTP 403 RegionError on mainland China IPs, so it is
+ * placed at the end for overseas/proxy users; `oc/seaglass-alpha-free` (HTTP 410 deprecated) removed.
  */
 export const NINEROUTER_FREE_MODELS_INTEL_ORDER = [
-  "oc/muse-ember-1.1-free",
   "oc/deepseek-v4.1-flash-free",
   "oc/nemotron-3.5-super-vl-free",
-  "oc/hy4-flash-free",
-  "oc/seaglass-alpha-free",
   "oc/subq-savant-1.4-free",
+  "oc/hy4-flash-free",
   "oc/nemotron-3.5-lightning-free",
   "oc/iceman-free",
   "oc/big-pickle",
+  "oc/muse-ember-1.1-free",
 ];
 
 /**
@@ -207,16 +208,16 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
   },
   {
     id: "ninerouter",
-    name: "Local Free Router Priority (9Router)",
-    nameZh: "本地免费聚合首选 (9Router)",
+    name: "Local Free Gateway (9Router)",
+    nameZh: "本地免费网关 (9Router)",
     shortName: "9Router",
     shortNameZh: "9Router",
     kind: "model-api",
     description:
-      "Primary zero-cost local AI gateway (OpenCode Free pool + RTK token compression), ranked by verified reasoning & tool-call capability.",
+      "Zero-cost local Node.js AI gateway (OpenCode Free pool + RTK token compression), ranked by live reachability & tool-call stability.",
     descriptionZh:
-      "首选免费本地聚合网关（免登录直通 OpenCode Free 池 + RTK 压缩省 Token），默认按实测智商与工具调用稳定性排序。",
-    defaultModel: "oc/muse-ember-1.1-free",
+      "免密钥本地免费聚合网关（直通 OpenCode Free 池 + RTK 压缩省 Token），支持设置页一键脚本安装（含国内镜像与运行库检测）。",
+    defaultModel: "oc/deepseek-v4.1-flash-free",
     presetModels: NINEROUTER_FREE_MODELS_INTEL_ORDER,
     capabilities: {
       streamingThought: true,
@@ -229,20 +230,20 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
     requiresBinary: "9router",
     installCommand: "npm install -g 9router",
     loginCommand: "9router",
-    setupHint: "Install and launch 9Router local gateway (`npm install -g 9router`) for zero-key free models.",
-    setupHintZh: "安装并启动 9Router 本地免费网关（`npm install -g 9router`）即可零密钥使用免费模型池。",
+    setupHint: "Click One-Click Install below to automatically install 9Router, runtime dependencies, and start the local gateway.",
+    setupHintZh: "点击下方「一键自动安装并启动」，Tedcub 会自动选择最快镜像安装 9Router、补齐运行库并拉起本地服务。",
   },
   {
     id: "zengate",
-    name: "Local Free Router Fallback (ZenGate)",
-    nameZh: "本地免费路由兜底 (ZenGate)",
+    name: "Local Free Gateway (ZenGate)",
+    nameZh: "本地免费网关 (ZenGate · 零依赖首选)",
     shortName: "ZenGate",
     shortNameZh: "ZenGate",
     kind: "model-api",
     description:
-      "Zero-cost local fallback gateway when 9Router or a host CLI is unavailable, powered by Tedcub's Pi Harness.",
+      "Zero-dependency Go single-binary free gateway (23+ free models, works out of the box without Node/npm/VC++ runtime), powered by Tedcub's Pi Harness.",
     descriptionZh:
-      "9Router 或宿主 CLI 不可用时的开箱兜底免费路由：对接本机 ZenGate，由 Tedcub Pi Harness 驱动完整对话与工具循环。",
+      "纯 Go 单文件零依赖免费网关（免 Node/npm/运行库、国内直连可用 23+ 免费模型），支持一键下载即开即用。",
     defaultModel: "nvidia/nemotron-3-ultra-550b-a55b:free",
     presetModels: ZENGATE_FREE_MODELS_INTEL_ORDER,
     capabilities: {
@@ -253,8 +254,9 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
       supportsApiKey: false,
       usageSemantics: "per-step",
     },
-    setupHint: "Start local ZenGate gateway on 127.0.0.1:8787 to enable fallback free models.",
-    setupHintZh: "启动本机 ZenGate 网关（127.0.0.1:8787）后即可启用兜底免费模型。",
+    requiresBinary: "zen-gate",
+    setupHint: "Click One-Click Install below to download and launch the zero-dependency ZenGate binary automatically.",
+    setupHintZh: "点击下方「一键自动安装并启动」，Tedcub 会自动下载单文件 ZenGate、校验完整性并拉起本地网关。",
   },
   {
     id: "ollama",
