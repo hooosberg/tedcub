@@ -75,6 +75,7 @@ import type {
   ManagerDispatchMode,
   PendingApprovalRequest,
   PermissionProfilePreset,
+  TaskLeaseGrant,
   WorkspaceGovernanceConfig,
 } from "@chat-sop/harness-auth";
 import type {
@@ -205,6 +206,7 @@ export type {
   PermissionProfilePreset,
   ProviderModulePublicState,
   ProviderPluginDescriptor,
+  TaskLeaseGrant,
 };
 
 export interface DetectedCliRuntime {
@@ -510,6 +512,7 @@ export interface RoomAuthSnapshot {
   focusedDirs: string[];
   inheritedFromGroupId?: string;
   sessionGrants: string[];
+  taskLease?: TaskLeaseGrant | null;
 }
 
 export interface RoomAuthResponse {
@@ -901,6 +904,7 @@ export interface GlobalTurnEventsHandlers {
   onPendingApprovalsSnapshot?: (pending: PendingApprovalRequest[]) => void;
   onPermissionRequest?: (request: PendingApprovalRequest) => void;
   onPermissionResolved?: (ev: { requestId: string; roomId?: string }) => void;
+  onTaskLeaseChanged?: (ev: { roomId: string; lease: TaskLeaseGrant | null }) => void;
   onTrafficLightUpdated?: (snapshot: TrafficLightSnapshot) => void;
 }
 
@@ -1752,6 +1756,19 @@ export const api = {
         // Ignore malformed frame
       }
     };
+    const onTaskLeaseChanged = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as { roomId?: string; lease?: TaskLeaseGrant | null };
+        if (data?.roomId) {
+          handlers.onTaskLeaseChanged?.({
+            roomId: data.roomId,
+            lease: data.lease ?? null,
+          });
+        }
+      } catch {
+        // Ignore malformed frame
+      }
+    };
     const onTrafficLightUpdated = (e: MessageEvent) => {
       try {
         const data = JSON.parse(e.data) as { trafficLight?: TrafficLightSnapshot };
@@ -1773,6 +1790,7 @@ export const api = {
     es.addEventListener("pending_approvals_snapshot", onPendingApprovalsSnapshot as EventListener);
     es.addEventListener("permission_request", onPermissionRequest as EventListener);
     es.addEventListener("permission_resolved", onPermissionResolved as EventListener);
+    es.addEventListener("task_lease_changed", onTaskLeaseChanged as EventListener);
     es.addEventListener("traffic_light_updated", onTrafficLightUpdated as EventListener);
     return () => {
       es.removeEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
@@ -1786,6 +1804,7 @@ export const api = {
       es.removeEventListener("pending_approvals_snapshot", onPendingApprovalsSnapshot as EventListener);
       es.removeEventListener("permission_request", onPermissionRequest as EventListener);
       es.removeEventListener("permission_resolved", onPermissionResolved as EventListener);
+      es.removeEventListener("task_lease_changed", onTaskLeaseChanged as EventListener);
       es.removeEventListener("traffic_light_updated", onTrafficLightUpdated as EventListener);
       es.close();
     };
@@ -2309,6 +2328,8 @@ export const api = {
       autoBindFocusDir?: boolean;
       clearSessionGrants?: boolean;
       removeSessionGrant?: string;
+      grantTaskLease?: boolean | { idleTtlMs?: number; maxDurationMs?: number; scopeLabel?: string };
+      revokeTaskLease?: boolean;
       reset?: boolean;
     },
   ) =>

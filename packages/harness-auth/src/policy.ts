@@ -70,6 +70,19 @@ export const CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS = new Set([
   "git push --force*",
 ]);
 
+/**
+ * Irreversible core disk/block-device commands that MUST ALWAYS require one-shot human
+ * confirmation even when an in-memory room Task Lease is active.
+ */
+export const CORE_IRREVERSIBLE_COMMAND_PATTERNS = new Set([
+  "mkfs*",
+  "dd if=*",
+]);
+
+export function isCoreIrreversibleCommandRule(rule: CommandRule): boolean {
+  return CORE_IRREVERSIBLE_COMMAND_PATTERNS.has(rule.pattern.trim().toLowerCase());
+}
+
 const LEGACY_HARD_DENY_NOTES = new Set([
   "",
   "默认禁止提权执行",
@@ -1125,21 +1138,232 @@ function parseAllRmTargets(segment: string): { cmd: string; recursive: boolean; 
   return targets.length > 0 ? { cmd: cmdName, recursive, targets } : null;
 }
 
+const MKTEMP_VALUE_FLAGS = new Set(["-p", "--tmpdir", "-t"]);
+
+/**
+ * Verifies whether a `mktemp` command expression unambiguously allocates a disposable file/dir
+ * inside the OS temp directory (never in a user project/Desktop/Documents path).
+ */
+function isSafeMktempCommand(expr: string, protectedWorkspaceDirs?: string[]): boolean {
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(expr), { stripSudo: false });
+  if (tokens.length === 0) return false;
+  const head = path.basename(stripLeadingBackslash(tokens[0])).toLowerCase();
+  if (head !== "mktemp") return false;
+
+  const positional: string[] = [];
+  for (let i = 1; i < tokens.length; i++) {
+    const a = tokens[i];
+    if (a === "--") {
+      positional.push(...tokens.slice(i + 1));
+      break;
+    }
+    if (a === "-p" && i + 1 < tokens.length) {
+      const dirVal = tokens[i + 1];
+      if (!isSafeDisposableTempDirPath(dirVal, protectedWorkspaceDirs)) return false;
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("--tmpdir=")) {
+      const dirVal = a.slice("--tmpdir=".length);
+      if (dirVal && !isSafeDisposableTempDirPath(dirVal, protectedWorkspaceDirs)) return false;
+      continue;
+    }
+    if (a === "--tmpdir") {
+      // Bare `--tmpdir` uses default $TMPDIR (/tmp)
+      continue;
+    }
+    if (a === "-t" && i + 1 < tokens.length) {
+      const prefix = tokens[i + 1];
+      if (!prefix || prefix.includes("/") || prefix.includes("..")) return false;
+      i += 1;
+      continue;
+    }
+    if (a.startsWith("-")) {
+      continue;
+    }
+    positional.push(a);
+  }
+
+  // No template path => mktemp uses system temp dir ($TMPDIR or /tmp)
+  if (positional.length === 0) return true;
+  if (positional.length > 1) return false;
+  const tpl = positional[0].replace(/^\$\{?TMPDIR(?::-[^}]*)?\}?\//, "/tmp/");
+  // Bare template name without `/` (e.g. `mktemp tmp.XXXXXX`) creates inside CWD, NOT /tmp — reject unless `-t`
+  if (!tpl.startsWith("/")) return false;
+  return isSafeDisposableDeleteTarget(tpl, protectedWorkspaceDirs);
+}
+
+function isSafeDisposableTempDirPath(rawDir: string, protectedWorkspaceDirs?: string[]): boolean {
+  const normalized = rawDir
+    .trim()
+    .replace(/^["']|["']$/g, "")
+    .replace(/^\$\{?TMPDIR(?::-[^}]*)?\}?/, "/tmp")
+    .replace(/\/+$/, "");
+  if (!normalized || normalized.includes("..")) return false;
+  if (normalized === "/tmp" || normalized === "/private/tmp") return true;
+  const osTmp = os.tmpdir().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (osTmp && normalized === osTmp) return true;
+  return isSafeDisposableDeleteTarget(normalized, protectedWorkspaceDirs);
+}
+
+/**
+ * Tracks strictly safe disposable temp-file variables assigned within the SAME shell command
+ * (e.g. `ASKPASS=$(mktemp /tmp/askpass.XXXXXX)` or `TMPF=/tmp/build_check.sh`) and immediately
+ * invalidates/taints a variable if it is later reassigned to any non-disposable or unknown value.
+ */
+function updateSafeTempVarsFromSegment(
+  segment: string,
+  safeTempVars: Set<string>,
+  protectedWorkspaceDirs?: string[],
+): void {
+  const trimmed = segment.trim();
+  if (!trimmed) return;
+
+  // Handle `eval` or `read` conservatively: if we see `read ... VAR`, taint those vars
+  const readMatch = trimmed.match(/^(?:builtin\s+)?read\s+(.+)$/);
+  if (readMatch) {
+    for (const tok of tokenizeSimpleShellArgs(readMatch[1])) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok)) {
+        safeTempVars.delete(tok);
+      }
+    }
+    return;
+  }
+
+  // Handle `unset VAR1 VAR2`
+  const unsetMatch = trimmed.match(/^(?:builtin\s+)?unset\s+(.+)$/);
+  if (unsetMatch) {
+    for (const tok of tokenizeSimpleShellArgs(unsetMatch[1])) {
+      if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(tok)) {
+        safeTempVars.delete(tok);
+      }
+    }
+    return;
+  }
+
+  // Parse leading shell assignments on this segment: `[export|local|readonly] VAR=VALUE`
+  // Only consider standalone assignment statements (not per-command env prefixes like `SSH_ASKPASS="$ASKPASS" ssh ...`)
+  const rawAssignMatch = trimmed.match(
+    /^(?:(?:export|local|readonly|typeset)\s+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$/,
+  );
+  if (!rawAssignMatch) return;
+  const varName = rawAssignMatch[1];
+  const rhs = rawAssignMatch[2].trim();
+
+  // Check if RHS looks like an env-prefixed command (`VAR=val cmd ...`) rather than a pure assignment
+  // by detecting unquoted whitespace after the value.
+  let quote: "'" | '"' | null = null;
+  let parenDepth = 0;
+  let hasTrailingCommand = false;
+  for (let i = 0; i < rhs.length; i++) {
+    const ch = rhs[i];
+    if (ch === "\\" && quote !== "'") {
+      i += 1;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "$" && rhs[i + 1] === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth -= 1;
+      continue;
+    }
+    if (parenDepth === 0 && /\s/.test(ch)) {
+      hasTrailingCommand = true;
+      break;
+    }
+  }
+  if (hasTrailingCommand) {
+    // Per-command environment prefix (e.g. `SSH_ASKPASS="$ASKPASS" ssh ...`) does NOT mutate the shell variable
+    return;
+  }
+
+  // Strip one layer of outer quotes around pure RHS
+  let unquotedRhs = rhs;
+  if (
+    (unquotedRhs.startsWith('"') && unquotedRhs.endsWith('"') && unquotedRhs.length >= 2) ||
+    (unquotedRhs.startsWith("'") && unquotedRhs.endsWith("'") && unquotedRhs.length >= 2)
+  ) {
+    unquotedRhs = unquotedRhs.slice(1, -1).trim();
+  }
+
+  // Case 1: `VAR=$(mktemp ...)` or `` VAR=`mktemp ...` ``
+  const subshellMatch =
+    unquotedRhs.match(/^\$\(([\s\S]+)\)$/) || unquotedRhs.match(/^`([\s\S]+)`$/);
+  if (subshellMatch?.[1]) {
+    if (isSafeMktempCommand(subshellMatch[1].trim(), protectedWorkspaceDirs)) {
+      safeTempVars.add(varName);
+    } else {
+      safeTempVars.delete(varName);
+    }
+    return;
+  }
+
+  // Case 2: Concrete literal disposable path under /tmp or $TMPDIR (e.g. `TMPF=/tmp/askpass_123.sh`)
+  const normalizedLiteral = unquotedRhs.replace(/^\$\{?TMPDIR(?::-[^}]*)?\}?\//, "/tmp/");
+  if (
+    normalizedLiteral.startsWith("/") &&
+    isSafeDisposableDeleteTarget(normalizedLiteral, protectedWorkspaceDirs)
+  ) {
+    safeTempVars.add(varName);
+    return;
+  }
+
+  // Any other reassignment taints/invalidates the variable immediately (zero smuggling!)
+  safeTempVars.delete(varName);
+}
+
 /**
  * Tier 3 Safe Disposable Cleanup Allowlist:
  * Returns true ONLY when a deletion target is unambiguously a disposable temp/cache/build artifact
- * (zero traversal `..`, zero unexpanded `$VAR`, zero wildcards, never a system/home/asset root).
+ * (zero traversal `..`, zero unexpanded `$VAR` unless tracked as a safe `mktemp`/tmp var in the
+ * same command, zero wildcards, never a system/home/asset root).
  */
 export function isSafeDisposableDeleteTarget(
   rawTarget: string,
   protectedWorkspaceDirs?: string[],
+  safeTempVars?: Set<string>,
 ): boolean {
   const trimmed = rawTarget.trim().replace(/^["']|["']$/g, "");
   if (!trimmed) return false;
-  // Never auto-allow dynamic vars, wildcards, command substitutions, or parent/current-dir wipes
-  if (/[\$`*?[\]]/.test(trimmed)) return false;
   if (trimmed === "." || trimmed === "./" || trimmed === ".." || trimmed === "../") return false;
   if (/(?:^|\/)\.\.(?:\/|$)/.test(trimmed)) return false;
+
+  // Safe tracked temp variable from the SAME command (e.g. `ASKPASS=$(mktemp /tmp/...) && ... && rm -f "$ASKPASS"`)
+  if (safeTempVars && safeTempVars.size > 0 && trimmed.startsWith("$")) {
+    const exactVarMatch = trimmed.match(/^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$/);
+    if (exactVarMatch) {
+      const v = exactVarMatch[1] || exactVarMatch[2];
+      if (v && safeTempVars.has(v)) return true;
+    }
+    const subPathMatch = trimmed.match(
+      /^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))\/([^$`*?[\]]+)$/,
+    );
+    if (subPathMatch) {
+      const v = subPathMatch[1] || subPathMatch[2];
+      const sub = subPathMatch[3];
+      if (v && safeTempVars.has(v) && sub && !/(?:^|\/)\.\.(?:\/|$)/.test(sub)) {
+        return true;
+      }
+    }
+  }
+
+  // Never auto-allow dynamic vars, wildcards, command substitutions, or parent/current-dir wipes
+  if (/[\$`*?[\]]/.test(trimmed)) return false;
 
   const isTilde = trimmed.startsWith("~/");
   const isAbs = trimmed.startsWith("/") || isTilde;
@@ -1291,6 +1515,7 @@ function detectInlineScriptDeletion(
 function detectNonDisposableDeletionInSegment(
   segment: string,
   allowedDirs: string[],
+  safeTempVars?: Set<string>,
 ): DestructiveDeletionMatch | null {
   const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
   if (tokens.length === 0) return null;
@@ -1299,7 +1524,9 @@ function detectNonDisposableDeletionInSegment(
   // 1. rm / unlink / shred / srm
   const rmParsed = parseAllRmTargets(segment);
   if (rmParsed) {
-    const riskyTargets = rmParsed.targets.filter((t) => !isSafeDisposableDeleteTarget(t, allowedDirs));
+    const riskyTargets = rmParsed.targets.filter(
+      (t) => !isSafeDisposableDeleteTarget(t, allowedDirs, safeTempVars),
+    );
     if (riskyTargets.length > 0) {
       const label = rmParsed.recursive ? `${rmParsed.cmd} -rf` : rmParsed.cmd;
       return {
@@ -1314,7 +1541,9 @@ function detectNonDisposableDeletionInSegment(
   // 2. find ... -delete / -exec rm|shred|unlink
   const findRoots = parseCatastrophicFindTargets(segment);
   if (findRoots.length > 0) {
-    const riskyRoots = findRoots.filter((r) => !isSafeDisposableDeleteTarget(r, allowedDirs));
+    const riskyRoots = findRoots.filter(
+      (r) => !isSafeDisposableDeleteTarget(r, allowedDirs, safeTempVars),
+    );
     if (riskyRoots.length > 0) {
       return {
         rule: "destructive-delete (find -delete)",
@@ -1333,7 +1562,7 @@ function detectNonDisposableDeletionInSegment(
     if (hasDeleteFlag) {
       const positional = tokens.slice(1).filter((a) => !a.startsWith("-"));
       const dest = positional[positional.length - 1] || "";
-      if (!dest || !isSafeDisposableDeleteTarget(dest, allowedDirs)) {
+      if (!dest || !isSafeDisposableDeleteTarget(dest, allowedDirs, safeTempVars)) {
         return {
           rule: "destructive-delete (rsync --delete)",
           reason: `普通删除安全门拦截：rsync --delete 将同步清除目标目录多余文件${dest ? `（${dest}）` : ""}，需逐次人工二次确认`,
@@ -1448,8 +1677,10 @@ function detectNonDisposableDeletion(
   command: string,
   allowedDirs: string[],
 ): DestructiveDeletionMatch | null {
+  const safeTempVars = new Set<string>();
   for (const seg of extractExecutableShellSegments(command)) {
-    const hit = detectNonDisposableDeletionInSegment(seg, allowedDirs);
+    updateSafeTempVarsFromSegment(seg, safeTempVars, allowedDirs);
+    const hit = detectNonDisposableDeletionInSegment(seg, allowedDirs, safeTempVars);
     if (hit) return hit;
   }
   return null;
@@ -1742,6 +1973,10 @@ export interface PolicyEvaluation {
   matchedRule?: string;
   rememberable?: boolean;
   ephemeralSessionGrant?: boolean;
+  /** True when the user can grant an in-memory Task Lease ("本段任务临时通行") from this prompt. */
+  taskLeaseEligible?: boolean;
+  /** True when this request was auto-allowed by an active in-memory room Task Lease. */
+  taskLeaseUsed?: boolean;
   remoteHost?: string;
 }
 
@@ -2795,7 +3030,9 @@ export function evaluatePolicy(
   input: PermissionCheckInput,
   sessionGrants?: Set<string>,
   readOnlyAllowedDirectories?: string[],
+  options?: { activeTaskLease?: boolean },
 ): PolicyEvaluation {
+  const activeTaskLease = Boolean(options?.activeTaskLease);
   const capability = input.capability || inferCapabilityFromTool(input.toolName, input.title);
   const normalizedCmd = (input.command || "").trim();
   const remoteAnalysis =
@@ -3009,9 +3246,43 @@ export function evaluatePolicy(
     ? Array.from(new Set([...targetPaths, ...matchedDestructiveDelete.targets]))
     : targetPaths;
 
+  const hasCredentialPattern = matchedSensitivePatterns.some(isCredentialSecretPattern);
+  const hasCoreIrreversibleCmd = Boolean(
+    matchedHighRiskCmd && isCoreIrreversibleCommandRule(matchedHighRiskCmd),
+  );
+  const readOnlyDirsForDenyCheck = capability === "read" ? readOnlyAllowedDirectories || [] : [];
+  const effectiveAllowedForDenyCheck =
+    policy.allowedDirectories.length > 0
+      ? [...policy.allowedDirectories, ...readOnlyDirsForDenyCheck]
+      : [];
+  const externalDirExplicitDeny =
+    policy.capabilities.external_directory === "deny" &&
+    effectiveAllowedForDenyCheck.length > 0 &&
+    targetPaths.some(
+      (p) =>
+        !tempApprovedSensitivePaths.has(p) &&
+        !isInsideAllowedDirectories(p, effectiveAllowedForDenyCheck) &&
+        !isCoveredByExternalDirSessionGrants(p, sessionGrants),
+    );
+  const canUseTaskLeaseForGate =
+    !hasCredentialPattern && !hasCoreIrreversibleCmd && !externalDirExplicitDeny;
+
+  const allowViaTaskLease = (gateLabel: string, paths: string[]): PolicyEvaluation => ({
+    action: "allow",
+    capability,
+    reason: `命中本段任务临时通行证（放行：${gateLabel}；核心禁区、磁盘格式化与密钥仍强拦）`,
+    grantKey: "task_lease:active",
+    targetPaths: paths,
+    taskLeaseUsed: true,
+    ...(remoteAnalysis ? { remoteHost: remoteAnalysis.remoteHost } : {}),
+  });
+
   if (unapprovedSensitivePatterns.length > 0 && (matchedHighRiskCmd || matchedDestructiveDelete)) {
     const joinedSensitive = unapprovedSensitivePatterns.join("、");
     const riskRule = matchedHighRiskCmd?.pattern || matchedDestructiveDelete!.rule;
+    if (activeTaskLease && canUseTaskLeaseForGate) {
+      return allowViaTaskLease(`${joinedSensitive} · ${riskRule}`, mergedTargetPaths);
+    }
     return {
       action: "ask",
       capability,
@@ -3022,21 +3293,24 @@ export function evaluatePolicy(
       matchedRule: `${joinedSensitive} · ${riskRule}`,
       rememberable: false,
       ephemeralSessionGrant: false,
+      taskLeaseEligible: canUseTaskLeaseForGate,
     };
   }
 
   if (unapprovedSensitivePatterns.length > 0) {
     const joinedSensitive = unapprovedSensitivePatterns.join("、");
-    const hasCredentialPattern = matchedSensitivePatterns.some(isCredentialSecretPattern);
     // Only allow in-memory temporary rule grant when the entire request matches a single
     // non-credential directory rule (e.g. `~/.ssh` for config/known_hosts).
     // Credential/secret file patterns (`**/.env`, `**/.env.*`, `**/*id_rsa*`, `**/*.pem`) MUST
-    // ALWAYS require one-shot confirmation (`rememberable: false`) so approving one project's
-    // `.env` can never silently unlock `.env` files across all other projects on the machine.
+    // ALWAYS require one-shot confirmation (`rememberable: false`, `taskLeaseEligible: false`) so
+    // approving one project's `.env` or holding a Task Lease can never silently unlock secrets.
     const canTempGrant =
       !hasCredentialPattern &&
       matchedSensitivePatterns.length === 1 &&
       unapprovedSensitivePatterns.length === 1;
+    if (activeTaskLease && canUseTaskLeaseForGate) {
+      return allowViaTaskLease(`敏感目录规则 ${joinedSensitive}`, mergedTargetPaths);
+    }
     return {
       action: "ask",
       capability,
@@ -3049,10 +3323,14 @@ export function evaluatePolicy(
       matchedRule: joinedSensitive,
       rememberable: canTempGrant,
       ephemeralSessionGrant: canTempGrant,
+      taskLeaseEligible: canUseTaskLeaseForGate,
     };
   }
 
   if (matchedHighRiskCmd) {
+    if (activeTaskLease && canUseTaskLeaseForGate) {
+      return allowViaTaskLease(`运维命令 ${matchedHighRiskCmd.pattern}`, mergedTargetPaths);
+    }
     return {
       action: "ask",
       capability,
@@ -3065,10 +3343,14 @@ export function evaluatePolicy(
       matchedRule: matchedHighRiskCmd.pattern,
       rememberable: false,
       ephemeralSessionGrant: false,
+      taskLeaseEligible: canUseTaskLeaseForGate,
     };
   }
 
   if (matchedDestructiveDelete) {
+    if (activeTaskLease && canUseTaskLeaseForGate) {
+      return allowViaTaskLease(matchedDestructiveDelete.rule, mergedTargetPaths);
+    }
     return {
       action: "ask",
       capability,
@@ -3079,6 +3361,7 @@ export function evaluatePolicy(
       matchedRule: matchedDestructiveDelete.rule,
       rememberable: false,
       ephemeralSessionGrant: false,
+      taskLeaseEligible: canUseTaskLeaseForGate,
     };
   }
 
@@ -3098,16 +3381,20 @@ export function evaluatePolicy(
           remoteHost: remoteAnalysis.remoteHost,
         };
       }
+      if (activeTaskLease && canUseTaskLeaseForGate) {
+        return allowViaTaskLease(`远程主机 ${remoteAnalysis.remoteHost} 运维`, targetPaths);
+      }
       return {
         action: "ask",
         capability,
-        reason: `远程主机（${remoteAnalysis.remoteHost}，非本机）高危运维确认：${remoteRisk.label}。可单次放行，或在本聊天临时授权该远程主机运维（仅内存生效、重启自动回收）。`,
+        reason: `远程主机（${remoteAnalysis.remoteHost}，非本机）高危运维确认：${remoteRisk.label}。可单次放行、临时授权该远程主机，或开启本段任务临时通行（仅内存生效、自动回收）。`,
         grantKey: remoteGrantKey,
         targetPaths,
         riskLevel: "high",
         matchedRule: `remote:${remoteAnalysis.remoteHost} · ${remoteRisk.tag}`,
         rememberable: true,
         ephemeralSessionGrant: true,
+        taskLeaseEligible: canUseTaskLeaseForGate,
         remoteHost: remoteAnalysis.remoteHost,
       };
     }
@@ -3159,6 +3446,9 @@ export function evaluatePolicy(
       };
     }
     if (extAction === "ask") {
+      if (activeTaskLease) {
+        return allowViaTaskLease("白名单外目录访问", targetPaths);
+      }
       const uniqueOutsideDirs = Array.from(
         new Set(outsidePaths.map(resolvePathParentDirForGrant).filter(Boolean)),
       );
@@ -3174,6 +3464,7 @@ export function evaluatePolicy(
           : `${input.source}:external_directory:multi`,
         targetPaths,
         ...(singleOutsideDir ? {} : { rememberable: false }),
+        taskLeaseEligible: true,
       };
     }
   }
@@ -3214,12 +3505,16 @@ export function evaluatePolicy(
           }
         }
       } else {
+        if (matchedRule.action === "ask" && activeTaskLease) {
+          return allowViaTaskLease(`命令规则 ${matchedRule.pattern}`, targetPaths);
+        }
         return {
           action: matchedRule.action,
           capability,
           reason: matchedRule.note || `命中命令策略（${matchedRule.pattern}）`,
           grantKey,
           targetPaths,
+          ...(matchedRule.action === "ask" ? { taskLeaseEligible: true } : {}),
         };
       }
     }
@@ -3237,11 +3532,16 @@ export function evaluatePolicy(
     };
   }
 
+  if (activeTaskLease) {
+    return allowViaTaskLease(`常规工具确认（${capability}）`, targetPaths);
+  }
+
   return {
     action: "ask",
     capability,
     reason: `操作「${input.title}」需经您确认后执行`,
     grantKey,
     targetPaths,
+    taskLeaseEligible: true,
   };
 }

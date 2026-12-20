@@ -2185,6 +2185,13 @@ app.get("/api/rooms/turn-events", (c) => {
                 data: JSON.stringify(ev),
               }),
             );
+          } else if (ev.type === "task_lease_changed") {
+            enqueue(() =>
+              stream.writeSSE({
+                event: "task_lease_changed",
+                data: JSON.stringify(ev),
+              }),
+            );
           }
         });
         unsubTrafficLight = resourceGate.subscribe((snapshot) => {
@@ -4498,7 +4505,7 @@ app.post("/api/auth/pending/:requestId/resolve", async (c) => {
   const requestId = c.req.param("requestId");
   const body = await c.req.json();
   const decision = String(body?.decision || "deny") as ApprovalDecision;
-  if (!["allow_once", "allow_session", "allow_always", "deny"].includes(decision)) {
+  if (!["allow_once", "allow_session", "allow_task_lease", "allow_always", "deny"].includes(decision)) {
     return c.json({ error: "Invalid approval decision" }, 400);
   }
   const targetRoomId = engine.authManager

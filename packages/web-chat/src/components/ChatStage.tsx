@@ -44,6 +44,7 @@ import {
   type PermissionProfilePreset,
   type Persona,
   type SopHubSnapshot,
+  type TaskLeaseGrant,
   type VirtualRoom,
 } from "../api";
 import {
@@ -65,6 +66,7 @@ import {
   type InteractivePromptSubmitDetail,
 } from "./InteractivePromptTray";
 import { TaskPlanTray, type LiveTaskPlanState } from "./TaskPlanTray";
+import { TaskLeaseBanner } from "./TaskLeaseBanner";
 import {
   extractArtifactsFromMessage,
   isLikelyLocalFilePath,
@@ -151,6 +153,8 @@ interface ChatStageProps {
   ) => void | Promise<void>;
   onDismissInteractivePrompt?: () => void;
   pendingApprovals?: PendingApprovalRequest[];
+  activeTaskLease?: TaskLeaseGrant | null;
+  onRevokeTaskLease?: () => Promise<void> | void;
   streamingPersona?: Persona | null;
   streamingBadgeText?: string | null;
   streamingStartedAt?: number | null;
@@ -1102,6 +1106,8 @@ export function ChatStage({
   onSubmitInteractivePrompt,
   onDismissInteractivePrompt,
   pendingApprovals = [],
+  activeTaskLease = null,
+  onRevokeTaskLease,
   streamingPersona,
   streamingBadgeText = null,
   streamingStartedAt = null,
@@ -2664,13 +2670,24 @@ export function ChatStage({
         </div>
       )}
 
-      {/* Message Stream */}
-      <section
-        ref={scrollContainerRef}
-        onScroll={handleScroll}
-        style={{ overflowAnchor: "none" }}
-        className="w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 pb-12 sm:px-6 lg:px-8"
-      >
+      {/* Message Stream + Top Floating Task Lease Pill */}
+      <div className="relative flex min-h-0 w-full flex-1 flex-col">
+        {activeTaskLease && onRevokeTaskLease && (
+          <TaskLeaseBanner
+            roomId={room.id}
+            lease={activeTaskLease}
+            language={language}
+            onRevoke={onRevokeTaskLease}
+          />
+        )}
+        <section
+          ref={scrollContainerRef}
+          onScroll={handleScroll}
+          style={{ overflowAnchor: "none" }}
+          className={`w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pb-12 sm:px-6 lg:px-8 ${
+            activeTaskLease && onRevokeTaskLease ? "pt-12" : "pt-5"
+          }`}
+        >
         <div
           ref={scrollContentRef}
           className="mx-auto flex min-h-[calc(100%+1px)] w-full min-w-0 flex-col gap-4"
@@ -3033,7 +3050,8 @@ export function ChatStage({
             </div>
           )}
         </div>
-      </section>
+        </section>
+      </div>
 
       {/* Codex-style Minimalist Bottom Composer + Seamless Top-Docked Drawer (Steps / Interactive Q&A) */}
       <footer className="w-full min-w-0 shrink-0 bg-gradient-to-t from-[#f8fafc] via-[#f8fafc] to-transparent px-3 pb-4 pt-1.5 max-md:pb-[calc(1rem+env(safe-area-inset-bottom,0px))] sm:px-6 lg:px-8">

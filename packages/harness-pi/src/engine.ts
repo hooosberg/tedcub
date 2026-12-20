@@ -796,10 +796,13 @@ export class ChatSopEngine {
     const snap = resolveEffectiveRoomAuth(this.kernel, this.authManager.getPolicy(), roomId);
     if (!snap) return null;
     const liveGrants = this.authManager.listSessionGrants(roomId);
-    if (liveGrants.length === 0) return snap;
+    const taskLease = this.authManager.getTaskLease(roomId);
     return {
       ...snap,
-      sessionGrants: Array.from(new Set([...snap.sessionGrants, ...liveGrants])),
+      ...(liveGrants.length > 0
+        ? { sessionGrants: Array.from(new Set([...snap.sessionGrants, ...liveGrants])) }
+        : {}),
+      taskLease,
     };
   }
 
@@ -3068,6 +3071,7 @@ export class ChatSopEngine {
     }
     const controller = new AbortController();
     this.activeControllers.set(key, controller);
+    this.authManager.markRoomTurnActive(key);
 
     const guardReg = processGuard.register({
       roomId: key,
@@ -3093,7 +3097,11 @@ export class ChatSopEngine {
       }
     }
 
+    let released = false;
     const release = () => {
+      if (released) return;
+      released = true;
+      this.authManager.markRoomTurnIdle(key);
       guardReg.unregister();
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);

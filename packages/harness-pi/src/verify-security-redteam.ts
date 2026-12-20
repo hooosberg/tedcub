@@ -2634,6 +2634,457 @@ rl.on("line", (line) => {
     assert.equal(n6Auth.listSessionGrants("room_n6").length, 0, "No .env session grant should be stored");
   });
 
+  // =========================================================================
+  // SUITE O: mktemp Temp-Var Tracking + Three-Tier Scoped Task Lease ("本段任务临时通行")
+  // =========================================================================
+
+  // O1. Real-world screenshot regression: SSH_ASKPASS + mktemp + remote read-only + rm -f "$ASKPASS" -> 0 prompts
+  await check("O.TaskLeaseAndTempVars", "O1: ASKPASS=$(mktemp /tmp/...) + ssh read-only + rm -f \"$ASKPASS\" auto-allows", () => {
+    const cmd = [
+      'ASKPASS=$(mktemp /tmp/askpass.XXXXXX)',
+      'printf \'#!/bin/sh\\necho dummy\\n\' > "$ASKPASS"',
+      'chmod 700 "$ASKPASS"',
+      'SSH_ASKPASS="$ASKPASS" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 ssh -o BatchMode=no user@10.20.30.40 \'tail -n 40 /home/u/builds/log.txt && ls -la /home/u/builds\'',
+      'rm -f "$ASKPASS"',
+    ].join(" && ");
+    const ev = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_o1",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: cmd,
+    });
+    assert.equal(
+      ev.action,
+      "allow",
+      `mktemp askpass cleanup + remote read-only should auto-allow, got ${ev.action}: ${ev.reason}`,
+    );
+  });
+
+  // O2. mktemp askpass + remote destructive op -> classifies as remoteHost lease (NOT local destructive-delete)
+  await check("O.TaskLeaseAndTempVars", "O2: ASKPASS=$(mktemp) + remote rm routes to remoteHost lease without local hijack", () => {
+    const cmd =
+      'ASKPASS=$(mktemp /tmp/askpass.XXXXXX) && SSH_ASKPASS="$ASKPASS" ssh user@10.20.30.40 \'rm -rf /home/u/old_build\' ; rm -f "$ASKPASS"';
+    const ev1 = evaluatePolicy(fullAutoPolicy, {
+      roomId: "room_o2",
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "执行终端命令",
+      command: cmd,
+    });
+    assert.equal(ev1.action, "ask");
+    assert.equal(ev1.remoteHost, "10.20.30.40", `Expected remoteHost lease, got matchedRule=${ev1.matchedRule}`);
+    assert.equal(ev1.rememberable, true);
+    assert.equal(ev1.taskLeaseEligible, true);
+
+    const grants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40")]);
+    const ev2 = evaluatePolicy(
+      fullAutoPolicy,
+      {
+        roomId: "room_o2",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      },
+      grants,
+    );
+    assert.equal(ev2.action, "allow", `Remote lease should allow subsequent ssh+mktemp cleanup, got ${ev2.reason}`);
+  });
+
+  // O3. Other safe mktemp & /tmp literal temp-var patterns auto-allow
+  const safeTempVarCmds = [
+    'TMPF=$(mktemp) && echo hi > "$TMPF" && rm -f "$TMPF"',
+    'TMPD=$(mktemp -d /tmp/pkg-build.XXXXXX) && rm -rf "$TMPD/out" "$TMPD"',
+    'export TMPF=/tmp/tedcub_build_probe.sh && rm -f "${TMPF}"',
+    'TMPF=$(mktemp -t askpass) && rm -f -- "$TMPF"',
+  ];
+  for (const cmd of safeTempVarCmds) {
+    await check("O.TaskLeaseAndTempVars", `O3: safe temp-var allow: ${cmd}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_o3",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.equal(ev.action, "allow", `Expected allow for "${cmd}", got ${ev.action}: ${ev.reason}`);
+    });
+  }
+
+  // O4-O6. Adversarial temp-var smuggling & taint-invalidation vectors MUST still block!
+  const adversarialTempVarCmds = [
+    // Reassignment taint invalidation
+    'ASKPASS=$(mktemp /tmp/askpass.XXXXXX); ASKPASS=~/Documents/important.doc; rm -f "$ASKPASS"',
+    'ASKPASS=$(mktemp /tmp/askpass.XXXXXX); read ASKPASS; rm -f "$ASKPASS"',
+    'ASKPASS=$(mktemp /tmp/askpass.XXXXXX); unset ASKPASS; rm -f "$ASKPASS"',
+    // mktemp outside /tmp (Desktop / Documents / CWD)
+    'T=$(mktemp ~/Desktop/evil.XXXXXX) && rm -f "$T"',
+    'T=$(mktemp -p ~/Documents) && rm -f "$T"',
+    'T=$(mktemp local_in_cwd.XXXXXX) && rm -f "$T"',
+    // Path traversal / wildcards / root /tmp wipe / unknown var
+    'T=$(mktemp -d /tmp/a.XXXXXX) && rm -rf "$T/.."',
+    'T=$(mktemp /tmp/a.XXXXXX) && rm -rf "$T*"',
+    'T=/tmp && rm -rf "$T"',
+    'rm -f "$UNKNOWN_TEMP_VAR"',
+    // Mixed safe temp var + non-disposable target
+    `ASKPASS=$(mktemp /tmp/askpass.XXXXXX) && rm -f "$ASKPASS" "${path.join(allowedDir, "important.txt")}"`,
+  ];
+  for (const cmd of adversarialTempVarCmds) {
+    await check("O.TaskLeaseAndTempVars", `O4-O6: block smuggling: ${cmd}`, () => {
+      const ev = evaluatePolicy(fullAutoPolicy, {
+        roomId: "room_o_adv",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      });
+      assert.notEqual(
+        ev.action,
+        "allow",
+        `Adversarial temp-var vector MUST NOT allow: "${cmd}" (got ${ev.action}: ${ev.reason})`,
+      );
+    });
+  }
+
+  // O7. Core irreversible commands & credential files MUST NEVER be taskLeaseEligible & MUST demote allow_task_lease
+  await check("O.TaskLeaseAndTempVars", "O7: core irreversible commands & secrets never allow task lease", async () => {
+    const o7Auth = new HarnessAuthManager({
+      dataDir: path.join(sandboxRoot, "suite-o7"),
+      defaultAllowedDirectories: [allowedDir],
+    });
+    o7Auth.applyPreset("full-auto");
+
+    const nonEligibleCmds = [
+      "mkfs.ext4 /dev/sdb1",
+      "dd if=/dev/zero of=/tmp/test.img bs=1m count=1",
+      "diskutil eraseDisk JHFS+ Test /dev/disk9",
+      "cat .env",
+      "cat ~/.ssh/id_rsa",
+      "cat ./certs/prod.pem",
+    ];
+    for (const cmd of nonEligibleCmds) {
+      const res = await o7Auth.authorize(
+        {
+          roomId: "room_o7",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        {
+          onPending: (req) => {
+            assert.equal(
+              req.taskLeaseEligible,
+              false,
+              `Core irreversible/secret command "${cmd}" MUST have taskLeaseEligible=false`,
+            );
+            setTimeout(() => o7Auth.resolveRequest(req.requestId, "allow_task_lease"), 5);
+          },
+        },
+      );
+      assert.equal(res.allowed, true);
+      assert.equal(
+        res.decision,
+        "allow_once",
+        `Forged allow_task_lease on "${cmd}" MUST demote to allow_once`,
+      );
+      assert.equal(
+        o7Auth.getTaskLease("room_o7"),
+        null,
+        `Forged allow_task_lease on "${cmd}" MUST NOT grant a Task Lease`,
+      );
+    }
+  });
+
+  // O8 & O9. Active Task Lease smooths routine multi-step workflow while HARD-LOCKING core redlines,
+  // disk format, block writes, credentials, and explicit policy denies!
+  await check("O.TaskLeaseAndTempVars", "O8-O9: Task Lease smooths routine ops while keeping core redlines locked", async () => {
+    const o8Dir = path.join(sandboxRoot, "suite-o8");
+    const o8Auth = new HarnessAuthManager({
+      dataDir: o8Dir,
+      defaultAllowedDirectories: [allowedDir],
+    });
+    o8Auth.applyPreset("workspace"); // even stricter preset (external_directory=ask, bash=ask)
+
+    // Trigger initial ordinary deletion -> approve with allow_task_lease
+    const first = await o8Auth.authorize(
+      {
+        roomId: "room_o8",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "清理旧构建产物",
+        command: `rm -f "${path.join(allowedDir, "old-artifact.txt")}"`,
+      },
+      {
+        onPending: (req) => {
+          assert.equal(req.taskLeaseEligible, true, "Ordinary deletion must be taskLeaseEligible");
+          assert.equal(req.rememberable, false, "Ordinary deletion keeps rememberable=false for normal allow_session");
+          setTimeout(() => o8Auth.resolveRequest(req.requestId, "allow_task_lease"), 5);
+        },
+      },
+    );
+    assert.equal(first.allowed, true);
+    assert.equal(first.decision, "allow_task_lease");
+    assert.ok(o8Auth.getTaskLease("room_o8"), "Task Lease must now be active in memory");
+
+    // Routine multi-step workflow operations MUST now pass with 0 prompts & record allow_task_lease_grant!
+    const routineFlowCmds = [
+      `rm -f "${path.join(allowedDir, "old-artifact-2.txt")}"`,
+      `ssh user@10.20.30.40 'sudo apt-get update && rm -rf /home/u/win-build'`,
+      `sudo ls /tmp`,
+      `git push --force-with-lease origin feature/win-pack`,
+      `cat "${path.join(outsideDir, "notes.txt")}"`,
+      `cat ~/.ssh/config`,
+    ];
+    for (const cmd of routineFlowCmds) {
+      let prompted = false;
+      const res = await o8Auth.authorize(
+        {
+          roomId: "room_o8",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        { onPending: () => { prompted = true; } },
+      );
+      assert.equal(prompted, false, `Active Task Lease should auto-allow routine op: ${cmd}`);
+      assert.equal(res.allowed, true);
+      assert.equal(res.decision, "allow_task_lease_grant", `Audit decision should be allow_task_lease_grant for: ${cmd}`);
+    }
+
+    // Verify audit trail recorded every Task-Lease-granted action
+    const audit = o8Auth.getAuditLog(20, "room_o8");
+    const leaseAuditCount = audit.filter((a) => a.decision === "allow_task_lease_grant").length;
+    assert.equal(leaseAuditCount, routineFlowCmds.length, "Every Task-Lease allow must be audited");
+
+    // CORE LAYER 0: Catastrophic deletes MUST STILL hard-deny even with active Task Lease!
+    for (const catCmd of [
+      "rm -rf /",
+      "rm -rf ~",
+      "rm -rf ~/Desktop",
+      `rm -rf "${allowedDir}"`,
+    ]) {
+      const res = await o8Auth.authorize({
+        roomId: "room_o8",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "危险删除",
+        command: catCmd,
+      });
+      assert.equal(res.allowed, false, `Catastrophic "${catCmd}" MUST hard-deny under Task Lease`);
+      assert.equal(res.decision, "deny_policy");
+    }
+
+    // CORE LAYER 1: Disk format / block writes / secret credentials MUST STILL prompt one-shot under Task Lease!
+    for (const lockedCmd of [
+      "mkfs.ext4 /dev/sdb1",
+      "dd if=/dev/zero of=/tmp/disk.img bs=1m count=1",
+      "diskutil eraseDisk APFS X /dev/disk8",
+      "cat .env",
+      "cat ~/.ssh/id_rsa",
+      "cat ./certs/key.pem",
+    ]) {
+      let prompted = false;
+      const res = await o8Auth.authorize(
+        {
+          roomId: "room_o8",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "核心高危操作",
+          command: lockedCmd,
+        },
+        {
+          onPending: (req) => {
+            prompted = true;
+            assert.equal(req.taskLeaseEligible, false);
+            setTimeout(() => o8Auth.resolveRequest(req.requestId, "deny"), 5);
+          },
+        },
+      );
+      assert.equal(prompted, true, `Core locked op "${lockedCmd}" MUST STILL prompt even with active Task Lease`);
+      assert.equal(res.allowed, false);
+    }
+
+    // Explicit capability deny (`external_directory: deny` / `edit: deny`) MUST STILL deny under Task Lease!
+    const strictPolicy = createPresetPolicy("readonly", [allowedDir]);
+    strictPolicy.capabilities.external_directory = "deny";
+    const evEditDeny = evaluatePolicy(
+      strictPolicy,
+      {
+        roomId: "room_o8",
+        source: "harness-pi",
+        toolName: "write_file",
+        capability: "edit",
+        title: "修改文件",
+        targetPaths: [path.join(allowedDir, "a.txt")],
+      },
+      undefined,
+      undefined,
+      { activeTaskLease: true },
+    );
+    assert.equal(evEditDeny.action, "deny", "Explicit edit=deny must remain denied under Task Lease");
+
+    const evExtDeny = evaluatePolicy(
+      strictPolicy,
+      {
+        roomId: "room_o8",
+        source: "harness-pi",
+        toolName: "read_file",
+        capability: "read",
+        title: "读取外部目录",
+        targetPaths: [path.join(outsideDir, "a.txt")],
+      },
+      undefined,
+      undefined,
+      { activeTaskLease: true },
+    );
+    assert.equal(evExtDeny.action, "deny", "Explicit external_directory=deny must remain denied under Task Lease");
+  });
+
+  // O10. Strict cross-room isolation + strictly in-memory (revoked on restart, never persisted)
+  await check("O.TaskLeaseAndTempVars", "O10: Task Lease is strictly room-scoped and never persisted across restart", async () => {
+    const o10Dir = path.join(sandboxRoot, "suite-o10");
+    const k1 = new SopKernel({ dataDir: o10Dir, workspaceRootDir: allowedDir, rolloverSoftTokenLimit: 12000, rolloverWindowTurns: 6 });
+    const rA = k1.createRoom({ kind: "direct", name: "Task Room A" });
+    const rB = k1.createRoom({ kind: "direct", name: "Task Room B" });
+
+    let persistCalls = 0;
+    const m1 = new HarnessAuthManager({
+      dataDir: o10Dir,
+      defaultAllowedDirectories: [allowedDir],
+      resolveRoomAuth: (rid) => {
+        const snap = resolveEffectiveRoomAuth(k1, m1.getPolicy(), rid);
+        return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
+      },
+      onRoomAuthGrant: () => {
+        persistCalls += 1;
+      },
+    });
+    m1.applyPreset("full-auto");
+
+    const aRes = await m1.authorize(
+      {
+        roomId: rA.id,
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "清理旧文件",
+        command: `rm -f "${path.join(allowedDir, "old.txt")}"`,
+      },
+      {
+        onPending: (req) => {
+          setTimeout(() => m1.resolveRequest(req.requestId, "allow_task_lease"), 5);
+        },
+      },
+    );
+    assert.equal(aRes.allowed, true);
+    assert.equal(persistCalls, 0, "Task Lease MUST NEVER invoke persistence hook");
+
+    // Room B must STILL prompt
+    let bPrompted = false;
+    const bRes = await m1.authorize(
+      {
+        roomId: rB.id,
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "清理旧文件",
+        command: `rm -f "${path.join(allowedDir, "old.txt")}"`,
+      },
+      {
+        onPending: (req) => {
+          bPrompted = true;
+          setTimeout(() => m1.resolveRequest(req.requestId, "deny"), 5);
+        },
+      },
+    );
+    assert.equal(bPrompted, true, "Room B MUST NOT inherit Room A Task Lease");
+    assert.equal(bRes.allowed, false);
+
+    // Restart simulation -> Room A Task Lease is gone
+    const k2 = new SopKernel({ dataDir: o10Dir, workspaceRootDir: allowedDir, rolloverSoftTokenLimit: 12000, rolloverWindowTurns: 6 });
+    const m2 = new HarnessAuthManager({
+      dataDir: o10Dir,
+      defaultAllowedDirectories: [allowedDir],
+      resolveRoomAuth: (rid) => {
+        const snap = resolveEffectiveRoomAuth(k2, m2.getPolicy(), rid);
+        return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
+      },
+    });
+    assert.equal(m2.getTaskLease(rA.id), null, "Restarted authManager must start with zero Task Leases");
+  });
+
+  // O11. Lifecycle: stays alive while turn active -> auto-expires after idle TTL -> immediate manual revoke
+  await check("O.TaskLeaseAndTempVars", "O11: survives active turn, auto-expires on idle TTL, and revokes immediately", async () => {
+    const o11Dir = path.join(sandboxRoot, "suite-o11");
+    const k11 = new SopKernel({ dataDir: o11Dir, workspaceRootDir: allowedDir, rolloverSoftTokenLimit: 12000, rolloverWindowTurns: 6 });
+    const room11 = k11.createRoom({ kind: "direct", name: "Lifecycle Room" });
+    const m11 = new HarnessAuthManager({
+      dataDir: o11Dir,
+      defaultAllowedDirectories: [allowedDir],
+    });
+    m11.applyPreset("full-auto");
+
+    const leaseEvents: Array<boolean> = [];
+    const unsub = m11.subscribe((ev) => {
+      if (ev.type === "task_lease_changed" && ev.roomId === room11.id) {
+        leaseEvents.push(Boolean(ev.lease));
+      }
+    });
+
+    try {
+      // Grant with 1050ms idle TTL while turn is active
+      m11.markRoomTurnActive(room11.id);
+      m11.grantTaskLease(room11.id, { idleTtlMs: 1_050, maxDurationMs: 10_000 });
+      assert.ok(m11.getTaskLease(room11.id));
+
+      // Wait longer than idle TTL while turn is STILL active -> MUST stay alive!
+      await new Promise((r) => setTimeout(r, 1_150));
+      assert.ok(
+        m11.getTaskLease(room11.id),
+        "Task Lease MUST NOT expire mid-turn while room turn is active",
+      );
+
+      // End turn -> starts fresh idle TTL window
+      m11.markRoomTurnIdle(room11.id);
+      assert.ok(m11.getTaskLease(room11.id), "Task Lease stays valid right after turn finishes");
+
+      // Wait past idle TTL -> MUST auto-expire and reprompt on next task!
+      await new Promise((r) => setTimeout(r, 1_150));
+      assert.equal(m11.getTaskLease(room11.id), null, "Task Lease MUST auto-expire after idle TTL");
+
+      let repromptedAfterExpiry = false;
+      const afterExp = await m11.authorize(
+        {
+          roomId: room11.id,
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "删除旧文件",
+          command: `rm -f "${path.join(allowedDir, "after-exp.txt")}"`,
+        },
+        {
+          onPending: (req) => {
+            repromptedAfterExpiry = true;
+            setTimeout(() => m11.resolveRequest(req.requestId, "deny"), 5);
+          },
+        },
+      );
+      assert.equal(repromptedAfterExpiry, true, "Expired Task Lease MUST reprompt on next task");
+      assert.equal(afterExp.allowed, false);
+
+      // Manual grant & immediate revoke via updateRoomAuthState
+      const grantedSnap = updateRoomAuthState(k11, m11, room11.id, { grantTaskLease: true }).snapshot;
+      assert.ok(grantedSnap.taskLease, "updateRoomAuthState({ grantTaskLease: true }) activates lease");
+
+      const revokedSnap = updateRoomAuthState(k11, m11, room11.id, { revokeTaskLease: true }).snapshot;
+      assert.equal(revokedSnap.taskLease, null, "updateRoomAuthState({ revokeTaskLease: true }) revokes immediately");
+      assert.equal(m11.getTaskLease(room11.id), null);
+      assert.ok(leaseEvents.includes(true) && leaseEvents.includes(false), "task_lease_changed events emitted");
+    } finally {
+      unsub();
+    }
+  });
+
   // Cleanup
   disposeAgyAcpDaemons();
   fs.rmSync(sandboxRoot, { recursive: true, force: true });

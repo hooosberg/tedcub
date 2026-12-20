@@ -9,6 +9,7 @@ import {
   Sparkles,
   Terminal,
   X,
+  Zap,
 } from "lucide-react";
 import type {
   ApprovalDecision,
@@ -96,6 +97,7 @@ export function PermissionPromptCard({
     Boolean(request.matchedRule && request.matchedRule.includes("destructive-delete"));
   const isHighRiskCommand = !isRemoteHostOp && request.riskLevel === "high";
   const canRememberSession = request.rememberable !== false;
+  const canGrantTaskLease = request.taskLeaseEligible === true;
   const canAllowAlways =
     !isRemoteHostOp &&
     !isHighRisk &&
@@ -305,11 +307,13 @@ export function PermissionPromptCard({
 
       {isHighRisk && (
         <p className="mt-2 text-[11px] text-rose-700">
-          {isDestructiveDelete
-            ? "删除安全门不会记住授权，请核对上方待删路径后再单次放行（/tmp 与构建缓存自动免弹窗）。"
-            : isHighRiskCommand
-              ? "高危命令不会记住授权，每次执行均需单独确认。"
-              : "敏感路径临时放行仅在当前会话内存中生效（不落盘），重启或重置权限后自动失效。"}
+          {!canGrantTaskLease
+            ? "属于核心不可豁免红线（磁盘格式化、底层块写入或本机密钥凭据），即使开启本段任务通行证也必须逐次人工确认。"
+            : isDestructiveDelete
+              ? "单次放行不会记住删除授权；若正在执行多步连续任务，可点「本段任务临时通行」免反复弹窗（内核红线、格式化与密钥仍强拦，闲置 15 分钟自动收回）。"
+              : isHighRiskCommand
+                ? "常规运维提权/强推默认逐次确认；若本段连续任务需多次执行，可点「本段任务临时通行」（闲置 15 分钟或重启自动收回）。"
+                : "敏感路径临时放行仅在当前会话内存中生效（不落盘），重启或重置权限后自动失效。"}
         </p>
       )}
 
@@ -329,6 +333,21 @@ export function PermissionPromptCard({
                 : "允许本次"}
           </span>
         </button>
+
+        {canGrantTaskLease && (
+          <button
+            type="button"
+            disabled={submitting !== null}
+            onClick={() => void handleDecision("allow_task_lease")}
+            title="本段任务内常规删除、远程运维、跨目录与日常工具免反复确认；内核删盘禁区、磁盘格式化与密钥凭据仍强拦；仅内存生效，闲置 15 分钟或重启自动收回，顶部可随时一键锁定"
+            className="inline-flex items-center gap-1 rounded-xl border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-900 transition hover:bg-amber-100 disabled:opacity-50"
+          >
+            <Zap className="h-3.5 w-3.5 text-amber-600" />
+            <span>
+              {submitting === "allow_task_lease" ? "授权中…" : "本段任务临时通行"}
+            </span>
+          </button>
+        )}
 
         {canRememberSession && (
           <button
