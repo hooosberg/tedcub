@@ -1154,3 +1154,122 @@ export class ChannelHealthMonitor {
     };
   }
 }
+
+export type ChannelErrorCode =
+  | "AUTH_REQUIRED"
+  | "UNAUTHORIZED_401"
+  | "FORBIDDEN_403"
+  | "BAD_REQUEST_400"
+  | "NOT_FOUND_404"
+  | "MODEL_RETIRED_410"
+  | "RATE_LIMITED_429"
+  | "TLS_ERROR"
+  | "UPSTREAM_502"
+  | "UPSTREAM_5XX"
+  | "NETWORK_UNREACHABLE"
+  | "SERVICE_NOT_RUNNING"
+  | "CLI_NOT_INSTALLED"
+  | "TIMEOUT"
+  | "CHANNEL_ERROR";
+
+export interface StructuredChannelError {
+  code: ChannelErrorCode;
+  provider: ProviderPluginId;
+  model: string;
+  detail: string;
+}
+
+const KNOWN_CHANNEL_ERROR_CODES = new Set<ChannelErrorCode>([
+  "AUTH_REQUIRED",
+  "UNAUTHORIZED_401",
+  "FORBIDDEN_403",
+  "BAD_REQUEST_400",
+  "NOT_FOUND_404",
+  "MODEL_RETIRED_410",
+  "RATE_LIMITED_429",
+  "TLS_ERROR",
+  "UPSTREAM_502",
+  "UPSTREAM_5XX",
+  "NETWORK_UNREACHABLE",
+  "SERVICE_NOT_RUNNING",
+  "CLI_NOT_INSTALLED",
+  "TIMEOUT",
+  "CHANNEL_ERROR",
+]);
+
+export function classifyChannelError(input: {
+  error?: string | null;
+  timedOut?: boolean;
+}): ChannelErrorCode {
+  if (input.timedOut) return "TIMEOUT";
+  const msg = String(input.error || "").trim();
+  if (!msg) return "CHANNEL_ERROR";
+  const alreadyTagged = msg.match(/^\[CHANNEL_ERROR\s*·\s*[^·\]]+\s*·\s*([A-Z0-9_]+)\]/);
+  if (alreadyTagged && KNOWN_CHANNEL_ERROR_CODES.has(alreadyTagged[1] as ChannelErrorCode)) {
+    return alreadyTagged[1] as ChannelErrorCode;
+  }
+  if (/not logged in|please run \/login|未登录|invalid[_\s-]?api[_\s-]?key|未配置\s*api\s*key|密钥无效/i.test(msg)) {
+    return "AUTH_REQUIRED";
+  }
+  // Only classify certificate/trust verification failures as permanent TLS_ERROR;
+  // transient TLS/SSL handshake timeouts or resets fall through to TIMEOUT / NETWORK_UNREACHABLE.
+  if (/x509|osstatus\s*-?\d+|failed to verify certificate|certificate verify failed|self[-\s]signed certificate|unable to verify the first certificate|unknown authority|certificate has expired|hostname mismatch/i.test(msg)) {
+    return "TLS_ERROR";
+  }
+  if (/\b410\b|was retired on|model.*retired/i.test(msg)) {
+    return "MODEL_RETIRED_410";
+  }
+  if (/\b401\b|unauthorized|authentication failed/i.test(msg)) {
+    return "UNAUTHORIZED_401";
+  }
+  if (/\b403\b|forbidden|permission denied/i.test(msg)) {
+    return "FORBIDDEN_403";
+  }
+  if (/\b404\b|model[_\s-]?not[_\s-]?found|unknown model/i.test(msg)) {
+    return "NOT_FOUND_404";
+  }
+  if (/\b429\b|rate.?limit|too many requests|throttled|freeusagelimiterror/i.test(msg)) {
+    return "RATE_LIMITED_429";
+  }
+  if (/\b400\b|bad request/i.test(msg)) {
+    return "BAD_REQUEST_400";
+  }
+  if (/\b502\b|bad gateway/i.test(msg)) {
+    return "UPSTREAM_502";
+  }
+  if (/\b(?:500|503|504|52\d)\b|service unavailable|gateway timeout|overloaded/i.test(msg)) {
+    return "UPSTREAM_5XX";
+  }
+  if (/enoent|command not found|未安装|not installed/i.test(msg)) {
+    return "CLI_NOT_INSTALLED";
+  }
+  if (/未运行|not running|econnrefused/i.test(msg)) {
+    return "SERVICE_NOT_RUNNING";
+  }
+  if (/(?:tls|ssl)\s+handshake\s+timeout|timeout|timed out|超时/i.test(msg)) {
+    return "TIMEOUT";
+  }
+  if (/(?:tls|ssl)\s+connection\s+reset|unexpected\s+eof|enotfound|econnreset|etimedout|socket hang up|fetch failed|network|connect error/i.test(msg)) {
+    return "NETWORK_UNREACHABLE";
+  }
+  return "CHANNEL_ERROR";
+}
+
+export function formatStructuredChannelError(input: {
+  provider: ProviderPluginId;
+  model: string;
+  error?: string | null;
+  timedOut?: boolean;
+}): StructuredChannelError {
+  const code = classifyChannelError({ error: input.error, timedOut: input.timedOut });
+  const rawDetail = String(input.error || "").replace(/\s+/g, " ").trim();
+  const detail = rawDetail || (input.timedOut ? "Request timed out" : "Channel request failed");
+  return {
+    code,
+    provider: input.provider,
+    model: input.model,
+    detail: detail.startsWith(`[CHANNEL_ERROR`)
+      ? detail
+      : `[CHANNEL_ERROR · ${input.provider}/${input.model} · ${code}] ${detail}`,
+  };
+}

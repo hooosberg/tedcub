@@ -449,6 +449,23 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             name: NSWorkspace.didWakeNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillPowerOff),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
+    }
+
+    @objc private func handleSystemWillPowerOff(_ notification: Notification) {
+        // Logout / restart / shutdown: cleanly stop local core & managed gateways so no orphan survives
+        // into the next Aqua login session with a stale Mach bootstrap namespace.
+        if let proc = spawnedServerProcess, proc.isRunning {
+            terminateProcessTree(rootPid: proc.processIdentifier)
+            proc.terminate()
+        } else if let listeningPid = findListeningPid(port: defaultPort), listeningPid > 1 {
+            terminateProcessTree(rootPid: listeningPid)
+        }
     }
 
     @objc private func handleSystemWillSleep(_ notification: Notification) {
@@ -963,10 +980,26 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         let version: String?
         let build: String?
         let runtimePid: pid_t?
+        let runtimeParentPid: pid_t?
+        let runtimeShellPid: pid_t?
+        let runtimeLoginSessionId: String?
         let runtimeStartedAtMs: Double?
         let runtimePrototypeRoot: String?
         let runtimeCodeMtimeMs: Double?
         let activeTurnCount: Int?
+    }
+
+    private func currentLoginSessionId() -> String? {
+        var aia = auditinfo_addr_t()
+        let size = Int32(MemoryLayout<auditinfo_addr_t>.size)
+        if getaudit_addr(&aia, size) == 0, aia.ai_asid != 0 {
+            return "asid-\(aia.ai_asid)"
+        }
+        if let sec = ProcessInfo.processInfo.environment["SECURITYSESSIONID"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sec.isEmpty {
+            return "sec-\(sec)"
+        }
+        return nil
     }
 
     private func ensureCoreAndLoad() {
@@ -1086,6 +1119,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             let appDict = json["app"] as? [String: Any]
             let runtimeDict = json["runtime"] as? [String: Any]
             let pidNum = runtimeDict?["pid"] as? NSNumber
+            let parentPidNum = runtimeDict?["parentPid"] as? NSNumber
+            let shellPidNum = runtimeDict?["shellPid"] as? NSNumber
+            let loginSessionId = runtimeDict?["loginSessionId"] as? String
             let startedNum = runtimeDict?["startedAtMs"] as? NSNumber
             let codeMtimeNum = runtimeDict?["codeMtimeMs"] as? NSNumber
             let activeTurnNum = runtimeDict?["activeTurnCount"] as? NSNumber
@@ -1094,6 +1130,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                 version: appDict?["version"] as? String,
                 build: appDict?["build"] as? String,
                 runtimePid: pidNum.map { pid_t($0.intValue) },
+                runtimeParentPid: parentPidNum.map { pid_t($0.intValue) },
+                runtimeShellPid: shellPidNum.map { pid_t($0.intValue) },
+                runtimeLoginSessionId: loginSessionId,
                 runtimeStartedAtMs: startedNum?.doubleValue,
                 runtimePrototypeRoot: runtimeDict?["prototypeRoot"] as? String,
                 runtimeCodeMtimeMs: codeMtimeNum?.doubleValue,
@@ -1234,6 +1273,17 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard health.appName == "Tedcub" else { return nil }
         guard health.runtimeStartedAtMs != nil else {
             return "missing_runtime_fingerprint"
+        }
+        // Reject orphaned core processes surviving logout/crash (PPID=1) so child gateways never
+        // inherit a dead Mach bootstrap namespace (which breaks macOS trustd / TLS verification).
+        if let ppid = health.runtimeParentPid, ppid == 1 {
+            return "orphaned_core"
+        }
+        if let runningSession = health.runtimeLoginSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !runningSession.isEmpty,
+           let curSession = currentLoginSessionId(),
+           runningSession != curSession {
+            return "login_session_mismatch(\(runningSession) != \(curSession))"
         }
         let expectedMeta = readExpectedVersionMeta(expectedRoot: expectedRoot)
         if health.version != expectedMeta.version || health.build != expectedMeta.build {
@@ -1593,8 +1643,13 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             migrateLegacyDevDataIfNeeded(prototypeRoot: root, targetDataDir: appSupportData)
         }
         env["TEDCUB_DATA_DIR"] = appSupportData
-        // Lets the core offer the self-iteration `tedcub_restart_core` tool (exit 75 → shell respawns it).
+        // Lets the core offer the self-iteration `tedcub_restart_core` tool (exit 75 → shell respawns it)
+        // and self-terminate cleanly if the owning app shell disappears unexpectedly.
         env["TEDCUB_SHELL_SUPERVISED"] = "1"
+        env["TEDCUB_SHELL_PID"] = "\(ProcessInfo.processInfo.processIdentifier)"
+        if let sessionId = currentLoginSessionId() {
+            env["TEDCUB_LOGIN_SESSION_ID"] = sessionId
+        }
         if (env["TEDCUB_USER_DOCUMENTS_DIR"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            let docsUrl = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             env["TEDCUB_USER_DOCUMENTS_DIR"] = docsUrl.path

@@ -107,13 +107,17 @@ export async function ensureZenGateRunning(options?: {
         windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
+      let spawnFailed = false;
+      child.on("error", () => {
+        spawnFailed = true;
+      });
       if (child.pid) {
         recordManagedServicePid("zengate", child.pid, cfg.port);
       }
       child.unref();
       fs.closeSync(logFd);
 
-      for (let i = 0; i < 16; i += 1) {
+      for (let i = 0; i < 16 && !spawnFailed; i += 1) {
         await new Promise((r) => setTimeout(r, 400));
         if (await isHealthOk(baseUrl)) {
           running = true;
@@ -167,9 +171,8 @@ export async function ensureZenGateRunning(options?: {
           .map((m) => ({
             id: m.id,
             contextWindow: m.context_window || 200000,
-            state: stateMap.get(m.id) || "ready",
+            state: stateMap.get(m.id) || "unknown",
           }))
-          .filter((m) => !["unavailable", "throttled", "region-blocked"].includes(m.state))
           .sort((a, b) => {
             const ra = intelRank.get(a.id) ?? 999;
             const rb = intelRank.get(b.id) ?? 999;

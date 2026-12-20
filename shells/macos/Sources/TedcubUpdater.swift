@@ -206,20 +206,26 @@ private enum TedcubSelfUpdaterEngine {
       i=$((i + 1))
     done
 
-    # Also wait for the local Node core server to flush SQLite and release its port
+    # Also wait for the local Node core server and its direct child gateways to flush and exit cleanly
     if [ -n "$SERVER_PID" ] && [ "$SERVER_PID" -gt 1 ] 2>/dev/null; then
       j=0
-      while kill -0 "$SERVER_PID" 2>/dev/null && [ $j -lt 80 ]; do
+      while kill -0 "$SERVER_PID" 2>/dev/null && [ $j -lt 60 ]; do
         sleep 0.1
         j=$((j + 1))
       done
       if kill -0 "$SERVER_PID" 2>/dev/null; then
+        pkill -TERM -P "$SERVER_PID" 2>/dev/null || true
         kill -TERM "$SERVER_PID" 2>/dev/null || true
         k=0
         while kill -0 "$SERVER_PID" 2>/dev/null && [ $k -lt 40 ]; do
           sleep 0.1
           k=$((k + 1))
         done
+      fi
+      if kill -0 "$SERVER_PID" 2>/dev/null; then
+        pkill -KILL -P "$SERVER_PID" 2>/dev/null || true
+        kill -KILL "$SERVER_PID" 2>/dev/null || true
+        sleep 0.2
       fi
     fi
 
@@ -425,9 +431,10 @@ private enum TedcubSelfUpdaterEngine {
         }
 
         if let expectedTeam = currentTeamID, !expectedTeam.isEmpty {
-            let newTeam = extractTeamID(for: stagedAppURL)
-            if let newTeam, !newTeam.isEmpty, newTeam != expectedTeam {
-                throw TedcubSelfUpdateError.verificationFailed("新版应用签名开发者 Team ID 不匹配，已拦截安装")
+            guard let newTeam = extractTeamID(for: stagedAppURL),
+                  !newTeam.isEmpty,
+                  newTeam == expectedTeam else {
+                throw TedcubSelfUpdateError.verificationFailed("新版应用签名开发者 Team ID 不匹配或缺失，已拦截安装")
             }
         }
 

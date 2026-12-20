@@ -8,11 +8,8 @@ import {
   Download,
   FolderOpen,
   Loader2,
-  Lock,
   RefreshCw,
-  ShieldCheck,
   Sparkles,
-  Terminal,
   Wrench,
   X,
 } from "lucide-react";
@@ -24,7 +21,6 @@ import {
 } from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
-import { AutoBootstrapPanel } from "./AutoBootstrapPanel";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
@@ -37,21 +33,21 @@ const MODULE_GROUPS: Array<{
   ids: LlmProviderMode[];
 }> = [
   {
-    key: "fallback",
-    titleZh: "免费保底模型",
-    titleEn: "Free Fallback Models",
-    ids: ["ninerouter", "zengate"],
-  },
-  {
     key: "cli",
-    titleZh: "本机外接 CLI",
-    titleEn: "Local External CLIs",
+    titleZh: "本机 CLI 渠道",
+    titleEn: "Local CLI Channels",
     ids: ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"],
   },
   {
+    key: "gateway",
+    titleZh: "本地网关渠道",
+    titleEn: "Local Gateway Channels",
+    ids: ["ninerouter", "zengate"],
+  },
+  {
     key: "custom",
-    titleZh: "独立模型 API",
-    titleEn: "Custom Model API",
+    titleZh: "独立 API 渠道",
+    titleEn: "Custom API Channel",
     ids: ["openai-compatible"],
   },
   {
@@ -225,7 +221,6 @@ export function LlmSettingsDialog({
   const { language } = useAppPreferences();
   const isZh = language === "zh-CN";
 
-  const [showAutoBootstrap, setShowAutoBootstrap] = useState(false);
   const [showAdvancedContext, setShowAdvancedContext] = useState(false);
   const [showCustomBridgePrompt, setShowCustomBridgePrompt] = useState(false);
   const [customBridgeTarget, setCustomBridgeTarget] = useState("");
@@ -271,20 +266,7 @@ export function LlmSettingsDialog({
   const [dirPickNotice, setDirPickNotice] = useState<string | null>(null);
   const [savingContext, setSavingContext] = useState(false);
   const [contextSavedFlash, setContextSavedFlash] = useState(false);
-  const [evaluatingChannels, setEvaluatingChannels] = useState(false);
-  const [lastEvaluatedAt, setLastEvaluatedAt] = useState<string | null>(null);
   const seededForOpenRef = useRef(false);
-
-  const handleEvaluateChannels = async () => {
-    setEvaluatingChannels(true);
-    try {
-      const res = await api.evaluateLlmChannels();
-      setLastEvaluatedAt(res.evaluatedAt);
-      await onRefreshHealth?.();
-    } finally {
-      setEvaluatingChannels(false);
-    }
-  };
 
   const modulesById = useMemo(() => {
     const map = new Map<LlmProviderMode, ProviderModulePublicState>();
@@ -439,32 +421,6 @@ export function LlmSettingsDialog({
       }
     } catch (err) {
       setModuleNotice({ id, kind: "warn", text: (err as Error).message });
-    } finally {
-      setBusyModuleId(null);
-    }
-  };
-
-  const handleSetFallbackModule = async (id: LlmProviderMode | null) => {
-    const busyTarget = id || (health?.llm.fallback?.configuredModuleId as LlmProviderMode) || "ninerouter";
-    setBusyModuleId(busyTarget);
-    setModuleNotice(null);
-    try {
-      const res = await api.setFallbackModule(id);
-      await onRefreshHealth?.();
-      if (!res.applied && res.warning) {
-        if (id) setExpandedModuleId(id);
-        setModuleNotice({ id: busyTarget, kind: "warn", text: res.warning });
-      } else if (id) {
-        setModuleNotice({
-          id,
-          kind: "ok",
-          text: isZh
-            ? "已设为全局保底通道（其他通道出错时将自动由此代答）"
-            : "Pinned as global fallback channel",
-        });
-      }
-    } catch (err) {
-      setModuleNotice({ id: busyTarget, kind: "warn", text: (err as Error).message });
     } finally {
       setBusyModuleId(null);
     }
@@ -638,7 +594,6 @@ export function LlmSettingsDialog({
 
     const enabled = Boolean(mod?.enabled);
     const available = Boolean(mod?.available);
-    const lockedAsLastActive = Boolean(mod?.lockedAsLastActive);
     const lifecycle =
       mod?.lifecycle ||
       (id === "ninerouter" || id === "zengate" || id === "ollama"
@@ -647,8 +602,6 @@ export function LlmSettingsDialog({
           ? "remote-api"
           : "on-demand-cli");
     const isDefault = health?.llm.mode === id;
-    const isFallback = Boolean(mod?.isFallback || health?.llm.fallback?.configuredModuleId === id);
-    const channelStatus = health?.llm.channelHealth?.[id];
     const isExpanded = expandedModuleId === id;
     const isBusy = busyModuleId === id;
     const isRechecking = recheckingId === id;
@@ -719,42 +672,6 @@ export function LlmSettingsDialog({
                     {isZh ? "默认" : "Default"}
                   </span>
                 )}
-                {isFallback && (
-                  <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                    {isZh ? "保底" : "Fallback"}
-                  </span>
-                )}
-                {lockedAsLastActive && enabled && (
-                  <span className="inline-flex items-center gap-0.5 rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 ring-1 ring-emerald-200/70">
-                    <Lock className="h-2.5 w-2.5" />
-                    <span>{isZh ? "最后保底" : "Last Guard"}</span>
-                  </span>
-                )}
-                {id === "ninerouter" && (
-                  <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700">
-                    {isZh ? "免费首选" : "Free #1"}
-                  </span>
-                )}
-                {channelStatus && available && (
-                  <span
-                    title={
-                      channelStatus.lastErrorMessage ||
-                      channelStatus.lastProbe?.detail ||
-                      (isZh ? channelStatus.statusLabelZh : channelStatus.statusLabelEn)
-                    }
-                    className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                      channelStatus.circuitState === "healthy"
-                        ? "bg-emerald-50 text-emerald-700"
-                        : channelStatus.circuitState === "flaky"
-                          ? "bg-amber-50 text-amber-700"
-                          : channelStatus.circuitState === "cooling"
-                            ? "bg-orange-100 text-orange-800"
-                            : "bg-rose-50 text-rose-700"
-                    }`}
-                  >
-                    {isZh ? channelStatus.statusLabelZh : channelStatus.statusLabelEn}
-                  </span>
-                )}
                 {id === "ollama" && (
                   <span className="rounded-md bg-sky-50 px-1.5 py-0.5 text-[10px] font-medium text-sky-700">
                     {isZh ? "离线模型" : "Offline"}
@@ -775,32 +692,24 @@ export function LlmSettingsDialog({
                 disabled={isBusy}
                 onClick={() => void handleToggleModule(id, !enabled)}
                 title={
-                  lockedAsLastActive && enabled
-                    ? isZh
-                      ? "全局至少保留 1 个可用 AI 模块；先开启其他通道后即可关闭"
-                      : "At least 1 active AI module is required; enable another module first"
-                    : enabled
-                      ? lifecycle === "resident-service"
-                        ? isZh
-                          ? "点击关闭此模块并自动停止托管后台进程"
-                          : "Disable module and stop managed daemon"
-                        : isZh
-                          ? "点击关闭此模块"
-                          : "Disable this module"
-                      : lifecycle === "resident-service"
-                        ? isZh
-                          ? "点击开启并自动拉起本地服务"
-                          : "Enable and start local service"
-                        : isZh
-                          ? "点击开启此模块"
-                          : "Enable this module"
+                  enabled
+                    ? lifecycle === "resident-service"
+                      ? isZh
+                        ? "点击关闭此渠道并自动停止托管后台进程"
+                        : "Disable channel and stop managed daemon"
+                      : isZh
+                        ? "点击关闭此渠道"
+                        : "Disable this channel"
+                    : lifecycle === "resident-service"
+                      ? isZh
+                        ? "点击开启并自动拉起本地服务"
+                        : "Enable and start local service"
+                      : isZh
+                        ? "点击开启此渠道"
+                        : "Enable this channel"
                 }
                 className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full transition disabled:opacity-50 ${
-                  enabled
-                    ? lockedAsLastActive
-                      ? "bg-emerald-600/80 ring-2 ring-emerald-200"
-                      : "bg-emerald-600"
-                    : "bg-slate-300"
+                  enabled ? "bg-emerald-600" : "bg-slate-300"
                 }`}
               >
                 <span
@@ -889,36 +798,14 @@ export function LlmSettingsDialog({
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"
                   />
                 </div>
-                <div className="flex items-center justify-between gap-2 pt-1">
-                  {available ? (
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
-                      className={`rounded-lg border px-2.5 py-1.5 text-[11px] font-medium transition disabled:opacity-50 ${
-                        isFallback
-                          ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                          : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                      }`}
-                    >
-                      {isFallback
-                        ? isZh
-                          ? "取消保底"
-                          : "Unpin Fallback"
-                        : isZh
-                          ? "设为保底"
-                          : "Pin Fallback"}
-                    </button>
-                  ) : (
-                    <span />
-                  )}
+                <div className="flex items-center justify-end gap-2 pt-1">
                   <button
                     type="button"
                     disabled={isBusy}
                     onClick={() => void handleSaveCustomApiModule(true)}
                     className="rounded-lg bg-slate-900 px-3 py-1.5 text-[11px] font-medium text-white hover:bg-slate-800 disabled:opacity-50"
                   >
-                    {isZh ? "保存并开启模块" : "Save & Enable"}
+                    {isZh ? "保存并开启渠道" : "Save & Enable"}
                   </button>
                 </div>
               </div>
@@ -1081,26 +968,6 @@ export function LlmSettingsDialog({
                         {isZh ? "设为默认" : "Set Default"}
                       </button>
                     )}
-                    {id !== "ollama" && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => void handleSetFallbackModule(isFallback ? null : id)}
-                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition disabled:opacity-50 ${
-                          isFallback
-                            ? "border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100"
-                            : "border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                        }`}
-                      >
-                        {isFallback
-                          ? isZh
-                            ? "取消保底"
-                            : "Unpin Fallback"
-                          : isZh
-                            ? "设为保底"
-                            : "Pin Fallback"}
-                      </button>
-                    )}
                   </div>
                 </div>
 
@@ -1211,138 +1078,24 @@ export function LlmSettingsDialog({
 
   const formContent = (
     <div className="space-y-4 text-xs">
-          {/* Global Safety-Net Fallback Banner */}
-          {(() => {
-            const fb = health?.llm.fallback;
-            const effId = fb?.effectiveModuleId;
-            const effMeta = effId ? providersById.get(effId) : undefined;
-            const effName = effId
-              ? isZh
-                ? effMeta?.shortNameZh || effMeta?.shortName || effId
-                : effMeta?.shortName || effId
-              : null;
-            const isPinned = Boolean(fb?.configuredModuleId);
-            const reasonBadge =
-              fb?.effectiveReason === "configured"
-                ? isZh
-                  ? "手动指定"
-                  : "Pinned"
-                : fb?.effectiveReason === "last_working"
-                  ? isZh
-                    ? "上次可用通道"
-                    : "Last working"
-                  : fb?.effectiveReason === "free_gateway"
-                    ? isZh
-                      ? "免费聚合保底"
-                      : "Free gateway"
-                    : fb?.effectiveReason === "available_module"
-                      ? isZh
-                        ? "自动可用兜底"
-                        : "Auto ready"
-                      : null;
-            return (
-              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2.5">
-                <div className="flex min-w-0 items-center gap-2">
-                  <ShieldCheck
-                    className={`h-4 w-4 shrink-0 ${
-                      effName ? "text-emerald-600" : "text-amber-500"
-                    }`}
-                  />
-                  <div className="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-slate-800">
-                    <span>{isZh ? "全局保底" : "Fallback"}</span>
-                    {effName ? (
-                      <>
-                        <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-semibold text-emerald-700">
-                          {effName}
-                        </span>
-                        {reasonBadge && (
-                          <span className="rounded-md bg-slate-200/70 px-1.5 py-0.5 text-[10px] font-normal text-slate-600">
-                            {reasonBadge}
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                        {isZh ? "未就绪" : "Not ready"}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    disabled={evaluatingChannels}
-                    onClick={() => {
-                      const next = !showAutoBootstrap;
-                      setShowAutoBootstrap(next);
-                      if (next) {
-                        void handleEvaluateChannels();
-                      }
-                    }}
-                    title={
-                      lastEvaluatedAt
-                        ? isZh
-                          ? `上次体检：${new Date(lastEvaluatedAt).toLocaleTimeString()}`
-                          : `Last checked: ${new Date(lastEvaluatedAt).toLocaleTimeString()}`
-                        : undefined
-                    }
-                    className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[10.5px] font-medium transition disabled:opacity-50 ${
-                      showAutoBootstrap
-                        ? "border-slate-900 bg-slate-900 text-white"
-                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
-                    }`}
-                  >
-                    {evaluatingChannels ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Terminal className="h-3 w-3" />
-                    )}
-                    <span>
-                      {isZh
-                        ? showAutoBootstrap
-                          ? "收起体检"
-                          : "环境体检"
-                        : showAutoBootstrap
-                          ? "Hide Check"
-                          : "Check & Setup"}
-                    </span>
-                  </button>
-                  {isPinned && (
-                    <button
-                      type="button"
-                      disabled={busyModuleId !== null}
-                      onClick={() => void handleSetFallbackModule(null)}
-                      className="shrink-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[10.5px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
-                    >
-                      {isZh ? "恢复自动" : "Use Auto"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            );
-          })()}
+          {/* Independent channels summary */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2">
+            <div className="text-[11px] leading-relaxed text-slate-600">
+              {isZh
+                ? "各渠道完全独立运行：不做模型探测，不做自动跳转。选中哪个渠道，出错时直接返回对应错误码。"
+                : "Every channel runs independently: no remote probing, no auto-fallback. Errors return directly from the selected channel."}
+            </div>
+            <span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[10.5px] font-medium text-slate-600 ring-1 ring-slate-200/80">
+              {isZh ? `已开 ${enabledCount} 个` : `${enabledCount} active`}
+            </span>
+          </div>
 
-          {showAutoBootstrap && (
-            <AutoBootstrapPanel
-              compact
-              preserveActiveMode
-              onRefreshHealth={onRefreshHealth}
-              onComplete={() => {
-                setShowAutoBootstrap(false);
-                void onRefreshHealth?.();
-              }}
-            />
-          )}
-
-          {/* Modular Provider Toggles */}
+          {/* Independent Channel List */}
           <div className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <div className="font-medium text-slate-800">
-                {isZh ? "模型接口模块" : "Provider Modules"}
+                {isZh ? "模型渠道" : "Model Channels"}
               </div>
-              <span className="shrink-0 rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-600">
-                {isZh ? `已开 ${enabledCount} 个` : `${enabledCount} active`}
-              </span>
             </div>
 
             {MODULE_GROUPS.map((group) => (

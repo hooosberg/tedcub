@@ -55,7 +55,10 @@ function getNineRouterPort(): number {
 
 function findNineRouterBinary(): string | null {
   if (process.env.NINEROUTER_BIN?.trim()) {
-    return findExecutableInPath(process.env.NINEROUTER_BIN.trim()) || process.env.NINEROUTER_BIN.trim();
+    const custom = process.env.NINEROUTER_BIN.trim();
+    const resolved = findExecutableInPath(custom);
+    if (resolved) return resolved;
+    return fs.existsSync(custom) ? custom : null;
   }
   return findExecutableInPath("9router");
 }
@@ -317,13 +320,17 @@ export async function ensureNineRouterRunning(options?: {
           stdio: ["ignore", logFd, logFd],
         },
       );
+      let spawnFailed = false;
+      child.on("error", () => {
+        spawnFailed = true;
+      });
       if (child.pid) {
         recordManagedServicePid("ninerouter", child.pid, port);
       }
       child.unref();
       fs.closeSync(logFd);
 
-      for (let i = 0; i < 24; i += 1) {
+      for (let i = 0; i < 24 && !spawnFailed; i += 1) {
         await new Promise((r) => setTimeout(r, 400));
         if (await isNineRouterAlive(origin)) {
           running = true;

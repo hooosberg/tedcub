@@ -76,8 +76,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.38";
-  let build = "046";
+  let version = "0.1.39";
+  let build = "047";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -824,6 +824,14 @@ function getActiveTokenOptimizationState(options?: { syncIfAuto?: boolean }) {
   };
 }
 
+const runtimeShellPid = (() => {
+  const n = Number.parseInt(process.env.TEDCUB_SHELL_PID || "", 10);
+  return Number.isInteger(n) && n > 1 ? n : null;
+})();
+const runtimeLoginSessionId =
+  process.env.TEDCUB_LOGIN_SESSION_ID?.trim() ||
+  (process.env.SECURITYSESSIONID?.trim() ? `sec-${process.env.SECURITYSESSIONID.trim()}` : null);
+
 app.get("/api/health", async (c) => {
   await engine.refreshOllamaStateIfStale(10_000);
   const hub = kernel.getHubSnapshot();
@@ -835,6 +843,9 @@ app.get("/api/health", async (c) => {
     app: appVersionMeta,
     runtime: {
       pid: process.pid,
+      parentPid: process.ppid,
+      shellPid: runtimeShellPid,
+      loginSessionId: runtimeLoginSessionId,
       startedAtMs: serverStartedAtMs,
       prototypeRoot,
       dataDir: defaultDataDir,
@@ -4895,3 +4906,29 @@ function handleGracefulShutdown(signal: string, exitCode = 0): void {
 
 process.once("SIGINT", () => handleGracefulShutdown("SIGINT"));
 process.once("SIGTERM", () => handleGracefulShutdown("SIGTERM"));
+process.once("SIGHUP", () => handleGracefulShutdown("SIGHUP"));
+
+// When launched by a desktop shell (macOS/Windows), watch shell liveness so an abrupt
+// logout or SIGKILL of the parent app never leaves an orphaned core or stale gateways behind.
+if (process.env.TEDCUB_SHELL_SUPERVISED === "1" && runtimeShellPid) {
+  let parentMisses = 0;
+  const parentWatchTimer = setInterval(() => {
+    let parentAlive = false;
+    try {
+      process.kill(runtimeShellPid, 0);
+      parentAlive = true;
+    } catch (err) {
+      parentAlive = (err as NodeJS.ErrnoException)?.code === "EPERM";
+    }
+    if (!parentAlive || process.ppid === 1) {
+      parentMisses += 1;
+      if (parentMisses >= 2 && activeTurnHub.listRunningRoomIds().length === 0) {
+        clearInterval(parentWatchTimer);
+        handleGracefulShutdown("PARENT_EXITED");
+      }
+    } else {
+      parentMisses = 0;
+    }
+  }, 10_000);
+  parentWatchTimer.unref();
+}

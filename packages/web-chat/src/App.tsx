@@ -1360,7 +1360,7 @@ export default function App() {
     setHealth((prev) => {
       if (!prev) return prev;
       if (ev.temporary) {
-        // Temporary single-turn failover: refresh channelHealth & modules WITHOUT overwriting primary mode/model
+        // Temporary route event: refresh modules/llm state WITHOUT overwriting primary mode/model
         if (!ev.llm && !ev.modules) return prev;
         return {
           ...prev,

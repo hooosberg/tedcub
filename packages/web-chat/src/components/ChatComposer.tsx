@@ -1227,22 +1227,17 @@ export function ChatComposer({
                             const isViewing = modId === viewingModuleId;
                             const isCurrentActive = modId === effectiveMode;
                             const shortName = getProviderShortLabelForMode(modId, health, isZh);
-                            const ch = health.llm.channelHealth?.[modId];
-                            const healthDotClass =
-                              ch?.circuitState === "cooling" || ch?.circuitState === "flaky"
-                                ? "bg-amber-400"
-                                : ch?.circuitState === "unavailable" || !mod.available
-                                  ? "bg-rose-400"
-                                  : isCurrentActive
-                                    ? "bg-emerald-400"
-                                    : isViewing
-                                      ? "bg-white/60"
-                                      : "bg-slate-400/70";
+                            const healthDotClass = !mod.available
+                              ? "bg-rose-400"
+                              : isCurrentActive
+                                ? "bg-emerald-400"
+                                : isViewing
+                                  ? "bg-white/60"
+                                  : "bg-slate-400/70";
                             return (
                               <button
                                 key={mod.id}
                                 type="button"
-                                title={ch ? (isZh ? ch.statusLabelZh : ch.statusLabelEn) : undefined}
                                 onClick={() => setPickerModuleId(modId)}
                                 className={`inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition ${
                                   isViewing
@@ -1260,8 +1255,8 @@ export function ChatComposer({
                           <span>
                             {viewingModuleId === "ninerouter" || viewingModuleId === "zengate"
                               ? isZh
-                                ? "保底模型 · 免费即用"
-                                : "Free fallback · Ready"
+                                ? "本地网关"
+                                : "Local Gateway"
                               : viewingModuleId === "ollama"
                                 ? isZh
                                   ? "离线模型 · 断网可用"
@@ -1298,8 +1293,8 @@ export function ChatComposer({
                     {viewingModuleState && !viewingModuleState.available && (
                       <div className="mb-1.5 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-800">
                         {isZh
-                          ? "该模块当前未就绪，发送消息时将自动切换保底通道代答。"
-                          : "Module unavailable right now; sending will auto-route via fallback."}
+                          ? "该渠道当前未就绪，发送消息时将直接返回对应错误码。"
+                          : "Channel not ready right now; sending will return its error directly."}
                       </div>
                     )}
                     {/* Pinned Live Ollama Download Progress Card (always visible without scrolling) */}

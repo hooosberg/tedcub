@@ -348,13 +348,17 @@ export async function ensureOllamaRunning(options?: {
         windowsHide: true,
         stdio: ["ignore", logFd, logFd],
       });
+      let spawnFailed = false;
+      child.on("error", () => {
+        spawnFailed = true;
+      });
       if (child.pid) {
         recordManagedServicePid("ollama", child.pid, 11434);
       }
       child.unref();
       fs.closeSync(logFd);
 
-      for (let i = 0; i < 10; i += 1) {
+      for (let i = 0; i < 10 && !spawnFailed; i += 1) {
         await new Promise((r) => setTimeout(r, 400));
         tagResult = await fetchOllamaTags(host);
         if (tagResult.ok) break;
