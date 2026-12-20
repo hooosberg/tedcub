@@ -1,5 +1,6 @@
 ﻿param(
-  [switch]$SkipBuild
+  [switch]$SkipBuild,
+  [switch]$SkipStageVendor
 )
 
 $ErrorActionPreference = "Stop"
@@ -11,8 +12,8 @@ $StageDir = Join-Path $RootDir "dist\windows-portable"
 
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
 $ServerPkg = Get-Content (Join-Path $RootDir "packages\server\package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.40" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "048" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.41" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "049" }
 
 Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable Windows x64 archive..."
 
@@ -36,6 +37,17 @@ foreach ($f in $RequiredFiles) {
   }
 }
 
+# 1.5 Stage & SHA-256-verify Windows bundled core capabilities (vendor/agentlimb + vendor/cua-driver)
+if (-not $SkipStageVendor) {
+  & (Join-Path $ShellDir "stage-vendor-capabilities.ps1")
+  if ($LASTEXITCODE -ne 0) { throw "stage-vendor-capabilities.ps1 failed" }
+}
+
+$CapabilitiesManifestPath = Join-Path $RootDir "packages\harness-pi\src\platform\capabilities-manifest.json"
+if (-not (Test-Path $CapabilitiesManifestPath)) {
+  throw "Missing capabilities manifest: $CapabilitiesManifestPath"
+}
+$CapabilitiesManifest = Get-Content $CapabilitiesManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 # 2. Prepare clean portable staging directory (Tedcub.exe directly at top level!)
 if (Test-Path $StageDir) {
   Remove-Item $StageDir -Recurse -Force
@@ -97,14 +109,29 @@ if (Test-Path (Join-Path $RootDir "vendor\sop-md")) {
   Copy-Item (Join-Path $RootDir "vendor\sop-md") (Join-Path $AppDir "vendor\sop-md") -Recurse -Force
 }
 
-if (Test-Path (Join-Path $RootDir "vendor\agentlimb")) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "vendor") | Out-Null
-  Copy-Item (Join-Path $RootDir "vendor\agentlimb") (Join-Path $AppDir "vendor\agentlimb") -Recurse -Force
+if (-not (Test-Path (Join-Path $RootDir "vendor\agentlimb"))) {
+  throw "[tedcub-win-zip] FATAL: vendor\agentlimb is missing. Run shells\windows\stage-vendor-capabilities.ps1 first."
 }
+New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "vendor") | Out-Null
+Copy-Item (Join-Path $RootDir "vendor\agentlimb") (Join-Path $AppDir "vendor\agentlimb") -Recurse -Force
 
-if (Test-Path (Join-Path $RootDir "vendor\cua-driver")) {
-  New-Item -ItemType Directory -Force -Path (Join-Path $AppDir "vendor") | Out-Null
-  Copy-Item (Join-Path $RootDir "vendor\cua-driver") (Join-Path $AppDir "vendor\cua-driver") -Recurse -Force
+if (-not (Test-Path (Join-Path $RootDir "vendor\cua-driver"))) {
+  throw "[tedcub-win-zip] FATAL: vendor\cua-driver is missing. Run shells\windows\stage-vendor-capabilities.ps1 first."
+}
+Copy-Item (Join-Path $RootDir "vendor\cua-driver") (Join-Path $AppDir "vendor\cua-driver") -Recurse -Force
+
+# Hard packaging gate: verify all required Windows capability files are present inside app/vendor/
+foreach ($rel in @($CapabilitiesManifest.agentlimb.requiredVendorFiles)) {
+  $p = Join-Path (Join-Path $AppDir "vendor\agentlimb") ($rel -replace "/", "\")
+  if (-not (Test-Path $p)) {
+    throw "[tedcub-win-zip] FATAL: Staged app\vendor\agentlimb missing required file: $rel"
+  }
+}
+foreach ($rel in @($CapabilitiesManifest.cuaDriver.artifacts.win32.requiredVendorFiles)) {
+  $p = Join-Path (Join-Path $AppDir "vendor\cua-driver") ($rel -replace "/", "\")
+  if (-not (Test-Path $p)) {
+    throw "[tedcub-win-zip] FATAL: Staged app\vendor\cua-driver missing required file: $rel"
+  }
 }
 
 if (Test-Path (Join-Path $RootDir "skills")) {
@@ -167,6 +194,33 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
   $false
 )
 
+# 5. Post-archive verification gate: inspect ZIP entries directly
+$ZipArchive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+try {
+  $ZipEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  foreach ($entry in $ZipArchive.Entries) {
+    $null = $ZipEntries.Add(($entry.FullName -replace "\\", "/"))
+  }
+  $MustContain = @(
+    "Tedcub.exe",
+    "app/packages/server/dist/server.mjs",
+    "app/packages/web-chat/dist/index.html"
+  )
+  foreach ($rel in @($CapabilitiesManifest.agentlimb.requiredVendorFiles)) {
+    $MustContain += "app/vendor/agentlimb/$rel"
+  }
+  foreach ($rel in @($CapabilitiesManifest.cuaDriver.artifacts.win32.requiredVendorFiles)) {
+    $MustContain += "app/vendor/cua-driver/$rel"
+  }
+  $MissingInZip = @($MustContain | Where-Object { -not $ZipEntries.Contains($_) })
+  if ($MissingInZip.Count -gt 0) {
+    throw "[tedcub-win-zip] FATAL: Archive verification failed! Missing entries: $($MissingInZip -join ', ')"
+  }
+} finally {
+  $ZipArchive.Dispose()
+}
+
 $ZipSizeMb = [Math]::Round((Get-Item $ZipPath).Length / 1MB, 2)
-Write-Host "[tedcub-win-zip] Packaged successfully: $ZipPath ($ZipSizeMb MB)"
+Write-Host "[tedcub-win-zip] Packaged & verified successfully: $ZipPath ($ZipSizeMb MB)"
+Write-Host "[tedcub-win-zip] Bundled capabilities verified: agentlimb v$($CapabilitiesManifest.agentlimb.version), cua-driver v$($CapabilitiesManifest.cuaDriver.version) (win32-x64 full bundle)"
 Write-Host "[tedcub-win-zip] Top-level contents: Tedcub.exe, Start-Tedcub-Web.bat, WebView2 DLLs, README.txt, app/"

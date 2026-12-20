@@ -76,8 +76,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.40";
-  let build = "048";
+  let version = "0.1.41";
+  let build = "049";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;

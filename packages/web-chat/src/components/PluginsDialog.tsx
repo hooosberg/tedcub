@@ -139,10 +139,17 @@ export function PluginsDialog({
       const res = await api.prepareAgentLimbExtension(true);
       setCoreStatus(res.status);
       if (res.ok) {
+        const isWinBrowser =
+          typeof navigator !== "undefined" &&
+          /win/i.test(navigator.platform || navigator.userAgent || "");
         setCoreNotice(
           isZh
-            ? `已打开扩展目录：${res.extensionDir}（可在 Chrome 打开 chrome://extensions 开启「开发者模式」后直接拖入或点击「加载已解压的扩展程序」）`
-            : `Opened extension folder: ${res.extensionDir} (Open chrome://extensions in Chrome, turn on Developer mode, and drag this folder in or click "Load unpacked".)`,
+            ? isWinBrowser
+              ? `已打开扩展目录：${res.extensionDir}（可在 Edge 打开 edge://extensions 或 Chrome 打开 chrome://extensions，开启「开发者模式」后直接拖入整个文件夹或点击「加载已解压的扩展程序」）`
+              : `已打开扩展目录：${res.extensionDir}（可在 Chrome 打开 chrome://extensions 开启「开发者模式」后直接拖入或点击「加载已解压的扩展程序」）`
+            : isWinBrowser
+              ? `Opened extension folder: ${res.extensionDir} (Open edge://extensions in Edge or chrome://extensions in Chrome, turn on Developer mode, and drag this folder in or click "Load unpacked".)`
+              : `Opened extension folder: ${res.extensionDir} (Open chrome://extensions in Chrome, turn on Developer mode, and drag this folder in or click "Load unpacked".)`,
         );
       } else {
         setCoreError(res.message);
@@ -154,10 +161,15 @@ export function PluginsDialog({
     }
   };
 
+  const isMacPlatform =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent || "");
+  const isWinPlatform =
+    typeof navigator !== "undefined" &&
+    !isMacPlatform &&
+    /win/i.test(navigator.platform || navigator.userAgent || "");
+
   const buildChromeGuidePrompt = (extensionDir?: string) => {
-    const isMac =
-      typeof navigator !== "undefined" &&
-      /mac/i.test(navigator.platform || navigator.userAgent || "");
     const normalizedPath = extensionDir ? extensionDir.replace(/\\/g, "/") : "";
     const fileUrl = normalizedPath
       ? `file://${normalizedPath.startsWith("/") ? "" : "/"}${encodeURI(normalizedPath)}`
@@ -168,12 +180,28 @@ export function PluginsDialog({
     const dirLineEn = extensionDir
       ? `\nExtension folder: [agentlimb-chrome](${fileUrl})\nRaw path: \`${extensionDir}\``
       : "";
-    const shortcutZh = isMac
+    const shortcutZh = isMacPlatform
       ? "按 Cmd+Shift+G 粘贴上面的纯路径回车"
       : "在文件选择框顶部路径栏粘贴上面的纯路径回车";
-    const shortcutEn = isMac
+    const shortcutEn = isMacPlatform
       ? "press Cmd+Shift+G, paste the raw path above, and hit Enter"
       : "paste the raw path above into the file picker address bar and hit Enter";
+
+    if (isWinPlatform) {
+      return isZh
+        ? `帮我把 Windows 浏览器扩展（支持默认浏览器 Microsoft Edge 和 Chrome）装好并连上 Tedcub。${dirLine}
+
+请用最简短的 3 步大白话一步步带我操作（不需要帮我自动弹窗口）：
+1. 提供三种安装方式任选其一（说明 Edge 与 Chrome 均原生支持）：① 直接用 Edge/Chrome 前往 [Chrome 应用商店安装 AgentLimb](${CHROME_STORE_URL})（Edge 直接点「添加到 Edge」）；② 前往 [GitHub 仓库（hooosberg/AgentLimb）](${AGENTLIMB_GITHUB_URL}) 下载发行包；③ 或直接离线加载：Edge 打开 \`edge://extensions\`（开启左侧「开发者模式」），Chrome 打开 \`chrome://extensions\`（开启右上角「开发者模式」）；
+2. 如果选离线加载，把上面的扩展文件夹做成可点击链接发给我，告诉我**点击链接即可在文件资源管理器打开**，然后给我两条路防踩坑：① 能同屏就直接把**整个**扩展文件夹拖进浏览器扩展页（提醒我别点进去拖单个文件）；② 如果拖不进去，点「加载已解压的扩展程序」，${shortcutZh}（把纯路径单独放一行代码块方便我复制）；
+3. 最后给我「我已装好，帮我测一下」和「安装遇到问题」两个选项。我选测一下后你实测验证有没有连上；如果第一次没通，帮我检查内置 \`vendor\\agentlimb\` 或 \`%USERPROFILE%\\.agentlimb\` 并指导刷新扩展。`
+        : `Help me install and connect the browser extension (Microsoft Edge or Chrome on Windows) to Tedcub.${dirLineEn}
+
+Walk me through in 3 short, plain steps (no need to pop up a folder window automatically):
+1. Offer three install options (both Edge and Chrome are natively supported): (a) one-click install from [Chrome Web Store (AgentLimb)](${CHROME_STORE_URL}) (works in Edge too via "Add to Edge"); (b) download from [GitHub (hooosberg/AgentLimb)](${AGENTLIMB_GITHUB_URL}); or (c) load unpacked offline: open \`edge://extensions\` in Edge (turn on left-side Developer mode) or \`chrome://extensions\` in Chrome (top-right Developer mode);
+2. For offline loading, include the clickable extension folder link above and tell me I can **click it to open the folder in File Explorer**, then give two foolproof ways: (a) drag the **entire** extension folder straight into the extensions page (do not drag individual files inside); (b) click "Load unpacked", ${shortcutEn} (put the raw path on its own code line for one-click copy);
+3. End with two quick options: "I've installed it, test now" and "Need help installing". Once I click test, verify the live connection; if it fails, check bundled \`vendor\\agentlimb\` / \`%USERPROFILE%\\.agentlimb\` and guide me to reload the extension.`;
+    }
 
     return isZh
       ? `帮我把 Chrome 浏览器扩展装好并连上 Tedcub。${dirLine}
@@ -190,8 +218,19 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
 3. End with two quick options: "I've installed it, test now" and "Need help installing". Once I click test, verify the live connection; if the first check fails, guide me to refresh the extension or troubleshoot.`;
   };
 
-  const buildDesktopGuidePrompt = () =>
-    isZh
+  const buildDesktopGuidePrompt = () => {
+    if (isWinPlatform) {
+      return isZh
+        ? `当前 Windows 电脑桌面控制驱动（cua-driver）未检测到或伴随运行文件缺失，请一步步带我排查并恢复：
+1. 先检查本机 Windows 路径下是否已有完整驱动目录（包括 Tedcub 安装目录下的 \`app\\vendor\\cua-driver\\cua-driver.exe\`、\`%LOCALAPPDATA%\\cua-driver\\cua-driver.exe\` 或 \`%USERPROFILE%\\.local\\bin\\cua-driver.exe\`），并确认伴随文件 \`cua-driver-uia.exe\` 与 \`cua_driver_sdk.dll\` 同目录齐全；
+2. 如缺失，从开源仓库 [${CUA_DRIVER_GITHUB_URL}](${CUA_DRIVER_GITHUB_URL}) Releases 下载 \`windows-x86_64.zip\` 并完整解压到上述目录（不要只拷贝单个 exe）；
+3. 装完后运行 \`cua-driver permissions status --json\` 与 \`tedcub_desktop_control\`（先调 \`list_tools\`）实测验证 Windows UIA 与屏幕捕获链路就绪。`
+        : `Windows desktop control driver (cua-driver) was not detected or is missing companion runtime files. Walk me through restoring it step by step:
+1. Check Windows install locations (\`<Tedcub>\\app\\vendor\\cua-driver\\cua-driver.exe\`, \`%LOCALAPPDATA%\\cua-driver\\cua-driver.exe\`, or \`%USERPROFILE%\\.local\\bin\\cua-driver.exe\`) and confirm companion files (\`cua-driver-uia.exe\`, \`cua_driver_sdk.dll\`) exist alongside it;
+2. If missing, download the official \`windows-x86_64.zip\` from [${CUA_DRIVER_GITHUB_URL}](${CUA_DRIVER_GITHUB_URL}) Releases and extract the full bundle (not just the single exe);
+3. Once installed, verify with \`cua-driver permissions status --json\` and \`tedcub_desktop_control\` (call \`list_tools\` first) to confirm Windows UIA and screen capture are ready.`;
+    }
+    return isZh
       ? `当前电脑桌面控制驱动（cua-driver）未检测到或需要恢复，请一步步带我排查并恢复：
 1. 先检查本机是否已有 \`cua-driver\`（或 \`/Applications/CuaDriver.app\`、\`~/.local/bin/cua-driver\`）；
 2. 如缺失，指导我从开源仓库 [${CUA_DRIVER_GITHUB_URL}](${CUA_DRIVER_GITHUB_URL})（或 \`https://cua.ai/docs/cua-driver\`）下载或安装到本机路径，或重新同步 Tedcub 内置驱动资产；
@@ -200,6 +239,7 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
 1. Check whether \`cua-driver\` already exists locally (e.g. \`~/.local/bin/cua-driver\`, \`/usr/local/bin/cua-driver\`, or \`/Applications/CuaDriver.app\`);
 2. If missing, guide me to download/install it from GitHub [${CUA_DRIVER_GITHUB_URL}](${CUA_DRIVER_GITHUB_URL}) (or \`https://cua.ai/docs/cua-driver\`), or re-sync Tedcub's bundled driver assets;
 3. Once installed, verify the desktop driver and required OS permissions.`;
+  };
 
   const handleStartDesktopAiGuide = () => {
     const prompt = buildDesktopGuidePrompt();
@@ -469,7 +509,15 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-slate-900">
                     <Globe className="h-4 w-4 text-emerald-600" />
-                    <span>{isZh ? "Chrome 浏览器控制" : "Chrome Browser Control"}</span>
+                    <span>
+                      {isZh
+                        ? isWinPlatform
+                          ? "浏览器控制（Edge / Chrome）"
+                          : "Chrome 浏览器控制"
+                        : isWinPlatform
+                          ? "Browser Control (Edge / Chrome)"
+                          : "Chrome Browser Control"}
+                    </span>
                   </span>
                   {!browserEnabled ? (
                     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">

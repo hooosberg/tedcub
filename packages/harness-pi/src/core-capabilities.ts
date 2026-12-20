@@ -6,6 +6,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { AcpMcpServerConfig } from "./gemini-cli.js";
 import type { McpToolDefinition } from "./mcp-bridge.js";
+import {
+  getCapabilitiesPlatformAdapter,
+  type CapabilitiesPlatformAdapter,
+} from "./platform/index.js";
 
 export type CoreCapabilityId = "desktop-control" | "browser-control";
 
@@ -74,7 +78,7 @@ export const CORE_CAPABILITY_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_browser_control",
     description:
-      "Built-in Tedcub Chrome browser automation bridge (AgentLimb). Pass tool=\"list_tools\" to see available tools, or call a specific AgentLimb tool (e.g. tabs_context, navigate, read_page, computer, form_input, browser_batch, javascript_eval, ping) with args.",
+      "Built-in Tedcub Chromium browser automation bridge (AgentLimb, supports Chrome & Microsoft Edge). Pass tool=\"list_tools\" to see available tools, or call a specific AgentLimb tool (e.g. tabs_context, navigate, read_page, computer, form_input, browser_batch, javascript_eval, ping) with args.",
     inputSchema: {
       type: "object",
       properties: {
@@ -93,13 +97,13 @@ export const CORE_CAPABILITY_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "tedcub_desktop_control",
     description:
-      "Built-in Tedcub native desktop GUI automation driver (cua-driver). Pass tool=\"list_tools\" to see available tools, or call a specific cua-driver tool (e.g. list_windows, get_window_state, click, type_text, press_key, scroll, check_permissions) with args.",
+      "Built-in Tedcub native desktop GUI automation driver (cua-driver). ALWAYS call tool=\"list_tools\" first to inspect the active driver's exact tool schema (cua-driver v0.81+ exposes apps, computer, browser, recording where computer actions carry the latest view id; older builds expose granular tools like list_windows/get_window_state/click).",
     inputSchema: {
       type: "object",
       properties: {
         tool: {
           type: "string",
-          description: "cua-driver tool name (e.g. list_windows, get_window_state, click, check_permissions) or \"list_tools\"",
+          description: "cua-driver tool name returned by \"list_tools\" (e.g. apps, computer, browser, recording) or \"list_tools\"",
         },
         args: {
           type: "object",
@@ -124,15 +128,12 @@ function resolvePrototypeVendorDir(): string[] {
   return Array.from(new Set(candidates));
 }
 
-export function getUserExtensionStableDir(homeDir = os.homedir()): string {
-  if (process.platform === "darwin") {
-    return path.join(homeDir, "Library", "Application Support", "Tedcub", "extensions", "agentlimb-chrome");
-  }
-  if (process.platform === "win32") {
-    const appData = process.env.APPDATA || path.join(homeDir, "AppData", "Roaming");
-    return path.join(appData, "Tedcub", "extensions", "agentlimb-chrome");
-  }
-  return path.join(homeDir, ".local", "share", "tedcub", "extensions", "agentlimb-chrome");
+export function getUserExtensionStableDir(
+  homeDir = os.homedir(),
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  return getCapabilitiesPlatformAdapter(platform).getUserExtensionStableDir(homeDir, env);
 }
 
 function compareSemver(a: string | null | undefined, b: string | null | undefined): number {
@@ -308,6 +309,7 @@ class StdioMcpProxyClient {
     private readonly command: string,
     private readonly args: string[],
     private readonly env?: Record<string, string>,
+    private readonly windowsHide = false,
   ) {}
 
   private resetIdleTimer(): void {
@@ -328,6 +330,7 @@ class StdioMcpProxyClient {
     const proc = spawn(this.command, this.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...(this.env || {}) },
+      windowsHide: this.windowsHide,
     });
     this.child = proc;
     proc.stdout.setEncoding("utf8");
@@ -449,15 +452,33 @@ class StdioMcpProxyClient {
 export class CoreCapabilitiesManager {
   private readonly configPath: string;
   private readonly homeDir: string;
+  private readonly platform: NodeJS.Platform;
+  private readonly adapter: CapabilitiesPlatformAdapter;
+  private readonly vendorDirsOverride?: string[];
+  private readonly env: NodeJS.ProcessEnv;
   private config: CoreCapabilityPersistedConfig;
   private browserClient: StdioMcpProxyClient | null = null;
   private desktopClient: StdioMcpProxyClient | null = null;
   private extensionAutoSyncedFrom: string | null = null;
 
-  constructor(opts: { dataDir: string; homeDir?: string }) {
+  constructor(opts: {
+    dataDir: string;
+    homeDir?: string;
+    platform?: NodeJS.Platform;
+    vendorDirs?: string[];
+    env?: NodeJS.ProcessEnv;
+  }) {
     this.homeDir = opts.homeDir || os.homedir();
+    this.platform = opts.platform || process.platform;
+    this.adapter = getCapabilitiesPlatformAdapter(this.platform);
+    this.vendorDirsOverride = opts.vendorDirs;
+    this.env = opts.env || process.env;
     this.configPath = path.join(opts.dataDir, "core-capabilities.json");
     this.config = this.loadConfig();
+  }
+
+  private getVendorDirs(): string[] {
+    return this.vendorDirsOverride ?? resolvePrototypeVendorDir();
   }
 
   private loadConfig(): CoreCapabilityPersistedConfig {
@@ -518,7 +539,7 @@ export class CoreCapabilitiesManager {
     version: string | null;
     bundled: boolean;
   } {
-    for (const vendorRoot of resolvePrototypeVendorDir()) {
+    for (const vendorRoot of this.getVendorDirs()) {
       const dir = path.join(vendorRoot, "agentlimb");
       const hostScript = path.join(dir, "host", "mcp-server.mjs");
       if (fs.existsSync(hostScript)) {
@@ -533,6 +554,25 @@ export class CoreCapabilitiesManager {
         };
       }
     }
+    // Fallback: detect user-installed AgentLimb host (e.g. ~/.agentlimb/host/mcp-server.mjs)
+    for (const fallbackDir of this.adapter.getAgentLimbFallbackDirs(this.homeDir, this.env)) {
+      const hostScript = path.join(fallbackDir, "host", "mcp-server.mjs");
+      if (fs.existsSync(hostScript)) {
+        const extDir = path.join(fallbackDir, "extension");
+        const pkg = readJsonSafe(path.join(fallbackDir, "package.json"));
+        const extSource = fs.existsSync(path.join(extDir, "manifest.json"))
+          ? extDir
+          : fs.existsSync(path.join(fallbackDir, "manifest.json"))
+            ? fallbackDir
+            : null;
+        return {
+          hostScriptPath: hostScript,
+          extensionSourceDir: extSource,
+          version: String(pkg?.version || "").trim() || null,
+          bundled: false,
+        };
+      }
+    }
     return { hostScriptPath: null, extensionSourceDir: null, version: null, bundled: false };
   }
 
@@ -540,12 +580,19 @@ export class CoreCapabilitiesManager {
     binaryPath: string | null;
     version: string | null;
     bundled: boolean;
+    missingCompanions?: string[];
   } {
-    const exe = process.platform === "win32" ? "cua-driver.exe" : "cua-driver";
-    for (const vendorRoot of resolvePrototypeVendorDir()) {
+    const exe = this.adapter.cuaExecutableName;
+    let incompleteVendorMissing: string[] | undefined;
+    for (const vendorRoot of this.getVendorDirs()) {
       const dir = path.join(vendorRoot, "cua-driver");
       const bin = path.join(dir, exe);
       if (fs.existsSync(bin)) {
+        const validation = this.adapter.validateCuaBundleDir(dir);
+        if (!validation.ok) {
+          incompleteVendorMissing = validation.missing;
+          continue;
+        }
         const manifest = readJsonSafe(path.join(dir, "tedcub-vendor-manifest.json"));
         return {
           binaryPath: bin,
@@ -554,29 +601,29 @@ export class CoreCapabilitiesManager {
         };
       }
     }
-    // Fallback: detect system-installed cua-driver
-    const fallbackCandidates =
-      process.platform === "darwin"
-        ? [
-            "/Applications/CuaDriver.app/Contents/MacOS/cua-driver",
-            path.join(this.homeDir, ".local", "bin", "cua-driver"),
-            "/usr/local/bin/cua-driver",
-            "/opt/homebrew/bin/cua-driver",
-          ]
-        : process.platform === "win32"
-          ? [path.join(this.homeDir, ".local", "bin", exe)]
-          : [path.join(this.homeDir, ".local", "bin", exe), "/usr/local/bin/cua-driver"];
+    // Fallback: detect system-installed cua-driver via platform adapter
+    const fallbackCandidates = this.adapter.getCuaDriverFallbackCandidates(this.homeDir, this.env);
     for (const bin of fallbackCandidates) {
       if (fs.existsSync(bin)) {
+        const validation = this.adapter.validateCuaBundleDir(path.dirname(bin));
+        if (!validation.ok) {
+          incompleteVendorMissing = incompleteVendorMissing ?? validation.missing;
+          continue;
+        }
         return { binaryPath: bin, version: null, bundled: false };
       }
     }
-    return { binaryPath: null, version: null, bundled: false };
+    return {
+      binaryPath: null,
+      version: null,
+      bundled: false,
+      ...(incompleteVendorMissing ? { missingCompanions: incompleteVendorMissing } : {}),
+    };
   }
 
   prepareAgentLimbExtension(): PrepareExtensionResult {
     const resolved = this.resolveBundledAgentLimb();
-    const targetDir = getUserExtensionStableDir(this.homeDir);
+    const targetDir = getUserExtensionStableDir(this.homeDir, this.platform, this.env);
 
     if (!resolved.extensionSourceDir) {
       const alreadyExists = fs.existsSync(path.join(targetDir, "manifest.json"));
@@ -631,7 +678,7 @@ export class CoreCapabilitiesManager {
    * (Chrome Web Store users are untouched) and the bundled vendor extension is newer.
    */
   syncInstalledAgentLimbExtensionIfOutdated(): AutoSyncExtensionResult {
-    const targetDir = getUserExtensionStableDir(this.homeDir);
+    const targetDir = getUserExtensionStableDir(this.homeDir, this.platform, this.env);
     const dstManifest = readJsonSafe(path.join(targetDir, "manifest.json"));
     if (!dstManifest) {
       return {
@@ -734,7 +781,7 @@ export class CoreCapabilitiesManager {
     const cua = this.resolveBundledCuaDriver();
     const limb = this.resolveBundledAgentLimb();
 
-    const extensionDir = getUserExtensionStableDir(this.homeDir);
+    const extensionDir = getUserExtensionStableDir(this.homeDir, this.platform, this.env);
     const extensionReady = fs.existsSync(path.join(extensionDir, "manifest.json")) || Boolean(limb.extensionSourceDir);
 
     let liveConnected = false;
@@ -772,11 +819,14 @@ export class CoreCapabilitiesManager {
         owner: desktopOwner,
         binaryPath: cua.binaryPath,
         version: cua.version,
-        platformSupported: process.platform === "darwin" || process.platform === "win32" || process.platform === "linux",
+        platformSupported:
+          this.platform === "darwin" || this.platform === "win32" || this.platform === "linux",
         ready: this.config.desktopControlEnabled && desktopOwner !== "none",
         reason:
           desktopOwner === "none"
-            ? "未检测到内置或本机 cua-driver 驱动"
+            ? cua.missingCompanions?.length
+              ? `检测到不完整的 cua-driver 驱动目录（缺少伴随运行文件：${cua.missingCompanions.join(", ")}）`
+              : "未检测到内置或本机 cua-driver 驱动"
             : undefined,
       },
       browser: {
@@ -831,15 +881,11 @@ export class CoreCapabilitiesManager {
     if (this.config.desktopControlEnabled && !detectExternalMcpConfigured("cua-driver", this.homeDir)) {
       const cua = this.resolveBundledCuaDriver();
       if (cua.binaryPath) {
-        const args =
-          process.platform === "darwin"
-            ? ["mcp", "--direct", "--embedded", "--host-bundle-id", "com.hooosberg.tedcub"]
-            : ["mcp"];
         servers.push({
           type: "stdio",
           name: "cua-driver",
           command: cua.binaryPath,
-          args,
+          args: this.adapter.getCuaMcpArgs(),
         });
       }
     }
@@ -867,6 +913,7 @@ export class CoreCapabilitiesManager {
         process.execPath,
         [limb.hostScriptPath],
         { AGENTLIMB_CLIENT_NAME: "Tedcub", AGENTLIMB_CLIENT_KIND: "tedcub" },
+        this.adapter.hideChildConsoleWindow,
       );
     }
     try {
@@ -902,11 +949,13 @@ export class CoreCapabilitiesManager {
       };
     }
     if (!this.desktopClient) {
-      const cliArgs =
-        process.platform === "darwin"
-          ? ["mcp", "--direct", "--embedded", "--host-bundle-id", "com.hooosberg.tedcub"]
-          : ["mcp"];
-      this.desktopClient = new StdioMcpProxyClient("cua-driver", cua.binaryPath, cliArgs);
+      this.desktopClient = new StdioMcpProxyClient(
+        "cua-driver",
+        cua.binaryPath,
+        this.adapter.getCuaMcpArgs(),
+        undefined,
+        this.adapter.hideChildConsoleWindow,
+      );
     }
     try {
       if (!tool || tool === "list_tools") {

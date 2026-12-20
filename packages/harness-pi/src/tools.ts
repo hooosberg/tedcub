@@ -17,6 +17,7 @@ import type { RuntimeHost } from "./host-tools.js";
 import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
 import type { CoreCapabilitiesManager } from "./core-capabilities.js";
 import { callTedcubTool, listTedcubToolSurface, type TedcubToolSurfaceContext } from "./mcp-bridge.js";
+import { getCapabilitiesPlatformAdapter } from "./platform/index.js";
 import { killProcessTree, processGuard } from "./process-guard.js";
 
 /** Short Chinese timeline labels for surface tools (purely cosmetic; unknown names fall back to the raw name). */
@@ -493,18 +494,20 @@ export function createNativeSopTools(
       const cwd = params.cwd ? expandLocalPath(params.cwd, baseDir) : baseDir;
       const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 120, 5), 600) * 1000;
       const isWin = process.platform === "win32";
+      const shellSpec = getCapabilitiesPlatformAdapter().buildShellSpawnSpec(params.command);
       return await new Promise((resolve) => {
         let out = "";
         let timedOut = false;
         let settled = false;
-        const child = spawn(isWin ? "cmd.exe" : "/bin/sh", isWin ? ["/d", "/s", "/c", params.command] : ["-c", params.command], {
+        const child = spawn(shellSpec.command, shellSpec.args, {
           cwd,
-          detached: !isWin,
+          detached: shellSpec.detached,
           env: {
             ...process.env,
+            ...shellSpec.extraEnv,
             TEDCUB_ROOM_ID: roomId,
           },
-          windowsHide: true,
+          windowsHide: shellSpec.windowsHide,
           stdio: ["ignore", "pipe", "pipe"],
         });
         const onData = (b: Buffer) => {

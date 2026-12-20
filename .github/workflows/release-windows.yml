@@ -51,6 +51,9 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Stage & SHA-256-verify Windows core capabilities (AgentLimb + cua-driver)
+        run: npm run stage:windows:vendor
+
       - name: Package Windows native WebView2 portable zip
         run: npm run package:windows:zip
 
@@ -61,6 +64,26 @@ jobs:
           $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           $size = (Get-Item $zip).Length
           Write-Host "Built $zip ($size bytes, sha256=$sha)"
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $archive = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path $zip).Path)
+          try {
+            $names = @($archive.Entries | ForEach-Object { $_.FullName -replace "\\", "/" })
+            foreach ($req in @(
+              "Tedcub.exe",
+              "app/packages/server/dist/server.mjs",
+              "app/packages/web-chat/dist/index.html",
+              "app/vendor/agentlimb/host/mcp-server.mjs",
+              "app/vendor/agentlimb/extension/manifest.json",
+              "app/vendor/cua-driver/cua-driver.exe",
+              "app/vendor/cua-driver/cua-driver-uia.exe",
+              "app/vendor/cua-driver/cua_driver_sdk.dll"
+            )) {
+              if ($names -notcontains $req) { throw "FATAL: Missing $req inside $zip" }
+            }
+            Write-Host "Verified all required core & capability entries inside $zip"
+          } finally {
+            $archive.Dispose()
+          }
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
