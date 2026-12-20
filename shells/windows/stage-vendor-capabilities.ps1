@@ -31,8 +31,26 @@ if (-not (Test-Path $ManifestPath)) {
 
 $Manifest = Get-Content $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
 
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 function Get-FileSha256Lower([string]$FilePath) {
-  return (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  $stream = [System.IO.File]::OpenRead($FilePath)
+  try {
+    $hashBytes = $sha.ComputeHash($stream)
+    return [System.BitConverter]::ToString($hashBytes).Replace("-", "").ToLowerInvariant()
+  } finally {
+    $stream.Dispose()
+    $sha.Dispose()
+  }
+}
+
+function Expand-ZipArchiveNative([string]$ZipPath, [string]$DestDir) {
+  if (Test-Path $DestDir) {
+    Remove-Item $DestDir -Recurse -Force
+  }
+  New-Item -ItemType Directory -Force -Path $DestDir | Out-Null
+  [System.IO.Compression.ZipFile]::ExtractToDirectory($ZipPath, $DestDir)
 }
 
 function Invoke-VerifiedDownload([string]$Url, [string]$DestPath, [string]$ExpectedSha256, [string]$Label) {
@@ -47,7 +65,13 @@ function Invoke-VerifiedDownload([string]$Url, [string]$DestPath, [string]$Expec
   for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     try {
       Write-Host "[tedcub-win-vendor] Downloading $Label (attempt $attempt/$maxAttempts)..."
-      Invoke-WebRequest -Uri $Url -OutFile $tmpPath -UseBasicParsing -Headers @{ "User-Agent" = "Tedcub-Windows-Packager" } -TimeoutSec 300
+      $wc = New-Object System.Net.WebClient
+      try {
+        $wc.Headers.Add("User-Agent", "Tedcub-Windows-Packager")
+        $wc.DownloadFile($Url, $tmpPath)
+      } finally {
+        $wc.Dispose()
+      }
       $actualSha = Get-FileSha256Lower $tmpPath
       if ($actualSha -ne $ExpectedSha256.ToLowerInvariant()) {
         throw "SHA-256 mismatch for ${Label}: expected=$ExpectedSha256 actual=$actualSha"
@@ -106,7 +130,7 @@ function Ensure-AgentLimbVendor {
   try {
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
     Invoke-VerifiedDownload -Url $cfg.archiveUrl -DestPath $zipPath -ExpectedSha256 $cfg.archiveSha256 -Label "AgentLimb v$($cfg.version)"
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    Expand-ZipArchiveNative -ZipPath $zipPath -DestDir $extractDir
 
     # Handle archives that may either unpack directly or inside a single top-level folder
     $srcRoot = $extractDir
@@ -197,7 +221,7 @@ function Ensure-CuaDriverVendor {
   try {
     New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
     Invoke-VerifiedDownload -Url $win.url -DestPath $zipPath -ExpectedSha256 $win.sha256 -Label "cua-driver v$($cfg.version) (windows-x86_64)"
-    Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+    Expand-ZipArchiveNative -ZipPath $zipPath -DestDir $extractDir
 
     $exeHit = Get-ChildItem -Path $extractDir -Recurse -File -Filter $win.executable | Select-Object -First 1
     if (-not $exeHit) {
