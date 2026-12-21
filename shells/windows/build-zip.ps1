@@ -19,8 +19,9 @@ Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable 
 
 # 1. Build native shell + web UI + precompiled server bundle
 if (-not $SkipBuild) {
+  $global:LASTEXITCODE = 0
   & (Join-Path $ShellDir "build-app.ps1")
-  if ($LASTEXITCODE -ne 0) { throw "build-app.ps1 failed" }
+  if (-not $? -or ($LASTEXITCODE -and $LASTEXITCODE -ne 0)) { throw "build-app.ps1 failed" }
 }
 
 $RequiredFiles = @(
@@ -39,8 +40,9 @@ foreach ($f in $RequiredFiles) {
 
 # 1.5 Stage & SHA-256-verify Windows bundled core capabilities (vendor/agentlimb + vendor/cua-driver)
 if (-not $SkipStageVendor) {
+  $global:LASTEXITCODE = 0
   & (Join-Path $ShellDir "stage-vendor-capabilities.ps1")
-  if ($LASTEXITCODE -ne 0) { throw "stage-vendor-capabilities.ps1 failed" }
+  if (-not $? -or ($LASTEXITCODE -and $LASTEXITCODE -ne 0)) { throw "stage-vendor-capabilities.ps1 failed" }
 }
 
 $CapabilitiesManifestPath = Join-Path $RootDir "packages\harness-pi\src\platform\capabilities-manifest.json"
