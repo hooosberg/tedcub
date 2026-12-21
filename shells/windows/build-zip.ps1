@@ -12,8 +12,8 @@ $StageDir = Join-Path $RootDir "dist\windows-portable"
 
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
 $ServerPkg = Get-Content (Join-Path $RootDir "packages\server\package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.42" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "050" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.43" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "051" }
 
 Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable Windows x64 archive..."
 
@@ -166,7 +166,8 @@ $EmbeddedPkg = [ordered]@{
   type         = "module"
   dependencies = $RuntimeDeps
 }
-$EmbeddedPkg | ConvertTo-Json -Depth 5 | Set-Content -Path (Join-Path $AppDir "package.json") -Encoding UTF8
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+[System.IO.File]::WriteAllText((Join-Path $AppDir "package.json"), ($EmbeddedPkg | ConvertTo-Json -Depth 5), $Utf8NoBom)
 
 Write-Host "[tedcub-win-zip] Installing lean server runtime dependencies into app/node_modules..."
 Push-Location $AppDir

@@ -1011,6 +1011,7 @@ export default function App() {
   const activeTurnRoomIdRef = useRef<string>("");
   const activeTurnRunIdRef = useRef<string>("");
   const stopFallbackTimerRef = useRef<number | null>(null);
+  const stopForceResetTimerRef = useRef<number | null>(null);
   const detachedStreamsRef = useRef<WeakSet<AbortController>>(new WeakSet());
   const activeRoomIdRef = useRef<string>(activeRoomId);
   activeRoomIdRef.current = activeRoomId;
@@ -1209,6 +1210,10 @@ export default function App() {
     if (stopFallbackTimerRef.current !== null) {
       window.clearTimeout(stopFallbackTimerRef.current);
       stopFallbackTimerRef.current = null;
+    }
+    if (stopForceResetTimerRef.current !== null) {
+      window.clearTimeout(stopForceResetTimerRef.current);
+      stopForceResetTimerRef.current = null;
     }
   }, []);
 
@@ -2938,6 +2943,10 @@ export default function App() {
                 if (attachCtrl.signal.aborted) return;
                 setStreamingText((prev) => prev + delta);
               },
+              onDeltaReset: (nextText) => {
+                if (attachCtrl.signal.aborted) return;
+                setStreamingText(nextText);
+              },
               onAborted: async (ev) => {
                 if (attachCtrl.signal.aborted) return;
                 handledTerminal = true;
@@ -3058,7 +3067,8 @@ export default function App() {
             await loadRoomMessages(targetRoomId).catch(() => {});
           }
         } finally {
-          if (activeStreamAbortRef.current === attachCtrl) {
+          const ownedAttach = activeStreamAbortRef.current === attachCtrl;
+          if (ownedAttach) {
             activeStreamAbortRef.current = null;
           }
           if (activeTurnRoomIdRef.current === targetRoomId && activeStreamAbortRef.current === null) {
@@ -3067,7 +3077,7 @@ export default function App() {
           if (attachedRunId && activeTurnRunIdRef.current === attachedRunId) {
             activeTurnRunIdRef.current = "";
           }
-          if (attached && !attachCtrl.signal.aborted) {
+          if (attached && (ownedAttach || !attachCtrl.signal.aborted)) {
             clearStopFallbackTimer();
             setSending(false);
             setReviewRunning(false);
@@ -3417,17 +3427,63 @@ export default function App() {
       abortReq.catch(() => {
         activeStreamAbortRef.current?.abort();
       });
-      // Safety net: if SSE doesn't close gracefully within 1.5s, force-close client fetch & sync state
+      // Tier 1 escalation (1.8s): if soft abort didn't settle, force-terminate backend turn
+      // and cancel the client SSE reader so hung sockets/subprocesses cannot hold the UI.
       clearStopFallbackTimer();
       stopFallbackTimerRef.current = window.setTimeout(() => {
+        stopFallbackTimerRef.current = null;
+        if (roomIdToAbort) {
+          api
+            .abortRoomTurn(roomIdToAbort, {
+              reason: "user_force_abort",
+              force: true,
+              timeoutMs: 2500,
+            })
+            .catch(() => {});
+        } else if (runIdToAbort) {
+          api.abortRun(runIdToAbort, 2500).catch(() => {});
+        }
         activeStreamAbortRef.current?.abort();
         if (roomIdToAbort) {
           invalidateRoomMessagesCache(roomIdToAbort);
           loadRoomMessages(roomIdToAbort).catch(() => {});
         }
-      }, 1500);
+      }, 1800);
+      // Tier 2 hard UI unlock ceiling (3.5s): unconditionally release Stop/Sending lock even
+      // if the remote provider, proxy, or daemon RPC remained completely unresponsive.
+      stopForceResetTimerRef.current = window.setTimeout(() => {
+        stopForceResetTimerRef.current = null;
+        const staleCtrl = activeStreamAbortRef.current;
+        if (staleCtrl) {
+          detachedStreamsRef.current.add(staleCtrl);
+          staleCtrl.abort();
+          if (activeStreamAbortRef.current === staleCtrl) {
+            activeStreamAbortRef.current = null;
+          }
+        }
+        activeTurnRoomIdRef.current = "";
+        activeTurnRunIdRef.current = "";
+        if (roomIdToAbort) {
+          clearLiveRoomTurnStatus(roomIdToAbort);
+          setBackgroundRunningRoomIds((prev) => prev.filter((id) => id !== roomIdToAbort));
+          invalidateRoomMessagesCache(roomIdToAbort);
+          loadRoomMessages(roomIdToAbort).catch(() => {});
+        }
+        setSending(false);
+        setReviewRunning(false);
+        setLiveReview(null);
+        setStopping(false);
+        setStreamingText("");
+        setStreamingSteps([]);
+        setPendingApprovals([]);
+        setStreamingPersona(null);
+        setStreamingStartedAt(null);
+      }, 3500);
     } else {
       activeStreamAbortRef.current?.abort();
+      setSending(false);
+      setReviewRunning(false);
+      setStopping(false);
     }
   }, [
     sending,
@@ -4153,16 +4209,23 @@ export default function App() {
     }
 
     const displayContent = text || (outgoingAttachments ? `发送了 ${outgoingAttachments.length} 个附件` : "");
-    const activeModelLabel = health
-      ? health.llm.mode === "demo" ||
+    const activeModelLabel = (() => {
+      if (!health) return undefined;
+      const pref = !isDraftTurn ? effectiveTargetRoom?.preferredLlm : undefined;
+      if (pref?.mode) {
+        if (pref.mode === "demo") return "demo";
+        const prefMod = (health.modules || []).find((m) => m.id === pref.mode);
+        return pref.model?.trim() || prefMod?.defaultModel || pref.mode;
+      }
+      return health.llm.mode === "demo" ||
         ((health.llm.mode === "ninerouter" ||
           health.llm.mode === "zengate" ||
           health.llm.mode === "ollama" ||
           health.llm.mode === "openai-compatible") &&
           (!health.llm.baseUrl || !health.llm.hasApiKey))
         ? "demo"
-        : health.llm.model
-      : undefined;
+        : health.llm.model;
+    })();
     const tempId = `temp_${Date.now()}`;
     const optimisticMsg: ChatMessage = {
       id: tempId,
@@ -4317,6 +4380,11 @@ export default function App() {
         localStreamedText += delta;
         if (isDetached()) return;
         setStreamingText((prev) => prev + delta);
+      },
+      onDeltaReset: (nextText: string) => {
+        localStreamedText = nextText;
+        if (isDetached()) return;
+        setStreamingText(nextText);
       },
       onAborted: async (ev: {
         roomId: string;

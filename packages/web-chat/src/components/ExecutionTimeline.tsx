@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import * as Collapsible from "@radix-ui/react-collapsible";
 import {
   AlertCircle,
@@ -20,6 +20,7 @@ import type { ExecutionStep, SopActivationSummary } from "../api";
 import { useAppPreferences } from "../preferences";
 import type { AppLanguage } from "../i18n";
 import { splitStreamTokens, useFramePacedText } from "../utils/streaming-motion";
+import { shouldStopAutoChaseOnScroll, stepCriticallyDampedChase } from "../utils/scroll-anchor";
 import {
   buildDoneSummary,
   classifyExecutionPhase,
@@ -27,6 +28,7 @@ import {
   formatDurationCompact,
   formatExecutionStepTitle,
   getPhasePhrases,
+  shouldShowExecutionWaterfall,
 } from "../utils/execution-status";
 
 interface WaterfallLine {
@@ -320,7 +322,12 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   totalDurationMs?: number;
 }) {
   const [open, setOpen] = useState(false);
-  const wantWaterfall = live && !hasStartedText && !open;
+  const wantWaterfall = shouldShowExecutionWaterfall({
+    live,
+    hasStartedText,
+    open,
+    steps,
+  });
   const [renderWaterfall, setRenderWaterfall] = useState(wantWaterfall);
   const waterfallRef = useRef<HTMLDivElement | null>(null);
   const waterfallTrackRef = useRef<HTMLDivElement | null>(null);
@@ -349,7 +356,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   const pacedThoughtText = useFramePacedText(
     latestThinkingStep?.outputPreview?.trim() || "",
     wantWaterfall && Boolean(latestThinkingStep),
-    { baseCps: 75, backlogFactor: 3.2, maxCps: 1200, minIntervalMs: 16, resetOnPrefixMismatch: true },
+    { baseCps: 56, backlogFactor: 1.8, maxCps: 420, minIntervalMs: 24, resetOnPrefixMismatch: true },
   );
 
   const displaySteps = useMemo(() => {
@@ -376,10 +383,172 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
   const animStateRef = useRef({
     height: 0,
     offset: 0,
+    offsetVelocity: 0,
     peakOpenHeight: 24,
     lastTs: null as number | null,
     rafId: null as number | null,
   });
+
+  // Expanded chronological trace: always open straight onto the latest step, and gently follow new steps while live + pinned
+  const expandedListRef = useRef<HTMLDivElement | null>(null);
+  const latestStepOutputRef = useRef<HTMLPreElement | null>(null);
+  const expandedPinnedRef = useRef(true);
+  const prevOpenRef = useRef(false);
+  const expandedChaseRef = useRef<{
+    rafId: number | null;
+    virtualTop: number;
+    velocity: number;
+    lastWrittenTop: number;
+    lastTs: number | null;
+  }>({
+    rafId: null,
+    virtualTop: 0,
+    velocity: 0,
+    lastWrittenTop: 0,
+    lastTs: null,
+  });
+  const openSyncRafRef = useRef<number | null>(null);
+
+  const cancelExpandedChase = useCallback(() => {
+    const chase = expandedChaseRef.current;
+    if (chase.rafId !== null) {
+      cancelAnimationFrame(chase.rafId);
+      chase.rafId = null;
+    }
+    chase.velocity = 0;
+    chase.lastTs = null;
+  }, []);
+
+  const cancelOpenSyncRaf = useCallback(() => {
+    if (openSyncRafRef.current !== null) {
+      cancelAnimationFrame(openSyncRafRef.current);
+      openSyncRafRef.current = null;
+    }
+  }, []);
+
+  const lastStep = steps && steps.length > 0 ? steps[steps.length - 1] : null;
+  const lastStepSig = lastStep
+    ? `${lastStep.id}:${lastStep.state}:${lastStep.detail?.length ?? 0}:${lastStep.outputPreview?.length ?? 0}`
+    : "";
+
+  useLayoutEffect(() => {
+    if (!open) {
+      cancelOpenSyncRaf();
+      cancelExpandedChase();
+      prevOpenRef.current = false;
+      expandedPinnedRef.current = true;
+      return;
+    }
+
+    const listEl = expandedListRef.current;
+    if (!listEl) return;
+
+    const snapListToLatest = () => {
+      const target = Math.max(0, listEl.scrollHeight - listEl.clientHeight);
+      listEl.scrollTop = target;
+      expandedChaseRef.current.virtualTop = listEl.scrollTop;
+      expandedChaseRef.current.velocity = 0;
+      expandedChaseRef.current.lastWrittenTop = listEl.scrollTop;
+      const preEl = latestStepOutputRef.current;
+      if (preEl && live) {
+        preEl.scrollTop = Math.max(0, preEl.scrollHeight - preEl.clientHeight);
+      }
+    };
+
+    const justOpened = !prevOpenRef.current;
+    prevOpenRef.current = true;
+
+    if (justOpened) {
+      cancelExpandedChase();
+      cancelOpenSyncRaf();
+      expandedPinnedRef.current = true;
+      snapListToLatest();
+      // Safety re-snap after next layout/paint in case Radix content or fonts adjust scrollHeight
+      openSyncRafRef.current = requestAnimationFrame(() => {
+        openSyncRafRef.current = null;
+        if (!expandedPinnedRef.current || !expandedListRef.current) return;
+        const el = expandedListRef.current;
+        const target = Math.max(0, el.scrollHeight - el.clientHeight);
+        if (target > el.scrollTop + 1) {
+          el.scrollTop = target;
+          expandedChaseRef.current.virtualTop = el.scrollTop;
+          expandedChaseRef.current.lastWrittenTop = el.scrollTop;
+        }
+        const preEl = latestStepOutputRef.current;
+        if (preEl && live && preEl.scrollHeight > preEl.clientHeight + 1) {
+          preEl.scrollTop = preEl.scrollHeight;
+        }
+      });
+      return;
+    }
+
+    if (!live || !expandedPinnedRef.current) return;
+
+    const preEl = latestStepOutputRef.current;
+    if (preEl && preEl.scrollHeight > preEl.clientHeight + 1) {
+      const preDist = preEl.scrollHeight - preEl.scrollTop - preEl.clientHeight;
+      if (preDist <= 64) {
+        preEl.scrollTop = preEl.scrollHeight;
+      }
+    }
+
+    if (typeof document !== "undefined" && document.hidden) {
+      cancelExpandedChase();
+      snapListToLatest();
+      return;
+    }
+
+    const chase = expandedChaseRef.current;
+    if (chase.rafId !== null) return;
+    chase.virtualTop = listEl.scrollTop;
+    chase.lastWrittenTop = listEl.scrollTop;
+    chase.lastTs = null;
+
+    const stepExpanded = (now: number) => {
+      const el = expandedListRef.current;
+      if (!el || !expandedPinnedRef.current) {
+        cancelExpandedChase();
+        return;
+      }
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (el.scrollTop > chase.virtualTop + 2) {
+        chase.virtualTop = el.scrollTop;
+        chase.velocity = 0;
+      }
+      const prevTs = chase.lastTs;
+      chase.lastTs = now;
+      const dt = prevTs === null ? 1 / 60 : Math.min(0.05, Math.max(0.001, (now - prevTs) / 1000));
+
+      const next = stepCriticallyDampedChase({
+        current: chase.virtualTop,
+        velocity: chase.velocity,
+        target,
+        dtSeconds: dt,
+        omega: 9.5,
+      });
+      chase.virtualTop = next.value;
+      chase.velocity = next.velocity;
+      chase.lastWrittenTop = next.value;
+      if (Math.abs(el.scrollTop - next.value) >= 0.4 || next.settled) {
+        el.scrollTop = next.value;
+      }
+      if (next.settled) {
+        chase.rafId = null;
+        chase.lastTs = null;
+        return;
+      }
+      chase.rafId = requestAnimationFrame(stepExpanded);
+    };
+
+    chase.rafId = requestAnimationFrame(stepExpanded);
+  }, [open, live, steps?.length ?? 0, lastStepSig, cancelExpandedChase, cancelOpenSyncRaf]);
+
+  useEffect(() => {
+    return () => {
+      cancelOpenSyncRaf();
+      cancelExpandedChase();
+    };
+  }, [cancelOpenSyncRaf, cancelExpandedChase]);
 
   const ensureLoopRef = useRef<(() => void) | null>(null);
 
@@ -392,6 +561,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       }
       animStateRef.current.height = 0;
       animStateRef.current.offset = 0;
+      animStateRef.current.offsetVelocity = 0;
       animStateRef.current.lastTs = null;
       return;
     }
@@ -415,16 +585,32 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       }
       const targetOffset = Math.max(0, contentH - maxH);
 
-      const heightLambda = isWanting ? 15 : 18;
-      const offsetLambda = 11;
+      const heightLambda = isWanting ? 9.5 : 16;
       const alphaH = 1 - Math.exp(-heightLambda * dt);
-      const alphaY = 1 - Math.exp(-offsetLambda * dt);
-
       const diffH = targetHeight - state.height;
-      const diffY = targetOffset - state.offset;
-
       state.height = Math.abs(diffH) <= 0.35 ? targetHeight : state.height + diffH * alphaH;
-      state.offset = Math.abs(diffY) <= 0.35 ? targetOffset : state.offset + diffY * alphaY;
+
+      let offsetSettled = true;
+      if (targetOffset >= state.offset) {
+        const nextOffset = stepCriticallyDampedChase({
+          current: state.offset,
+          velocity: state.offsetVelocity,
+          target: targetOffset,
+          dtSeconds: dt,
+          omega: 8.8,
+          epsilon: 0.35,
+          velocityEpsilon: 3.0,
+        });
+        state.offset = nextOffset.value;
+        state.offsetVelocity = nextOffset.velocity;
+        offsetSettled = nextOffset.settled;
+      } else {
+        const diffY = targetOffset - state.offset;
+        const alphaY = 1 - Math.exp(-9.0 * dt);
+        state.offset = Math.abs(diffY) <= 0.35 ? targetOffset : state.offset + diffY * alphaY;
+        state.offsetVelocity = 0;
+        offsetSettled = Math.abs(targetOffset - state.offset) <= 0.35;
+      }
 
       viewportEl.style.height = `${Math.max(0, state.height).toFixed(2)}px`;
       viewportEl.style.opacity = isWanting
@@ -433,7 +619,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       viewportEl.classList.toggle("thinking-waterfall-viewport--faded", targetOffset > 2);
       trackEl.style.transform = `translate3d(0, -${Math.max(0, state.offset).toFixed(2)}px, 0)`;
 
-      const settled = Math.abs(targetHeight - state.height) <= 0.35 && Math.abs(targetOffset - state.offset) <= 0.35;
+      const settled = Math.abs(targetHeight - state.height) <= 0.35 && offsetSettled;
       if (settled) {
         state.rafId = null;
         state.lastTs = null;
@@ -460,6 +646,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
         const targetOffset = Math.max(0, contentH - maxH);
         state.height = targetHeight;
         state.offset = targetOffset;
+        state.offsetVelocity = 0;
         state.lastTs = null;
         viewportEl.style.height = `${Math.max(0, targetHeight).toFixed(2)}px`;
         viewportEl.style.opacity = isWanting ? "1" : "0";
@@ -485,6 +672,7 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
       const targetOffset = Math.max(0, contentH - maxH);
       animStateRef.current.height = targetHeight;
       animStateRef.current.offset = targetOffset;
+      animStateRef.current.offsetVelocity = 0;
       animStateRef.current.peakOpenHeight = Math.max(24, targetHeight);
       viewportEl.style.height = `${targetHeight.toFixed(2)}px`;
       viewportEl.style.opacity = "1";
@@ -696,46 +884,88 @@ export const ExecutionTimeline = React.memo(function ExecutionTimeline({
 
       {/* Full expanded view (only shown when user explicitly clicks to inspect the entire trace) */}
       <Collapsible.Content className="mt-1.5 max-w-full overflow-hidden">
-        <div className="max-h-80 space-y-1.5 overflow-y-auto border-l-2 border-slate-200/90 pl-3 pr-1 py-0.5 text-xs">
-          {steps.map((step) => (
-            <div key={step.id} className="py-1">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <StepIcon step={step} />
-                  <span className="truncate font-medium text-slate-700">
-                    {formatExecutionStepTitle(step.title, language)}
-                  </span>
-                  {step.state === "blocked" && (
-                    <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
-                      {isEn ? "Blocked" : "已拦截"}
+        <div
+          ref={expandedListRef}
+          onWheel={(e) => {
+            if (e.deltaY < 0) {
+              cancelOpenSyncRaf();
+              cancelExpandedChase();
+              expandedPinnedRef.current = false;
+            }
+          }}
+          onTouchStart={() => {
+            cancelOpenSyncRaf();
+            cancelExpandedChase();
+          }}
+          onPointerDown={(e) => {
+            if (e.target === expandedListRef.current) {
+              cancelOpenSyncRaf();
+              cancelExpandedChase();
+            }
+          }}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            const chase = expandedChaseRef.current;
+            if (chase.rafId !== null && shouldStopAutoChaseOnScroll(el.scrollTop, chase.lastWrittenTop)) {
+              cancelOpenSyncRaf();
+              cancelExpandedChase();
+              expandedPinnedRef.current = false;
+              return;
+            }
+            const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+            if (dist <= 48) {
+              expandedPinnedRef.current = true;
+            } else if (dist > 64 && chase.rafId === null) {
+              expandedPinnedRef.current = false;
+            }
+          }}
+          className="max-h-80 space-y-1.5 overflow-y-auto border-l-2 border-slate-200/90 pl-3 pr-1 py-0.5 text-xs"
+        >
+          {steps.map((step, idx) => {
+            const isLatestThinkingLive = live && idx === steps.length - 1 && step.kind === "thinking";
+            return (
+              <div key={step.id} className="py-1">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <StepIcon step={step} />
+                    <span className="truncate font-medium text-slate-700">
+                      {formatExecutionStepTitle(step.title, language)}
                     </span>
-                  )}
-                  {step.state === "error" && (
-                    <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">
-                      {isEn ? "Error" : "异常"}
+                    {step.state === "blocked" && (
+                      <span className="shrink-0 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800">
+                        {isEn ? "Blocked" : "已拦截"}
+                      </span>
+                    )}
+                    {step.state === "error" && (
+                      <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-700">
+                        {isEn ? "Error" : "异常"}
+                      </span>
+                    )}
+                  </div>
+                  {step.durationMs !== undefined && (
+                    <span className="shrink-0 font-mono text-[10.5px] text-slate-400">
+                      {formatDurationCompact(step.durationMs)}
                     </span>
                   )}
                 </div>
-                {step.durationMs !== undefined && (
-                  <span className="shrink-0 font-mono text-[10.5px] text-slate-400">
-                    {formatDurationCompact(step.durationMs)}
-                  </span>
+
+                {step.detail && (
+                  <div className="mt-0.5 pl-5 font-mono text-[11px] leading-relaxed text-slate-500 break-words">
+                    {step.detail}
+                  </div>
+                )}
+
+                {step.outputPreview && (
+                  <pre
+                    ref={isLatestThinkingLive ? latestStepOutputRef : undefined}
+                    className="mt-1 max-h-40 overflow-auto pl-5 font-mono text-[10.5px] leading-relaxed text-slate-600 whitespace-pre-wrap break-words"
+                  >
+                    {step.outputPreview}
+                  </pre>
                 )}
               </div>
-
-              {step.detail && (
-                <div className="mt-0.5 pl-5 font-mono text-[11px] leading-relaxed text-slate-500 break-words">
-                  {step.detail}
-                </div>
-              )}
-
-              {step.outputPreview && (
-                <pre className="mt-1 max-h-40 overflow-auto pl-5 font-mono text-[10.5px] leading-relaxed text-slate-600 whitespace-pre-wrap break-words">
-                  {step.outputPreview}
-                </pre>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Collapsible.Content>
     </Collapsible.Root>

@@ -77,10 +77,13 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.42";
-  let build = "050";
+  let version = "0.1.43";
+  let build = "051";
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
+    const rawText = fs
+      .readFileSync(path.join(prototypeRoot, "package.json"), "utf8")
+      .replace(/^\uFEFF/, "");
+    const raw = JSON.parse(rawText) as {
       version?: string;
       tedcubBuild?: string;
     };
@@ -2585,7 +2588,7 @@ app.post("/api/groups/:id/review/stream", async (c) => {
       ? group.personas.filter((p) => memberPersonaIds.includes(p.id))
       : group.personas;
 
-  const activeModel = engine.getActiveModelInfo().model;
+  const activeModel = engine.getRoomActiveModelInfo(groupId).model;
   const run = activeTurnHub.createRun(groupId, topic, undefined, activeModel, {
     kind: "group_review",
     runId: clientRunId,
@@ -2953,7 +2956,7 @@ app.post("/api/rooms/:id/messages/stream", async (c) => {
     body.authPreset === "full-auto"
       ? body.authPreset
       : undefined;
-  const activeModel = engine.getActiveModelInfo().model;
+  const activeModel = engine.getRoomActiveModelInfo(roomId).model;
   const run = activeTurnHub.createRun(roomId, text, attachments, activeModel, {
     runId: clientRunId,
   });
@@ -2986,13 +2989,25 @@ app.post("/api/rooms/:id/messages/stream", async (c) => {
 
 app.post("/api/runs/:runId/abort", (c) => {
   const runId = c.req.param("runId");
-  const hubRes = activeTurnHub.abortRun(runId, "user_aborted");
-  const roomAborted = hubRes.roomId ? engine.abortRoomTurn(hubRes.roomId, "user_aborted") : false;
+  const existingRun = activeTurnHub.getRunById(runId);
+  const alreadyAborted = Boolean(existingRun?.abortController.signal.aborted);
+  const hubRes = activeTurnHub.abortRun(runId, alreadyAborted ? "user_force_abort" : "user_aborted");
+  const roomId = hubRes.roomId;
+  let roomAborted = false;
+  if (roomId) {
+    if (alreadyAborted) {
+      terminateRoomBackgroundWork(roomId, "user_force_abort", { force: true });
+      roomAborted = true;
+    } else {
+      roomAborted = engine.abortRoomTurn(roomId, "user_aborted");
+    }
+  }
   return c.json({
     ok: true,
     aborted: hubRes.aborted || roomAborted,
+    forced: alreadyAborted,
     runId,
-    roomId: hubRes.roomId,
+    roomId,
   });
 });
 
@@ -3002,23 +3017,33 @@ app.post("/api/rooms/:id/abort", async (c) => {
     reason?: unknown;
     keepUserMessage?: unknown;
     wait?: unknown;
+    force?: unknown;
   };
-  const reason =
+  const activeRun = activeTurnHub.getRunningRun(roomId);
+  const alreadyAborted = Boolean(activeRun?.abortController.signal.aborted);
+  const rawReason =
     typeof body?.reason === "string" && body.reason.trim()
       ? body.reason.trim()
       : "user_aborted";
+  const isForce =
+    Boolean(body?.force) ||
+    rawReason === "user_force_abort" ||
+    (alreadyAborted && rawReason === "user_aborted");
+  const reason = isForce && rawReason === "user_aborted" ? "user_force_abort" : rawReason;
   const keepUserMessage = Boolean(body?.keepUserMessage || reason === "user_append_steer");
   const wait = Boolean(body?.wait);
-  const activeRun = activeTurnHub.getRunningRun(roomId);
   // Register keepUserMessage option in engine BEFORE activeTurnHub fires run.abortController.abort()
   const engineAborted = engine.abortRoomTurn(roomId, reason, { keepUserMessage });
   const runAborted = activeRun ? activeTurnHub.abortRun(activeRun.runId, reason).aborted : false;
-  const aborted = engineAborted || runAborted;
+  if (isForce && !keepUserMessage) {
+    terminateRoomBackgroundWork(roomId, reason, { force: true });
+  }
+  const aborted = engineAborted || runAborted || isForce;
   let settled = true;
   if (wait && activeRun) {
     settled = await activeTurnHub.waitForRoomSettlement(roomId, 4000);
   }
-  return c.json({ ok: true, aborted, settled, roomId });
+  return c.json({ ok: true, aborted, forced: isForce, settled, roomId });
 });
 
 app.get("/api/rooms/:id/rewind/preview", (c) => {

@@ -4044,8 +4044,12 @@ export class SopKernel {
       outputTokens?: number;
       /** Real model-reported prefix KV cache read token count */
       cacheReadTokens?: number;
-      /** Provider usage semantics: "per-step" (Model API) vs "turn-cumulative" (external black-box CLI). */
+      /** Usage semantics: "per-step" (Model API) vs "turn-cumulative" (external black-box CLI). */
       usageSemantics?: UsageSemantics;
+      /** Active backend context window (e.g. 32768 for llama.cpp / Ollama) to clamp between-turn rollover safely. */
+      contextWindowTokens?: number;
+      /** Reserved output token budget paired with contextWindowTokens. */
+      reserveOutputTokens?: number;
       /** Number of tool calls executed inside this turn (used to normalize cumulative black-box traffic). */
       toolCount?: number;
       /** Raw absolute paths / scripts touched during this turn for Post-Turn Action Harvester */
@@ -4206,7 +4210,11 @@ export class SopKernel {
       activeSeg,
       rolloverConfig,
       options?.isTaskBoundary ?? true,
-      { toolCount: effectiveToolCount },
+      {
+        toolCount: effectiveToolCount,
+        contextWindowTokens: options?.contextWindowTokens,
+        reserveOutputTokens: options?.reserveOutputTokens,
+      },
     );
 
     if (check.trigger) {

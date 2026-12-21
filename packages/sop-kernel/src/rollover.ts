@@ -86,29 +86,86 @@ export function computeEffectiveWindowWatermark(params: {
 }
 
 /**
+ * Recommended max output tokens scaled to backend context window so small local
+ * models (4K–16K) reserve enough room for both prompt and generation.
+ */
+export function computeRecommendedMaxTokens(contextWindowTokens?: number): number {
+  const ctx =
+    typeof contextWindowTokens === "number" && Number.isFinite(contextWindowTokens) && contextWindowTokens > 0
+      ? Math.floor(contextWindowTokens)
+      : 0;
+  if (ctx <= 0) return 4096;
+  if (ctx <= 4096) return 1024;
+  if (ctx <= 8192) return 2048;
+  return Math.min(4096, Math.max(2048, Math.floor(ctx * 0.15)));
+}
+
+/**
+ * Safe usable input-token budget inside a backend's real context window (`n_ctx` / `max_model_len`).
+ * Reserves output tokens plus a 15% tokenizer-drift cushion (CJK vs Latin tokenizers vary across engines).
+ */
+export function computeUsableContextBudget(
+  contextWindowTokens: number,
+  reserveOutputTokens?: number,
+): number {
+  const ctx = Math.floor(contextWindowTokens);
+  if (!Number.isFinite(ctx) || ctx <= 0) return 0;
+  const reserve =
+    typeof reserveOutputTokens === "number" && Number.isFinite(reserveOutputTokens) && reserveOutputTokens >= 0
+      ? Math.floor(reserveOutputTokens)
+      : computeRecommendedMaxTokens(ctx);
+  return Math.max(1024, Math.floor(Math.min(ctx - reserve, ctx * 0.85)));
+}
+
+/**
  * Single-source emergency watermark shared by the between-turn segmenter (`shouldTriggerRollover`)
  * and the in-turn watermark gate in Harness runtimes. Between-turn rollover cannot see inside one
  * long agentic turn (e.g. 85+ tool calls inflating a black-box CLI session to 250k), so runtimes
  * enforce this same line mid-turn: external agents rotate to a fresh session with a baton; model
- * APIs fold stale tool outputs. Env `TEDCUB_MIDTURN_ROLLOVER_TOKENS` overrides.
+ * APIs fold stale tool outputs. When `contextWindowTokens` is known (e.g. 32K local/Colab servers),
+ * the watermark is strictly clamped to the safe usable input budget. Env `TEDCUB_MIDTURN_ROLLOVER_TOKENS` overrides.
  */
-export function computeEmergencyWatermark(softLimit: number): number {
+export function computeEmergencyWatermark(
+  softLimit: number,
+  options?: { contextWindowTokens?: number; reserveOutputTokens?: number },
+): number {
   const envRaw = Number(process.env.TEDCUB_MIDTURN_ROLLOVER_TOKENS || 0);
   if (Number.isFinite(envRaw) && envRaw > 0) return Math.floor(envRaw);
   const hardLimit = Math.ceil(softLimit * 1.5);
-  return softLimit >= 10_000 ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+  const rawEmergency = softLimit >= 10_000 ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+  const ctx = options?.contextWindowTokens;
+  if (typeof ctx === "number" && Number.isFinite(ctx) && ctx > 0) {
+    const usable = computeUsableContextBudget(ctx, options?.reserveOutputTokens);
+    return Math.min(rawEmergency, usable);
+  }
+  return rawEmergency;
 }
 
 export function shouldTriggerRollover(
   segment: SegmentMeta,
   config: KernelConfig,
   isTaskBoundary: boolean,
-  options?: { toolCount?: number },
+  options?: { toolCount?: number; contextWindowTokens?: number; reserveOutputTokens?: number },
 ): { trigger: boolean; reason?: string } {
-  const softLimit = config.rolloverSoftTokenLimit;
-  const hardLimit = Math.ceil(softLimit * 1.5);
+  const rawSoftLimit = config.rolloverSoftTokenLimit;
+  const ctx =
+    typeof options?.contextWindowTokens === "number" &&
+    Number.isFinite(options.contextWindowTokens) &&
+    options.contextWindowTokens > 0
+      ? Math.floor(options.contextWindowTokens)
+      : 0;
+  const usableCeiling = ctx > 0 ? computeUsableContextBudget(ctx, options?.reserveOutputTokens) : 0;
+  const softLimit =
+    usableCeiling > 0
+      ? Math.min(rawSoftLimit, Math.max(1024, Math.floor(usableCeiling * 0.75)))
+      : rawSoftLimit;
+  const hardLimit =
+    usableCeiling > 0
+      ? Math.min(Math.ceil(softLimit * 1.5), usableCeiling)
+      : Math.ceil(softLimit * 1.5);
   const isRealScale = softLimit >= 10_000;
-  const emergencyLimit = isRealScale ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+  const rawEmergency = isRealScale ? Math.max(Math.ceil(hardLimit * 1.35), 120_000) : hardLimit;
+  const emergencyLimit = usableCeiling > 0 ? Math.min(rawEmergency, usableCeiling) : rawEmergency;
   const turnToolCount =
     typeof options?.toolCount === "number" && Number.isFinite(options.toolCount) && options.toolCount > 0
       ? Math.floor(options.toolCount)
@@ -116,8 +173,8 @@ export function shouldTriggerRollover(
 
   // Turn-1 anti-thrash guard (for real-scale thresholds >= 10k):
   // Never discard a brand-new session after just 1 normal exchange unless the estimated
-  // single-step window truly hits the emergency overflow ceiling (>= 120k), OR the turn executed
-  // an extreme multi-tool burst (>= 60 tools) that already crossed hardLimit (keeps warm browser CLI sessions alive).
+  // single-step window truly hits the emergency overflow ceiling (>= 120k, or backend usable cap),
+  // OR the turn executed an extreme multi-tool burst (>= 60 tools) that already crossed hardLimit.
   if (isRealScale && segment.messageCount <= 2 && segment.estimatedTokens < emergencyLimit) {
     if (isTaskBoundary && turnToolCount >= 60 && segment.estimatedTokens >= hardLimit) {
       return {

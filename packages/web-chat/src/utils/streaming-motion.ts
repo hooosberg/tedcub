@@ -171,7 +171,8 @@ export function useFramePacedText(
       const stepCount = Math.floor(budgetRef.current);
       const nextLenPreview = stepCount >= 1 ? advanceByCodePoints(target, current, stepCount) : current;
       const reachedEnd = nextLenPreview >= target.length;
-      const dueForEmit = minIntervalMs <= 0 || now - lastEmitTsRef.current >= minIntervalMs || reachedEnd;
+      const dueForEmit =
+        minIntervalMs <= 0 || now - lastEmitTsRef.current >= minIntervalMs - 2 || reachedEnd;
 
       if (stepCount >= 1 && dueForEmit) {
         budgetRef.current -= stepCount;

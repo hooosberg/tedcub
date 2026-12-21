@@ -117,6 +117,7 @@ import {
   shouldStopAutoChaseOnScroll,
   shouldStopAutoChaseOnWheel,
   shouldUseSmoothScroll,
+  stepCriticallyDampedChase,
   type ReadingAnchor,
   type UnreadEntrySignal,
 } from "../utils/scroll-anchor";
@@ -611,10 +612,10 @@ const LiveStreamingReplyBubble = React.memo(function LiveStreamingReplyBubble({
   onOpenArtifact?: (path: string, label?: string) => void;
 }) {
   const smoothStreamingText = useFramePacedText(streamingText, sending, {
-    baseCps: 95,
-    backlogFactor: 5.0,
-    maxCps: 2200,
-    minIntervalMs: 28,
+    baseCps: 68,
+    backlogFactor: 1.8,
+    maxCps: 480,
+    minIntervalMs: 32,
   });
 
   if (!smoothStreamingText) return null;
@@ -1394,12 +1395,14 @@ export function ChatStage({
     active: boolean;
     rafId: number | null;
     virtualTop: number;
+    velocity: number;
     lastWrittenTop: number;
     lastTs: number | null;
   }>({
     active: false,
     rafId: null,
     virtualTop: 0,
+    velocity: 0,
     lastWrittenTop: 0,
     lastTs: null,
   });
@@ -1411,6 +1414,7 @@ export function ChatStage({
       chase.rafId = null;
     }
     chase.active = false;
+    chase.velocity = 0;
     chase.lastTs = null;
   }, []);
 
@@ -1517,6 +1521,7 @@ export function ChatStage({
     if (!chase.active) {
       chase.active = true;
       chase.virtualTop = el.scrollTop;
+      chase.velocity = 0;
       chase.lastWrittenTop = el.scrollTop;
       chase.lastTs = null;
     }
@@ -1551,11 +1556,20 @@ export function ChatStage({
 
       if (container.scrollTop > chase.virtualTop + 2) {
         chase.virtualTop = container.scrollTop;
+        chase.velocity = 0;
       }
 
-      const diff = target - chase.virtualTop;
-      if (diff <= 0.45) {
+      const next = stepCriticallyDampedChase({
+        current: chase.virtualTop,
+        velocity: chase.velocity,
+        target,
+        dtSeconds: dt,
+        omega: 8.5,
+      });
+
+      if (next.settled) {
         chase.virtualTop = target;
+        chase.velocity = 0;
         chase.lastWrittenTop = target;
         if (Math.abs(container.scrollTop - target) >= 0.4) {
           container.scrollTop = target;
@@ -1585,9 +1599,8 @@ export function ChatStage({
         return;
       }
 
-      const lambda = diff > 160 ? 16 : 11.5;
-      const alpha = 1 - Math.exp(-lambda * dt);
-      chase.virtualTop += diff * alpha;
+      chase.virtualTop = next.value;
+      chase.velocity = next.velocity;
       chase.lastWrittenTop = chase.virtualTop;
       container.scrollTop = chase.virtualTop;
       lastScrollTopRef.current = container.scrollTop;

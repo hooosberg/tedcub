@@ -8,6 +8,7 @@ import {
   formatDurationCompact,
   formatExecutionStepTitle,
   getPhasePhrases,
+  shouldShowExecutionWaterfall,
 } from "./execution-status";
 
 test("classifyExecutionPhase covers Start -> Process (tool/think/wait) -> Drafting -> Done", () => {
@@ -228,4 +229,64 @@ test("formatDurationCompact rolls over cleanly from ms to s, m, and h", () => {
     language: "zh-CN",
   });
   assert.equal(doneLong, "已思考 1h 01m 05s");
+});
+
+test("shouldShowExecutionWaterfall stays unified across providers during active work", () => {
+  // Before reply text begins: always show live waterfall
+  assert.equal(
+    shouldShowExecutionWaterfall({ live: true, hasStartedText: false, open: false, steps: [] }),
+    true,
+  );
+  // Pre-tool narration streamed + tool still running: keep waterfall open!
+  assert.equal(
+    shouldShowExecutionWaterfall({
+      live: true,
+      hasStartedText: true,
+      open: false,
+      steps: [{ id: "t1", kind: "tool", title: "执行终端命令", state: "active" }],
+    }),
+    true,
+  );
+  // Pre-tool narration streamed + thinking step still active: keep waterfall open!
+  assert.equal(
+    shouldShowExecutionWaterfall({
+      live: true,
+      hasStartedText: true,
+      open: false,
+      steps: [{ id: "th1", kind: "thinking", title: "深度推理中", state: "active" }],
+    }),
+    true,
+  );
+  // Final answer streaming (all prior steps finished): collapse waterfall cleanly
+  assert.equal(
+    shouldShowExecutionWaterfall({
+      live: true,
+      hasStartedText: true,
+      open: false,
+      steps: [
+        { id: "th1", kind: "thinking", title: "推理过程", state: "done" },
+        { id: "t1", kind: "tool", title: "执行终端命令", state: "done" },
+      ],
+    }),
+    false,
+  );
+  // Expanded or completed turn: always hide waterfall
+  assert.equal(
+    shouldShowExecutionWaterfall({
+      live: true,
+      hasStartedText: false,
+      open: true,
+      steps: [{ id: "t1", kind: "tool", title: "执行终端命令", state: "active" }],
+    }),
+    false,
+  );
+  assert.equal(
+    shouldShowExecutionWaterfall({
+      live: false,
+      hasStartedText: false,
+      open: false,
+      steps: [{ id: "t1", kind: "tool", title: "执行终端命令", state: "active" }],
+    }),
+    false,
+  );
 });

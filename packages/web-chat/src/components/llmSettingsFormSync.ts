@@ -55,3 +55,16 @@ export function shouldSeedLlmSettingsForm(
   }
   return { shouldSeed: true, nextSeeded: true };
 }
+
+/**
+ * Keeps the Custom API (`openai-compatible`) inputs in sync with backend updates
+ * (e.g., configured via CLI/agent while the Settings window is already open),
+ * while strictly refusing to overwrite in-progress user edits (`isDirty === true`).
+ */
+export function shouldSyncCustomApiFields(
+  open: boolean,
+  hasHealth: boolean,
+  isDirty: boolean,
+): boolean {
+  return open && hasHealth && !isDirty;
+}

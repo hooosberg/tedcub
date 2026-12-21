@@ -18,6 +18,7 @@ import {
   shouldShowBackToLatestHeadButton,
   shouldStopAutoChaseOnScroll,
   shouldStopAutoChaseOnWheel,
+  stepCriticallyDampedChase,
 } from "./scroll-anchor";
 
 test("shouldPersistRoomScrollCleanup rejects cross-room DOM pollution after room switch", () => {
@@ -417,4 +418,70 @@ test("findLastPersistedMessageId skips optimistic temp IDs & isUnreadEntrySignal
     isUnreadEntrySignalReady({ signal, roomId: "room_a", roomFreshVersion: 2 }),
     true,
   );
+});
+
+test("stepCriticallyDampedChase glides smoothly without overshoot and matches across frame rates", () => {
+  // 1. Soft launch (no instant snap jump on first frame)
+  const firstStep = stepCriticallyDampedChase({
+    current: 0,
+    velocity: 0,
+    target: 28,
+    dtSeconds: 1 / 60,
+    omega: 8.5,
+  });
+  assert.ok(firstStep.value > 0 && firstStep.value < 1, `Expected soft launch, got ${firstStep.value}`);
+  assert.ok(firstStep.velocity > 0);
+  assert.equal(firstStep.settled, false);
+
+  // 2. Monotonic convergence with zero overshoot
+  let pos60 = 0;
+  let vel60 = 0;
+  let settled60 = false;
+  for (let i = 0; i < 120; i += 1) {
+    const prev = pos60;
+    const next = stepCriticallyDampedChase({
+      current: pos60,
+      velocity: vel60,
+      target: 180,
+      dtSeconds: 1 / 60,
+      omega: 8.5,
+    });
+    assert.ok(next.value >= prev, "Must remain monotonic");
+    assert.ok(next.value <= 180, "Must never overshoot target");
+    pos60 = next.value;
+    vel60 = next.velocity;
+    if (next.settled) {
+      settled60 = true;
+      break;
+    }
+  }
+  assert.equal(settled60, true);
+  assert.equal(pos60, 180);
+
+  // 3. Frame-rate independence (0.2s at 60Hz vs 120Hz lands at virtually identical position)
+  let p60 = 0;
+  let v60 = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const r = stepCriticallyDampedChase({ current: p60, velocity: v60, target: 200, dtSeconds: 1 / 60, omega: 8.5 });
+    p60 = r.value;
+    v60 = r.velocity;
+  }
+  let p120 = 0;
+  let v120 = 0;
+  for (let i = 0; i < 24; i += 1) {
+    const r = stepCriticallyDampedChase({ current: p120, velocity: v120, target: 200, dtSeconds: 1 / 120, omega: 8.5 });
+    p120 = r.value;
+    v120 = r.velocity;
+  }
+  assert.ok(Math.abs(p60 - p120) < 0.05, `Expected frame-rate parity, got ${p60} vs ${p120}`);
+
+  // 4. Target shrinking behind current snaps cleanly with zero velocity
+  const clamped = stepCriticallyDampedChase({
+    current: 120,
+    velocity: 180,
+    target: 100,
+    dtSeconds: 1 / 60,
+    omega: 8.5,
+  });
+  assert.deepEqual(clamped, { value: 100, velocity: 0, settled: true });
 });

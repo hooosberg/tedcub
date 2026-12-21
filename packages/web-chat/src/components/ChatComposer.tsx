@@ -138,7 +138,12 @@ function getAvailableModelsForMode(
       list = matched?.presetModels || [];
     }
   } else if (mode === "openai-compatible") {
-    list = health.llm.mode === "openai-compatible" && health.llm.model ? [health.llm.model] : [];
+    const candidates: string[] = [];
+    if (mod?.defaultModel) candidates.push(mod.defaultModel);
+    if (health.llm.mode === "openai-compatible" && health.llm.model) {
+      candidates.push(health.llm.model);
+    }
+    list = candidates;
   } else {
     list = ["demo-local"];
   }

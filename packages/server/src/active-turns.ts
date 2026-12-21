@@ -428,6 +428,8 @@ export class ActiveTurnHub {
       }
     } else if (ev.type === "delta") {
       run.text += ev.text;
+    } else if (ev.type === "delta_reset") {
+      run.text = typeof ev.text === "string" ? ev.text : "";
     } else if (ev.type === "review_started") {
       run.review = {
         reviewId: ev.reviewId,
@@ -763,6 +765,12 @@ export class ActiveTurnHub {
     return () => {
       run.subscribers.delete(listener);
     };
+  }
+
+  getRunById(runId: string): ActiveTurnRun | null {
+    const cleanId = runId.trim();
+    if (!cleanId) return null;
+    return this.runsById.get(cleanId) || null;
   }
 
   getRunningRun(roomId: string): ActiveTurnRun | null {

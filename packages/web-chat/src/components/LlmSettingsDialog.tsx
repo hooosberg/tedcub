@@ -25,6 +25,7 @@ import { shellBridge } from "../shell-bridge";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
+  shouldSyncCustomApiFields,
 } from "./llmSettingsFormSync";
 
 const MODULE_GROUPS: Array<{
@@ -281,6 +282,7 @@ export function LlmSettingsDialog({
   const [savingContext, setSavingContext] = useState(false);
   const [contextSavedFlash, setContextSavedFlash] = useState(false);
   const seededForOpenRef = useRef(false);
+  const customApiDirtyRef = useRef(false);
 
   const modulesById = useMemo(() => {
     const map = new Map<LlmProviderMode, ProviderModulePublicState>();
@@ -312,6 +314,17 @@ export function LlmSettingsDialog({
     setSopHubDir(snap.sopHubDir);
     setWorkspaceRootDir(snap.workspaceRootDir);
     setDirPickNotice(null);
+  }, [open, health]);
+
+  useEffect(() => {
+    if (!open) {
+      customApiDirtyRef.current = false;
+      return;
+    }
+    if (!health || !shouldSyncCustomApiFields(open, true, customApiDirtyRef.current)) return;
+    const snap = extractLlmSettingsFormSnapshot(health);
+    setCustomBaseUrl(snap.customBaseUrl);
+    setCustomModelsText(snap.customModelsText);
   }, [open, health]);
 
   const handlePickContextDir = async (target: "sopHub" | "workspaceRoot") => {
@@ -686,6 +699,17 @@ export function LlmSettingsDialog({
   };
 
   const handleSaveCustomApiModule = async (enableAfterSave: boolean) => {
+    const trimmedBaseUrl = customBaseUrl.trim();
+    if (enableAfterSave && !trimmedBaseUrl) {
+      setModuleNotice({
+        id: "openai-compatible",
+        kind: "warn",
+        text: isZh
+          ? "请先填写 Base URL（不会覆盖已保存的配置）。"
+          : "Enter a Base URL first (existing configuration was kept).",
+      });
+      return;
+    }
     const parsedModels = Array.from(
       new Set(
         customModelsText
@@ -700,22 +724,27 @@ export function LlmSettingsDialog({
     try {
       const res = await api.updateProviderModule("openai-compatible", {
         enabled: enableAfterSave,
-        baseUrl: customBaseUrl.trim(),
+        baseUrl: trimmedBaseUrl,
         ...(customApiKey.trim() ? { apiKey: customApiKey.trim() } : {}),
         defaultModel,
         models: parsedModels.length > 0 ? parsedModels : [defaultModel],
       });
+      if (res.module) {
+        if (res.module.baseUrl) setCustomBaseUrl(res.module.baseUrl);
+        if (res.module.models?.length) setCustomModelsText(res.module.models.join(", "));
+      }
       await onRefreshHealth?.();
       if (!res.applied && res.warning) {
         setModuleNotice({ id: "openai-compatible", kind: "warn", text: res.warning });
       } else {
+        customApiDirtyRef.current = false;
         setCustomApiKey("");
         setModuleNotice({
           id: "openai-compatible",
           kind: "ok",
           text: isZh
-            ? `独立 API 已保存（${parsedModels.length || 1} 个模型）`
-            : `Custom API saved (${parsedModels.length || 1} models)`,
+            ? `独立 API 已保存并开启（${parsedModels.length || 1} 个模型），可在聊天框底部切换`
+            : `Custom API saved & enabled (${parsedModels.length || 1} models), ready in chat picker`,
         });
       }
     } catch (err) {
@@ -933,7 +962,10 @@ export function LlmSettingsDialog({
                   </label>
                   <input
                     value={customBaseUrl}
-                    onChange={(e) => setCustomBaseUrl(e.target.value)}
+                    onChange={(e) => {
+                      customApiDirtyRef.current = true;
+                      setCustomBaseUrl(e.target.value);
+                    }}
                     placeholder={
                       isZh
                         ? "https://api.openai.com/v1 或 http://127.0.0.1:11434/v1"
@@ -954,7 +986,10 @@ export function LlmSettingsDialog({
                   <input
                     type="password"
                     value={customApiKey}
-                    onChange={(e) => setCustomApiKey(e.target.value)}
+                    onChange={(e) => {
+                      customApiDirtyRef.current = true;
+                      setCustomApiKey(e.target.value);
+                    }}
                     placeholder={
                       isZh
                         ? "远端端点必填；本机 127.0.0.1 可留空"
@@ -969,7 +1004,10 @@ export function LlmSettingsDialog({
                   </label>
                   <input
                     value={customModelsText}
-                    onChange={(e) => setCustomModelsText(e.target.value)}
+                    onChange={(e) => {
+                      customApiDirtyRef.current = true;
+                      setCustomModelsText(e.target.value);
+                    }}
                     placeholder="gpt-4.1, deepseek-chat, qwen-max"
                     className="w-full rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-[11px] outline-none focus:border-blue-500"
                   />

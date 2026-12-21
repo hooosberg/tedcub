@@ -76,6 +76,8 @@ export class InTurnWatermark {
 }
 
 const FOLD_MARK = "[Tedcub 回合内水位折叠]";
+const TRUNCATE_MARK = "[Tedcub 单条超长输出已截断]";
+const HISTORY_COMPACT_MARK = "[Tedcub 跨模型窗口适配]";
 const IMAGE_EVICT_MARK = "[Tedcub Image Frame Evicted]";
 const MEMBRANE_DEHYDRATE_MARK = "[Membrane]";
 
@@ -300,38 +302,313 @@ export function dehydrateStaleObservationToolResults<T extends FoldableMessage>(
   return mutated ? out : messages;
 }
 
+export interface FoldToolResultsOptions {
+  /** Static overhead already occupied by system prompt, tool schemas, and framing. */
+  overheadTokens?: number;
+  /** Minimum trailing tool results to keep intact during escalation (defaults to `keepRecent`). */
+  minKeepRecent?: number;
+  /** When still over budget after folding older results, middle-truncate oversized recent tool outputs. */
+  truncateOversizedRecent?: boolean;
+}
+
+function messageContentTokens(m: FoldableMessage): number {
+  return estimatePayloadTokens(typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? ""));
+}
+
+function middleTruncateText(text: string, maxChars: number, label: string): string {
+  if (text.length <= maxChars) return text;
+  const budget = Math.max(240, maxChars - 140);
+  const headChars = Math.max(120, Math.floor(budget * 0.55));
+  const tailChars = Math.max(80, Math.floor(budget * 0.35));
+  const omitted = Math.max(0, text.length - headChars - tailChars);
+  if (omitted <= 80) return text;
+  return `${text.slice(0, headChars)}\n\n${label}（已省略中间约 ${omitted} 字符以适配当前模型上下文窗口；如需完整片段请缩小范围重读。）\n\n${text.slice(-tailChars)}`;
+}
+
+function truncateMessageText<T extends FoldableMessage>(
+  msg: T,
+  maxChars: number,
+  label: string,
+): T | null {
+  if (typeof msg.content === "string") {
+    const next = middleTruncateText(msg.content, maxChars, label);
+    if (next === msg.content) return null;
+    return { ...msg, content: next } as T;
+  }
+  if (!Array.isArray(msg.content)) return null;
+  let longestIdx = -1;
+  let longestLen = 0;
+  for (let i = 0; i < msg.content.length; i += 1) {
+    const p = msg.content[i];
+    if (p && typeof p === "object" && (p as Record<string, unknown>).type === "text") {
+      const txt = String((p as Record<string, unknown>).text ?? "");
+      if (txt.length > longestLen) {
+        longestLen = txt.length;
+        longestIdx = i;
+      }
+    }
+  }
+  if (longestIdx < 0 || longestLen <= maxChars) return null;
+  const parts = msg.content.slice();
+  const prevPart = parts[longestIdx] as Record<string, unknown>;
+  const nextText = middleTruncateText(String(prevPart.text ?? ""), maxChars, label);
+  if (nextText === String(prevPart.text ?? "")) return null;
+  parts[longestIdx] = { ...prevPart, text: nextText };
+  return { ...msg, content: parts } as T;
+}
+
 /**
  * Model-API actuator. Returns `messages` unchanged while under `limitTokens`; otherwise folds the
- * oldest tool-result bodies (keeping the most recent `keepRecent`) until the payload fits.
+ * oldest tool-result bodies (keeping the most recent `keepRecent`, escalating down to `minKeepRecent`
+ * and optionally middle-truncating oversized recent tool results when still over budget).
  */
 export function foldStaleToolResults<T extends FoldableMessage>(
   messages: T[],
   limitTokens: number,
   keepRecent = 6,
+  options?: FoldToolResultsOptions,
 ): T[] {
   if (!(limitTokens > 0) || messages.length === 0) return messages;
-  const sizeOf = (m: FoldableMessage) => estimatePayloadTokens(JSON.stringify(m.content ?? ""));
-  let total = messages.reduce((acc, m) => acc + sizeOf(m), 0);
+  const overhead = Math.max(0, Math.floor(options?.overheadTokens || 0));
+  let total = overhead + messages.reduce((acc, m) => acc + messageContentTokens(m), 0);
   if (total < limitTokens) return messages;
 
   const toolIdx = messages
     .map((m, i) => (m.role === "toolResult" ? i : -1))
     .filter((i) => i >= 0);
-  const foldable = toolIdx.slice(0, Math.max(0, toolIdx.length - keepRecent));
-  if (foldable.length === 0) return messages;
+  if (toolIdx.length === 0) return messages;
+
+  const minKeep =
+    typeof options?.minKeepRecent === "number" && Number.isFinite(options.minKeepRecent)
+      ? Math.max(0, Math.min(keepRecent, Math.floor(options.minKeepRecent)))
+      : Math.max(0, Math.floor(keepRecent));
 
   const out = messages.slice();
-  for (const i of foldable) {
-    if (total < limitTokens) break;
-    const m = out[i];
-    if (JSON.stringify(m.content ?? "").includes(FOLD_MARK)) continue; // already folded → stable
-    const before = sizeOf(m);
+  let mutated = false;
+
+  // Pass 1: fold oldest tool outputs strictly outside `minKeep` (oldest -> newest, stopping at `keepRecent` first).
+  const firstEnd = Math.max(0, toolIdx.length - Math.max(0, Math.floor(keepRecent)));
+  const secondEnd = Math.max(0, toolIdx.length - minKeep);
+  const foldAt = (idx: number) => {
+    const m = out[idx];
+    const serialized = typeof m.content === "string" ? m.content : JSON.stringify(m.content ?? "");
+    if (serialized.includes(FOLD_MARK)) return; // already folded → stable
+    const before = messageContentTokens(m);
     const chars = payloadChars(m.content);
     const stub = `${FOLD_MARK} 工具「${m.toolName || "tool"}」较早的输出（约 ${chars} 字符）已从本次请求中折叠以控制上下文；原始记录完整保留，如仍需要请重新调用该工具读取。`;
-    out[i] = { ...m, content: [{ type: "text", text: stub }] } as T;
-    total -= before - sizeOf(out[i]);
+    out[idx] = { ...m, content: [{ type: "text", text: stub }] } as T;
+    total -= before - messageContentTokens(out[idx]);
+    mutated = true;
+  };
+
+  for (let k = 0; k < firstEnd && total >= limitTokens; k += 1) {
+    foldAt(toolIdx[k]);
   }
-  return out;
+  for (let k = firstEnd; k < secondEnd && total >= limitTokens; k += 1) {
+    foldAt(toolIdx[k]);
+  }
+
+  // Pass 2: if a single massive recent tool output still overflows a compact window, middle-truncate oldest first.
+  if (options?.truncateOversizedRecent && total >= limitTokens) {
+    const remainingBudgetChars = Math.max(600, Math.floor((limitTokens - overhead) * 0.45 * 3.2));
+    for (const idx of toolIdx) {
+      if (total < limitTokens) break;
+      const m = out[idx];
+      const before = messageContentTokens(m);
+      const excessTokens = Math.max(0, total - limitTokens + Math.ceil(limitTokens * 0.08));
+      const curChars = payloadChars(m.content);
+      const targetChars = Math.max(500, Math.min(remainingBudgetChars, curChars - Math.ceil(excessTokens * 3.0)));
+      if (curChars <= 600 || targetChars >= curChars) continue;
+      const truncated = truncateMessageText(m, targetChars, TRUNCATE_MARK);
+      if (truncated) {
+        out[idx] = truncated;
+        total -= before - messageContentTokens(truncated);
+        mutated = true;
+      }
+    }
+  }
+
+  return mutated ? out : messages;
+}
+
+/**
+ * Lossless outgoing-payload history adapter for mid-chat model switching
+ * (e.g. switching from a 200K+ cloud CLI session to an 8K–32K local Ollama/API model).
+ *
+ * Groups messages so `assistant` tool-calls never split from their following `toolResult`s,
+ * protects the latest active turn, and drops oldest completed turn groups while preserving
+ * strict user/assistant alternation for Jinja chat templates. Original SQLite transcript is untouched.
+ */
+export function compactHistoryMessagesForBudget<T extends FoldableMessage>(
+  messages: T[],
+  limitTokens: number,
+  options?: { overheadTokens?: number; aggressive?: boolean },
+): { messages: T[]; droppedMessages: number; truncatedCurrent: boolean } {
+  if (!(limitTokens > 0) || messages.length === 0) {
+    return { messages, droppedMessages: 0, truncatedCurrent: false };
+  }
+  const overhead = Math.max(0, Math.floor(options?.overheadTokens || 0));
+  let total = overhead + messages.reduce((acc, m) => acc + messageContentTokens(m), 0);
+  if (total < limitTokens) {
+    return { messages, droppedMessages: 0, truncatedCurrent: false };
+  }
+
+  // Partition into safe indivisible turn groups starting at each user message (and never splitting toolResult from assistant).
+  const groups: Array<{ start: number; end: number; tokens: number }> = [];
+  let lastUserIdx = -1;
+  for (let i = 0; i < messages.length; i += 1) {
+    if (messages[i]?.role === "user") lastUserIdx = i;
+  }
+
+  let curStart = 0;
+  for (let i = 1; i < messages.length; i += 1) {
+    if (messages[i]?.role === "user") {
+      let tok = 0;
+      for (let j = curStart; j < i; j += 1) tok += messageContentTokens(messages[j]);
+      groups.push({ start: curStart, end: i, tokens: tok });
+      curStart = i;
+    }
+  }
+  let lastTok = 0;
+  for (let j = curStart; j < messages.length; j += 1) lastTok += messageContentTokens(messages[j]);
+  groups.push({ start: curStart, end: messages.length, tokens: lastTok });
+
+  // Protect the final group containing the current user turn (or the last group if no user message exists).
+  const protectedGroupIdx =
+    lastUserIdx >= 0
+      ? Math.max(
+          0,
+          groups.findIndex((g) => lastUserIdx >= g.start && lastUserIdx < g.end),
+        )
+      : groups.length - 1;
+
+  let dropUntilGroup = 0;
+  let droppedMessages = 0;
+  while (dropUntilGroup < protectedGroupIdx && total >= limitTokens) {
+    const grp = groups[dropUntilGroup];
+    total -= grp.tokens;
+    droppedMessages += grp.end - grp.start;
+    dropUntilGroup += 1;
+  }
+
+  let out = droppedMessages > 0 ? messages.slice(groups[dropUntilGroup].start) : messages.slice();
+  if (droppedMessages > 0) {
+    const notice = `${HISTORY_COMPACT_MARK} 当前模型上下文窗口较小，已从本次请求中省略较早的 ${droppedMessages} 条历史消息（原始聊天记录完整保留在本地库中）。`;
+    const first = out[0];
+    if (first?.role === "user") {
+      if (typeof first.content === "string") {
+        out[0] = { ...first, content: `${notice}\n\n${first.content}` } as T;
+      } else if (Array.isArray(first.content)) {
+        out[0] = { ...first, content: [{ type: "text", text: notice }, ...first.content] } as T;
+      } else {
+        out.unshift({ role: "user", content: notice } as T);
+      }
+    } else {
+      out.unshift({ role: "user", content: notice } as T);
+    }
+  }
+
+  let truncatedCurrent = false;
+  if ((options?.aggressive || total >= limitTokens) && total >= limitTokens) {
+    // Recompute accurately after notice insertion and shrink oversized text blocks (oldest -> newest).
+    total = overhead + out.reduce((acc, m) => acc + messageContentTokens(m), 0);
+    for (let i = 0; i < out.length && total >= limitTokens; i += 1) {
+      const m = out[i];
+      if (!m || m.role === "assistant") continue;
+      const before = messageContentTokens(m);
+      const curChars = payloadChars(m.content);
+      if (curChars <= 800) continue;
+      const excessTokens = Math.max(200, total - limitTokens + Math.ceil(limitTokens * 0.08));
+      const targetChars = Math.max(600, curChars - Math.ceil(excessTokens * 3.0));
+      const truncated = truncateMessageText(m, targetChars, TRUNCATE_MARK);
+      if (truncated) {
+        out[i] = truncated;
+        total -= before - messageContentTokens(truncated);
+        truncatedCurrent = true;
+      }
+    }
+  }
+
+  return { messages: out, droppedMessages, truncatedCurrent };
+}
+
+export interface ContextBudgetPipelineParams {
+  /** Safe usable input token watermark (already clamped to backend `n_ctx` when known). */
+  limitTokens: number;
+  /** Static prompt + tool schema + framing overhead tokens. */
+  overheadTokens?: number;
+  /** Known backend context window (used to tune retention knobs automatically). */
+  contextWindowTokens?: number;
+  /** Escalated compaction mode used on overflow auto-retry. */
+  aggressive?: boolean;
+}
+
+export interface ContextBudgetPipelineResult<T> {
+  messages: T[];
+  estimatedTokensBefore: number;
+  estimatedTokensAfter: number;
+  evictedImages: number;
+  dehydratedObservations: number;
+  foldedToolResults: number;
+  droppedHistoryMessages: number;
+  truncatedCurrent: boolean;
+}
+
+/**
+ * Unified outgoing-context budget pipeline for ALL Model-API channels
+ * (OpenAI-compatible / llama.cpp / vLLM / LM Studio / Ollama / ZenGate / 9Router).
+ */
+export function applyContextBudgetPipeline<T extends FoldableMessage>(
+  messages: T[],
+  params: ContextBudgetPipelineParams,
+): ContextBudgetPipelineResult<T> {
+  const overhead = Math.max(0, Math.floor(params.overheadTokens || 0));
+  const estimatedTokensBefore = overhead + messages.reduce((acc, m) => acc + messageContentTokens(m), 0);
+  const ctx = params.contextWindowTokens ?? 0;
+  const isTiny = ctx > 0 && ctx <= 16_384;
+  const isCompact = ctx > 0 && ctx <= 40_960;
+  const aggressive = Boolean(params.aggressive);
+
+  const maxImages = aggressive ? 0 : isTiny ? 1 : isCompact ? 1 : 2;
+  const obsKeepRaw = aggressive ? 0 : isTiny ? 1 : isCompact ? 1 : 2;
+  const obsMinChars = aggressive || isTiny ? 400 : isCompact ? 600 : 900;
+  const foldKeepRecent = aggressive ? 1 : isTiny ? 2 : isCompact ? 3 : 6;
+  const foldMinKeep = aggressive ? 0 : isTiny ? 1 : isCompact ? 1 : 4;
+
+  const imgRes = evictStaleImageFramesWithStats(messages, maxImages);
+  const dehydrated = dehydrateStaleObservationToolResults(imgRes.messages, obsKeepRaw, obsMinChars);
+  let dehydratedObservations = 0;
+  for (let i = 0; i < dehydrated.length; i += 1) {
+    if (dehydrated[i] !== imgRes.messages[i]) dehydratedObservations += 1;
+  }
+
+  const folded = foldStaleToolResults(dehydrated, params.limitTokens, foldKeepRecent, {
+    overheadTokens: overhead,
+    minKeepRecent: foldMinKeep,
+    truncateOversizedRecent: aggressive || isCompact || isTiny,
+  });
+  let foldedToolResults = 0;
+  for (let i = 0; i < folded.length; i += 1) {
+    if (folded[i] !== dehydrated[i]) foldedToolResults += 1;
+  }
+
+  const compacted = compactHistoryMessagesForBudget(folded, params.limitTokens, {
+    overheadTokens: overhead,
+    aggressive,
+  });
+  const estimatedTokensAfter =
+    overhead + compacted.messages.reduce((acc, m) => acc + messageContentTokens(m), 0);
+
+  return {
+    messages: compacted.messages,
+    estimatedTokensBefore,
+    estimatedTokensAfter,
+    evictedImages: imgRes.stats.evictedImages,
+    dehydratedObservations,
+    foldedToolResults,
+    droppedHistoryMessages: compacted.droppedMessages,
+    truncatedCurrent: compacted.truncatedCurrent,
+  };
 }
 
 export type RolloverBatonMode = "continue" | "final_continue" | "force_wrapup";

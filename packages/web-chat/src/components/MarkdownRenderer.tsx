@@ -134,7 +134,7 @@ interface HastNodeLike {
   children?: HastNodeLike[];
 }
 
-const STREAM_FADE_TAIL_CHARS = 32;
+const STREAM_FADE_TAIL_CHARS = 16;
 
 /**
  * Rehype plugin used strictly while streaming: keeps prefix text as plain nodes
@@ -866,7 +866,7 @@ export const MarkdownRenderer = React.memo(function MarkdownRenderer({
         <MarkdownSegment
           key={streaming ? `sb_${idx}` : "static"}
           text={blockText}
-          streaming={streaming}
+          streaming={streaming && idx === blocks.length - 1}
           softWrap={softWrap}
           allowHtml={allowHtml}
           preserveLineBreaks={preserveLineBreaks}

@@ -13,6 +13,8 @@ import {
   isScratchScriptPath,
   parsePersonaInitPayload,
   computeEmergencyWatermark,
+  computeRecommendedMaxTokens,
+  computeUsableContextBudget,
   PersonaInitStreamFilter,
   resolveEffectiveSoftTokenLimit,
   resolveTurnLocale,
@@ -115,13 +117,21 @@ import {
 import type { WorkspaceHost } from "./workspace-tool.js";
 import type { RuntimeHost } from "./host-tools.js";
 import {
+  applyContextBudgetPipeline,
   buildDeterministicFailureProgressReport,
   buildInTurnRolloverBaton,
-  dehydrateStaleObservationToolResults,
-  evictStaleImageFrames,
-  foldStaleToolResults,
+  estimatePayloadTokens,
   patchCumulativeToolCountInError,
 } from "./turn-watermark.js";
+import {
+  ContextWindowCache,
+  isContextOverflowError,
+  parseContextWindowFromError,
+} from "./context-window.js";
+import {
+  racePromiseWithAbort,
+  ReasoningTagStreamFilter,
+} from "./reasoning-stream-filter.js";
 import { classifyToolFaultLayer, TurnProgressMonitor } from "./turn-progress-monitor.js";
 import {
   buildAutoRecoveryScheduledNotice,
@@ -189,6 +199,8 @@ export interface LlmRuntimeConfig {
   nineRouterRunning?: boolean;
   zenGateRunning?: boolean;
   ollamaRunning?: boolean;
+  /** Verified live/probed or error-learned context window size (never a fake default placeholder). */
+  contextWindow?: number;
   availableModels?: ZenGateModelInfo[];
 }
 
@@ -226,6 +238,7 @@ export type StreamTurnEvent =
   | { type: "plan_update"; steps: TaskPlanStep[] }
   | { type: "interactive_prompt"; prompt: InteractivePromptPayload }
   | { type: "delta"; text: string }
+  | { type: "delta_reset"; text?: string }
   | { type: "tool_start"; toolName: string; detail?: string }
   | { type: "tool_end"; toolName: string; status: "allowed" | "blocked" | "error"; durationMs: number }
   | { type: "permission_request"; request: PendingApprovalRequest }
@@ -383,7 +396,14 @@ function toPiHistory(
 }
 
 function buildPiModel(config: LlmRuntimeConfig): Model<any> {
+  const verifiedCtx =
+    typeof config.contextWindow === "number" &&
+    Number.isFinite(config.contextWindow) &&
+    config.contextWindow > 0
+      ? Math.floor(config.contextWindow)
+      : undefined;
   if (config.apiProtocol === "anthropic-messages") {
+    const contextWindow = verifiedCtx ?? 200000;
     return {
       id: config.model || "scaledown/toolcall:free",
       name: config.model || "scaledown/toolcall:free",
@@ -393,10 +413,11 @@ function buildPiModel(config: LlmRuntimeConfig): Model<any> {
       reasoning: false,
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 200000,
-      maxTokens: 4096,
+      contextWindow,
+      maxTokens: computeRecommendedMaxTokens(contextWindow),
     };
   }
+  const contextWindow = verifiedCtx ?? 128000;
   return {
     id: config.model || "gpt-4o-mini",
     name: config.model || "gpt-4o-mini",
@@ -406,8 +427,8 @@ function buildPiModel(config: LlmRuntimeConfig): Model<any> {
     reasoning: false,
     input: ["text"],
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: 128000,
-    maxTokens: 4096,
+    contextWindow,
+    maxTokens: computeRecommendedMaxTokens(contextWindow),
   };
 }
 
@@ -550,6 +571,7 @@ export class ChatSopEngine {
     cloudModelCount: 0,
   };
   private lastOllamaTagsSyncAt = 0;
+  private readonly contextWindowCache = new ContextWindowCache();
   private activeControllers = new Map<string, AbortController>();
   private abortOptionsByRoom = new Map<string, { reason?: string; keepUserMessage?: boolean }>();
   private delegatedDirectRoomByGroupRoom = new Map<string, string>();
@@ -1514,7 +1536,11 @@ export class ChatSopEngine {
         model: desiredModel || models[0] || "gpt-4.1",
         nineRouterRunning: this.nineRouterState.running,
         zenGateRunning: this.zenGateState.running,
-        availableModels: models.map((id) => ({ id, contextWindow: 128000, state: "ready" })),
+        availableModels: models.map((id) => ({
+          id,
+          contextWindow: this.contextWindowCache.get("openai-compatible", baseUrl, id)?.contextWindow ?? 128000,
+          state: "ready",
+        })),
       };
     }
 
@@ -1812,7 +1838,12 @@ export class ChatSopEngine {
     const nextDefaultModel =
       patch.defaultModel !== undefined
         ? patch.defaultModel.trim() || this.getDefaultModelForMode(id)
-        : prev.defaultModel || nextModels?.[0] || this.getDefaultModelForMode(id);
+        : patch.models !== undefined &&
+            nextModels &&
+            nextModels.length > 0 &&
+            (!prev.defaultModel || !nextModels.includes(prev.defaultModel))
+          ? nextModels[0]
+          : prev.defaultModel || nextModels?.[0] || this.getDefaultModelForMode(id);
 
     const isResidentService = id === "ninerouter" || id === "zengate" || id === "ollama";
     let notice: string | undefined;
@@ -1911,7 +1942,15 @@ export class ChatSopEngine {
     }
 
     if (nextEnabled && id === "openai-compatible" && (!nextBaseUrl || !nextApiKey)) {
-      // Save partial draft fields but keep module disabled until required fields are filled
+      // Never wipe an already-configured remote endpoint when a stale client submits an empty Base URL.
+      if (prev.baseUrl?.trim() && patch.baseUrl !== undefined && !nextBaseUrl) {
+        return {
+          applied: false,
+          warning: "Base URL 不能为空，已保留原有独立 API 配置。",
+          module: this.getModulesPublicState().find((m) => m.id === id),
+        };
+      }
+      // Save partial draft fields only when no valid endpoint existed yet.
       this.moduleConfigs[id] = {
         enabled: false,
         defaultModel: nextDefaultModel,
@@ -1938,6 +1977,10 @@ export class ChatSopEngine {
           }
         : {}),
     };
+
+    if (id === "openai-compatible") {
+      this.contextWindowCache.clear();
+    }
 
     if (!nextEnabled && this.fallbackModuleId === id) {
       this.fallbackModuleId = null;
@@ -2490,7 +2533,9 @@ export class ChatSopEngine {
     }
 
     const built = this.buildRuntimeConfigForMode(targetMode, targetModel);
-    if (built) return built;
+    if (built) {
+      return await this.enrichRuntimeContextWindow(built);
+    }
 
     // Strict channel predictability: never silently jump to the global default or another provider.
     // Return an explicit stub for the selected mode/model so execution surfaces its exact error code.
@@ -2504,6 +2549,67 @@ export class ChatSopEngine {
       zenGateRunning: this.zenGateState.running,
       ollamaRunning: this.ollamaState.running,
       availableModels: [],
+    };
+  }
+
+  /**
+   * Resolves verified backend context window (`n_ctx` / `max_model_len` / Ollama `/api/ps`+`/api/show`
+   * / error-learned cap) for live Model-API channels without ever fabricating fake verified limits.
+   */
+  private async enrichRuntimeContextWindow(config: LlmRuntimeConfig): Promise<LlmRuntimeConfig> {
+    if (!isLiveModelApiConfig(config)) return config;
+    const baseUrl = config.baseUrl.trim();
+    const model = config.model.trim();
+    if (!baseUrl || !model) return config;
+
+    const cached = this.contextWindowCache.get(config.mode, baseUrl, model);
+    const catalogCtxRaw = config.availableModels?.find(
+      (m) => m.id.trim().toLowerCase() === model.toLowerCase(),
+    )?.contextWindow;
+    const catalogCtx =
+      typeof catalogCtxRaw === "number" && Number.isFinite(catalogCtxRaw) && catalogCtxRaw >= 2048
+        ? Math.floor(catalogCtxRaw)
+        : undefined;
+
+    if (cached?.source === "error") {
+      return {
+        ...config,
+        contextWindow: catalogCtx ? Math.min(cached.contextWindow, catalogCtx) : cached.contextWindow,
+      };
+    }
+
+    if (config.mode === "zengate" || config.mode === "ninerouter") {
+      const resolved = cached?.contextWindow ?? catalogCtx;
+      return resolved ? { ...config, contextWindow: resolved } : config;
+    }
+
+    // For `openai-compatible` (llama.cpp / vLLM / LM Studio / SGLang / custom proxy) and `ollama`,
+    // actively probe the real loaded window (`meta.n_ctx` / `/props` / `/api/ps` / `/api/show`) once per TTL.
+    let probed: number | null = cached?.contextWindow ?? null;
+    if (probed === null) {
+      probed = await this.contextWindowCache.resolve({
+        mode: config.mode,
+        baseUrl,
+        apiKey: config.apiKey,
+        model,
+        timeoutMs: 1800,
+      });
+    }
+    const resolved =
+      probed ??
+      (config.mode === "ollama"
+        ? catalogCtx ?? 32_768
+        : undefined);
+    if (!resolved) return config;
+
+    return {
+      ...config,
+      contextWindow: resolved,
+      availableModels: config.availableModels?.map((m) =>
+        m.id.trim().toLowerCase() === model.toLowerCase()
+          ? { ...m, contextWindow: resolved }
+          : m,
+      ),
     };
   }
 
@@ -2677,10 +2783,11 @@ export class ChatSopEngine {
   }
 
   getLlmPublicConfig() {
+    const isCliOrDemo = isExternalCliMode(this.llmConfig.mode) || this.llmConfig.mode === "demo";
     return {
       mode: this.llmConfig.mode,
       apiProtocol: this.llmConfig.apiProtocol,
-      baseUrl: this.llmConfig.baseUrl,
+      baseUrl: isCliOrDemo ? "" : this.llmConfig.baseUrl,
       model: this.llmConfig.model,
       hasApiKey: Boolean(this.llmConfig.apiKey),
       nineRouterRunning: Boolean(this.nineRouterState.running || this.llmConfig.nineRouterRunning),
@@ -2756,6 +2863,7 @@ export class ChatSopEngine {
         patch.model?.trim() || this.moduleConfigs["gemini-cli"]?.defaultModel || "gemini-helium-high";
       this.llmConfig.mode = "gemini-cli";
       this.llmConfig.model = nextModel;
+      this.llmConfig.baseUrl = "";
       this.moduleConfigs["gemini-cli"] = {
         ...this.moduleConfigs["gemini-cli"],
         enabled: true,
@@ -2786,6 +2894,7 @@ export class ChatSopEngine {
         patch.model?.trim() || this.moduleConfigs[patch.mode]?.defaultModel || defaults[patch.mode];
       this.llmConfig.mode = patch.mode;
       this.llmConfig.model = nextModel;
+      this.llmConfig.baseUrl = "";
       this.moduleConfigs[patch.mode] = {
         ...this.moduleConfigs[patch.mode],
         enabled: true,
@@ -2853,9 +2962,13 @@ export class ChatSopEngine {
         defaultModel: nextModel,
         models: mergedModels,
       };
+      if (nextBaseUrl !== customSlot?.baseUrl) {
+        this.contextWindowCache.clear();
+      }
       this.llmConfig.availableModels = mergedModels.map((id) => ({
         id,
-        contextWindow: 128000,
+        contextWindow:
+          this.contextWindowCache.get("openai-compatible", nextBaseUrl, id)?.contextWindow ?? 128000,
         state: "ready",
       }));
     }
@@ -2956,6 +3069,30 @@ export class ChatSopEngine {
 
   getActiveModelInfo(): { model: string; provider: EngineMode } {
     return this.resolveModelInfoFromConfig(this.llmConfig);
+  }
+
+  /**
+   * Synchronously resolves the effective model/provider for a specific room
+   * (honoring `room.preferredLlm` over global defaults) so ActiveTurnHub snapshots
+   * never flash a different room's global model during send/reattach.
+   */
+  getRoomActiveModelInfo(roomId?: string): { model: string; provider: EngineMode } {
+    const room = roomId ? this.kernel.getRoom(roomId) : null;
+    const pref = room?.preferredLlm;
+    if (pref?.mode) {
+      const prefMode = pref.mode as EngineMode;
+      if (prefMode === "demo") {
+        return { model: "demo", provider: "demo" };
+      }
+      const slot = this.moduleConfigs[prefMode];
+      const model =
+        pref.model?.trim() ||
+        slot?.defaultModel ||
+        this.getDefaultModelForMode(prefMode) ||
+        prefMode;
+      return { model, provider: prefMode };
+    }
+    return this.getActiveModelInfo();
   }
 
   private resolveModelInfoFromConfig(cfg: LlmRuntimeConfig): { model: string; provider: EngineMode } {
@@ -5060,10 +5197,46 @@ export class ChatSopEngine {
         }, waitMs);
       };
 
-      const resolvedToolProfile = resolveToolProfile(userText, context.room, {
+      const baseToolProfile = resolveToolProfile(userText, context.room, {
         fastPath: fastPathCheck.hit,
         hasAttachments: Boolean(options?.attachments && options.attachments.length > 0),
       });
+      // Compact local windows (<=16K) cap "full" tool schemas down to "work" so system+tools leave room for reasoning.
+      const resolvedToolProfile =
+        turnLlmConfig.contextWindow &&
+        turnLlmConfig.contextWindow <= 16_384 &&
+        baseToolProfile === "full"
+          ? "work"
+          : baseToolProfile;
+      const piTools = createNativeSopTools(this.kernel, roomId, {
+        onPlanUpdate: emitPlan,
+        onInteractivePrompt: emitInteractivePrompt,
+        onFileMutation: recordPreImageMutation,
+        personaId: context.persona.id,
+        profile: resolvedToolProfile,
+        enableScheduler: schedulerEnabled,
+        iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
+        coreCapabilities: this.coreCapabilities || undefined,
+        workspaceHost: this.workspaceHost || undefined,
+        runtimeHost: this.runtimeHost || undefined,
+      });
+      // Account for static systemPrompt + tool schema JSON + message framing overhead inside transformContext.
+      const piToolsSchemaText = (() => {
+        try {
+          return JSON.stringify(
+            piTools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })),
+          );
+        } catch {
+          return "";
+        }
+      })();
+      const piFixedOverheadTokens =
+        estimatePayloadTokens(piSystemPrompt) + estimatePayloadTokens(piToolsSchemaText) + 256;
+      let piOverflowRetryActive = false;
+      let piRetryBudgetOverride: number | undefined;
+      let piBudgetNoticeEmitted = false;
+      let piLastBudgetLimitTokens = 0;
+
       const activePiLeases = new Map<string, () => void>();
       let piResourceDeferred = false;
       let piResourceDeferredKind: "heavy" | "scan" | undefined;
@@ -5074,18 +5247,7 @@ export class ChatSopEngine {
           systemPrompt: piSystemPrompt,
           model,
           thinkingLevel: "off",
-          tools: createNativeSopTools(this.kernel, roomId, {
-            onPlanUpdate: emitPlan,
-            onInteractivePrompt: emitInteractivePrompt,
-            onFileMutation: recordPreImageMutation,
-            personaId: context.persona.id,
-            profile: resolvedToolProfile,
-            enableScheduler: schedulerEnabled,
-            iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
-            coreCapabilities: this.coreCapabilities || undefined,
-            workspaceHost: this.workspaceHost || undefined,
-            runtimeHost: this.runtimeHost || undefined,
-          }),
+          tools: piTools,
           messages: toPiHistory(
             context.windowMessages,
             userMessage.id,
@@ -5095,10 +5257,11 @@ export class ChatSopEngine {
         },
         getApiKey: useLive ? () => turnLlmConfig.apiKey : undefined,
         streamFn: useLive ? undefined : createDemoStreamFn(context),
-        // In-turn watermark & multimodal cost gate (model-API actuator):
-        // 1) Evict stale multimodal image frames (retain latest 2 frames verbatim; cache-friendly stubs)
-        // 2) Dehydrate older noisy DOM/AX observation snapshots into compact Membrane capsules
-        // 3) Fold oldest tool outputs once payload crosses emergency watermark (transcript stays lossless)
+        // Unified in-turn context budget & cross-model switch gate (model-API actuator):
+        // 1) Evict stale multimodal image frames (cache-friendly stubs)
+        // 2) Dehydrate older noisy browser/desktop observations (`read_page`, `tedcub_browser_control`, etc.)
+        // 3) Fold oldest tool outputs accounting for systemPrompt + tool schemas + backend `n_ctx`
+        // 4) Drop oldest completed history turn pairs when switching from a huge cloud chat to a smaller window
         transformContext: async (messages) => {
           const ctxCfg = this.kernel.getContextConfig();
           const resolvedSoft = resolveEffectiveSoftTokenLimit({
@@ -5108,15 +5271,54 @@ export class ChatSopEngine {
             model: turnLlmConfig.model,
             modelTokenOverrides: ctxCfg.modelTokenOverrides,
           }).effectiveLimit;
+          const activeCtxWindow = turnLlmConfig.contextWindow;
+          const computedLimit = computeEmergencyWatermark(
+            ctxCfg.rolloverSoftTokenLimit >= 10_000 ? resolvedSoft : ctxCfg.rolloverSoftTokenLimit,
+            activeCtxWindow
+              ? { contextWindowTokens: activeCtxWindow, reserveOutputTokens: model.maxTokens }
+              : undefined,
+          );
+          const effectiveLimit =
+            piRetryBudgetOverride !== undefined
+              ? Math.min(computedLimit, piRetryBudgetOverride)
+              : computedLimit;
+          piLastBudgetLimitTokens = effectiveLimit;
           const rawMsgs = messages as unknown as Array<{ role?: string; toolName?: string; content?: unknown }>;
-          const evicted = evictStaleImageFrames(rawMsgs, 2);
-          const dehydrated = dehydrateStaleObservationToolResults(evicted, 2);
-          return foldStaleToolResults(
-            dehydrated,
-            computeEmergencyWatermark(
-              ctxCfg.rolloverSoftTokenLimit >= 10_000 ? resolvedSoft : ctxCfg.rolloverSoftTokenLimit,
-            ),
-          ) as unknown as typeof messages;
+          const budgetRes = applyContextBudgetPipeline(rawMsgs, {
+            limitTokens: effectiveLimit,
+            overheadTokens: piFixedOverheadTokens,
+            contextWindowTokens: activeCtxWindow,
+            aggressive: piOverflowRetryActive,
+          });
+          if (
+            !piBudgetNoticeEmitted &&
+            (budgetRes.droppedHistoryMessages > 0 ||
+              budgetRes.truncatedCurrent ||
+              (piOverflowRetryActive && budgetRes.foldedToolResults > 0))
+          ) {
+            piBudgetNoticeEmitted = true;
+            const parts: string[] = [];
+            if (budgetRes.droppedHistoryMessages > 0) {
+              parts.push(`省略早期历史 ${budgetRes.droppedHistoryMessages} 条`);
+            }
+            if (budgetRes.foldedToolResults > 0) {
+              parts.push(`折叠旧工具输出 ${budgetRes.foldedToolResults} 条`);
+            }
+            if (budgetRes.dehydratedObservations > 0) {
+              parts.push(`脱水观察快照 ${budgetRes.dehydratedObservations} 条`);
+            }
+            if (budgetRes.truncatedCurrent) {
+              parts.push("截断超长单条文本");
+            }
+            emitStep({
+              id: "pi_context_budget_adapt",
+              kind: "sop",
+              title: isZhUi ? "上下文窗口自适应压缩" : "Context window auto-adapted",
+              detail: `${activeCtxWindow ? `n_ctx=${activeCtxWindow} · ` : ""}${parts.join("，") || "已适配"}（约 ${budgetRes.estimatedTokensBefore} → ${budgetRes.estimatedTokensAfter} tokens，本地记录无损）`,
+              state: "done",
+            });
+          }
+          return budgetRes.messages as unknown as typeof messages;
         },
         beforeToolCall: async ({ toolCall, args }) => {
           // Pure UI/plan-progress & interactive question tools: zero side effects, always auto-allowed without audit spam.
@@ -5308,6 +5510,12 @@ export class ChatSopEngine {
 
       let piThinkingBuf = "";
       let piThinkingStartedAt = 0;
+      let piThinkingSeq = 0;
+      let activePiThinkingStepId: string | null = null;
+      let piNarrationBuf = "";
+      let piNarrationSeq = 0;
+      let lastPromotedNarration = "";
+      const piReasoningFilter = new ReasoningTagStreamFilter();
       const piInitStartedAt = Date.now();
       const piToolDetails = new Map<string, string | undefined>();
 
@@ -5365,6 +5573,70 @@ export class ChatSopEngine {
         }
       };
 
+      const appendPiThinkingDelta = (chunk: string) => {
+        if (!chunk) return;
+        closePiTransientSteps();
+        if (!activePiThinkingStepId) {
+          piThinkingSeq += 1;
+          activePiThinkingStepId = `pi_thinking_${piThinkingSeq}`;
+          piThinkingStartedAt = Date.now();
+          piThinkingBuf = "";
+        }
+        piThinkingBuf = (piThinkingBuf + chunk).slice(-3200);
+        const lines = piThinkingBuf
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        emitStep({
+          id: activePiThinkingStepId,
+          kind: "thinking",
+          title: isZhUi ? "深度推理中" : "Deep reasoning",
+          detail: lines[lines.length - 1]?.slice(0, 120),
+          outputPreview: piThinkingBuf.trim(),
+          state: "active",
+        });
+      };
+
+      const closeActivePiThinking = () => {
+        if (!activePiThinkingStepId) return;
+        const prevThink = stepsMap.get(activePiThinkingStepId);
+        if (prevThink && prevThink.state === "active") {
+          emitStep({
+            ...prevThink,
+            title: isZhUi ? "推理过程" : "Reasoning",
+            state: "done",
+            durationMs: piThinkingStartedAt ? Date.now() - piThinkingStartedAt : undefined,
+          });
+        }
+        activePiThinkingStepId = null;
+        piThinkingBuf = "";
+        piThinkingStartedAt = 0;
+      };
+
+      const promotePreToolNarration = () => {
+        const flushed = piReasoningFilter.flush();
+        if (flushed.thinking) appendPiThinkingDelta(flushed.thinking);
+        if (flushed.text) piNarrationBuf += flushed.text;
+        closeActivePiThinking();
+        const cleaned = extractAndStripPersonaInit(piNarrationBuf).cleanText.trim();
+        piNarrationBuf = "";
+        if (!cleaned) return;
+        lastPromotedNarration = cleaned;
+        const lines = cleaned
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        emitStep({
+          id: `pi_note_${++piNarrationSeq}`,
+          kind: "thinking",
+          title: isZhUi ? "过程说明" : "Working note",
+          detail: lines[lines.length - 1]?.slice(0, 120),
+          outputPreview: cleaned.slice(-1200),
+          state: "done",
+        });
+        onEvent?.({ type: "delta_reset", text: "" });
+      };
+
       emitStep({
         id: "pi_model_init",
         kind: "thinking",
@@ -5384,43 +5656,29 @@ export class ChatSopEngine {
         if (ev.type === "message_update") {
           const ame = ev.assistantMessageEvent as Record<string, any>;
           if (ame.type === "thinking_delta" && typeof ame.delta === "string" && ame.delta) {
-            closePiTransientSteps();
-            if (!piThinkingStartedAt) piThinkingStartedAt = Date.now();
-            piThinkingBuf = (piThinkingBuf + ame.delta).slice(-2400);
-            const lines = piThinkingBuf
-              .split("\n")
-              .map((l) => l.trim())
-              .filter(Boolean);
-            emitStep({
-              id: "pi_thinking",
-              kind: "thinking",
-              title: isZhUi ? "深度推理中" : "Deep reasoning",
-              detail: lines[lines.length - 1]?.slice(0, 120),
-              outputPreview: piThinkingBuf.trim(),
-              state: "active",
-            });
+            appendPiThinkingDelta(ame.delta);
           } else if (ame.type === "text_delta" && ame.delta) {
-            closePiTransientSteps();
-            if (piThinkingStartedAt && stepsMap.get("pi_thinking")?.state === "active") {
-              const prevThink = stepsMap.get("pi_thinking")!;
-              emitStep({
-                ...prevThink,
-                title: isZhUi ? "推理过程" : "Reasoning",
-                state: "done",
-                durationMs: Date.now() - piThinkingStartedAt,
-              });
+            const filtered = piReasoningFilter.push(ame.delta);
+            if (filtered.thinking) {
+              appendPiThinkingDelta(filtered.thinking);
             }
-            if (ttftMs === null) {
-              ttftMs = Date.now() - tLlmStart;
+            if (filtered.text) {
+              closePiTransientSteps();
+              closeActivePiThinking();
+              if (ttftMs === null) {
+                ttftMs = Date.now() - tLlmStart;
+              }
+              streamedRawText += filtered.text;
+              piNarrationBuf += filtered.text;
+              emitCleanDelta(filtered.text);
             }
-            streamedRawText += ame.delta;
-            emitCleanDelta(ame.delta);
           }
         } else if (ev.type === "tool_execution_start") {
           if (isPlanToolName(ev.toolName) || isInteractivePromptToolName(ev.toolName)) return;
           piActiveToolCount += 1;
           touchPiActivity();
           closePiTransientSteps();
+          promotePreToolNarration();
           toolStartMap.set(ev.toolCallId, Date.now());
           const detail = formatPiToolDetail((ev as Record<string, unknown>).args);
           piToolDetails.set(ev.toolCallId, detail);
@@ -5601,27 +5859,148 @@ export class ChatSopEngine {
         wasAborted = true;
       } else {
         turnSignal.addEventListener("abort", onAgentAbort, { once: true });
-        touchPiActivity();
         piMaxWallTimer = setTimeout(() => {
           triggerPiTimeout?.("max_wall_clock");
         }, piMaxTimeoutMs);
         try {
-          await agent.prompt(piTurnPrompt);
-        } catch (err) {
-          if (piAndonTrippedReason) {
-            runError = piAndonTrippedReason;
-          } else if (piTimedOut) {
-            const secs = Math.round(
-              (piTimeoutReason === "idle" ? piIdleTimeoutMs : piMaxTimeoutMs) / 1000,
-            );
-            runError =
-              piTimeoutReason === "idle"
-                ? `执行无响应超时 (连续 ${secs}s 无进展)，已自动中止`
-                : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟)，已自动中止`;
-          } else if (turnSignal.aborted) {
-            wasAborted = true;
-          } else {
-            runError = (err as Error).message;
+          for (let overflowAttempt = 0; overflowAttempt <= 1; overflowAttempt += 1) {
+            runError = undefined;
+            assistantText = "";
+            if (overflowAttempt === 1) {
+              streamedRawText = "";
+              piNarrationBuf = "";
+              piReasoningFilter.reset();
+              onEvent?.({ type: "delta_reset", text: "" });
+            }
+            touchPiActivity();
+            try {
+              const runPromise =
+                overflowAttempt === 0
+                  ? agent.prompt(piTurnPrompt)
+                  : agent.continue();
+              const raced = await racePromiseWithAbort(runPromise, turnSignal, {
+                graceMs: 1_200,
+                onAbort: () => {
+                  try {
+                    agent.abort();
+                  } catch {
+                    // ignore
+                  }
+                },
+              });
+              if (!raced.settled) {
+                wasAborted = true;
+              }
+            } catch (err) {
+              if (piAndonTrippedReason) {
+                runError = piAndonTrippedReason;
+              } else if (piTimedOut) {
+                const secs = Math.round(
+                  (piTimeoutReason === "idle" ? piIdleTimeoutMs : piMaxTimeoutMs) / 1000,
+                );
+                runError =
+                  piTimeoutReason === "idle"
+                    ? `执行无响应超时 (连续 ${secs}s 无进展)，已自动中止`
+                    : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟)，已自动中止`;
+              } else if (turnSignal.aborted) {
+                wasAborted = true;
+              } else {
+                runError = (err as Error).message;
+              }
+            }
+
+            if (piAndonTrippedReason && !runError) {
+              runError = piAndonTrippedReason;
+            }
+            if (piTimedOut) {
+              turnTimedOut = true;
+              turnTimeoutReason = piTimeoutReason || "idle";
+              break;
+            }
+            if (wasAborted || turnSignal.aborted) {
+              break;
+            }
+
+            const attemptAssistants = agent.state.messages
+              .filter((m): m is AssistantMessage => m.role === "assistant")
+              .slice(priorAssistantCount);
+            const attemptLast = attemptAssistants[attemptAssistants.length - 1];
+            const overflowCandidate = runError || attemptLast?.errorMessage || "";
+
+            if (
+              useLive &&
+              overflowAttempt === 0 &&
+              !piAndonTrippedReason &&
+              overflowCandidate &&
+              isContextOverflowError(overflowCandidate)
+            ) {
+              const parsedLimit = parseContextWindowFromError(overflowCandidate);
+              if (parsedLimit !== null) {
+                const learned = this.contextWindowCache.recordErrorLimit(
+                  turnLlmConfig.mode,
+                  turnLlmConfig.baseUrl,
+                  turnLlmConfig.model,
+                  parsedLimit,
+                );
+                const nextCtx = learned ?? parsedLimit;
+                turnLlmConfig = { ...turnLlmConfig, contextWindow: nextCtx };
+                model.contextWindow = nextCtx;
+                model.maxTokens = computeRecommendedMaxTokens(nextCtx);
+                piRetryBudgetOverride = Math.max(
+                  1024,
+                  Math.floor(computeUsableContextBudget(nextCtx, model.maxTokens) * 0.9),
+                );
+              } else {
+                const baseBudget =
+                  piLastBudgetLimitTokens ||
+                  (turnLlmConfig.contextWindow
+                    ? computeUsableContextBudget(turnLlmConfig.contextWindow, model.maxTokens)
+                    : 24_000);
+                piRetryBudgetOverride = Math.max(2048, Math.floor(baseBudget * 0.65));
+              }
+
+              // Drop trailing error assistant message so `agent.continue()` resumes right from the last valid user/toolResult.
+              const tailMsg = agent.state.messages[agent.state.messages.length - 1] as
+                | { role?: string; stopReason?: string; errorMessage?: string }
+                | undefined;
+              if (
+                tailMsg &&
+                tailMsg.role === "assistant" &&
+                (tailMsg.stopReason === "error" || Boolean(tailMsg.errorMessage))
+              ) {
+                agent.state.messages.pop();
+              }
+
+              // Wait: if nothing remains to continue from, stop and surface the original error.
+              if (agent.state.messages.length === 0) {
+                runError = overflowCandidate;
+                break;
+              }
+
+              piOverflowRetryActive = true;
+              piBudgetNoticeEmitted = false;
+              emitStep({
+                id: "pi_context_overflow_retry",
+                kind: "sop",
+                title: isZhUi ? "触发上下文超限自愈重试" : "Context overflow auto-recovery",
+                detail: parsedLimit
+                  ? `已学习服务端窗口 ${parsedLimit} tokens，激进折叠后自动续跑 1 次`
+                  : `已收紧请求预算至约 ${piRetryBudgetOverride} tokens，激进折叠后自动续跑 1 次`,
+                state: "done",
+              });
+              onEvent?.({
+                type: "status",
+                text: isZhUi
+                  ? parsedLimit
+                    ? `检测到上下文超过后端窗口 (${parsedLimit} tokens)，正在折叠旧输出并自动重试…`
+                    : "检测到上下文超过后端窗口，正在收紧历史并自动重试…"
+                  : parsedLimit
+                    ? `Context exceeded server limit (${parsedLimit} tokens); folding stale outputs and retrying…`
+                    : "Context exceeded server limit; tightening payload and retrying…",
+              });
+              continue;
+            }
+            break;
           }
         } finally {
           for (const rel of activePiLeases.values()) {
@@ -5640,16 +6019,16 @@ export class ChatSopEngine {
           }
           turnSignal.removeEventListener("abort", onAgentAbort);
           unsubscribe();
-          closePiTransientSteps();
-          const lingeringThink = stepsMap.get("pi_thinking");
-          if (lingeringThink && lingeringThink.state === "active") {
-            emitStep({
-              ...lingeringThink,
-              title: isZhUi ? "推理过程" : "Reasoning",
-              state: "done",
-              durationMs: piThinkingStartedAt ? Date.now() - piThinkingStartedAt : undefined,
-            });
+          const finalFlushedReasoning = piReasoningFilter.flush();
+          if (finalFlushedReasoning.thinking) {
+            appendPiThinkingDelta(finalFlushedReasoning.thinking);
           }
+          if (finalFlushedReasoning.text && !wasAborted && !turnSignal.aborted) {
+            streamedRawText += finalFlushedReasoning.text;
+            emitCleanDelta(finalFlushedReasoning.text);
+          }
+          closePiTransientSteps();
+          closeActivePiThinking();
         }
       }
 
@@ -5742,11 +6121,12 @@ export class ChatSopEngine {
           runError = lastAssistant.errorMessage;
           assistantText = `⚠️ 模型接口返回错误：${lastAssistant.errorMessage}\n\n（可在左下角「设置 → 运行诊断与权限体检」查看详情，或切换模型引擎。）`;
         } else {
-          assistantText = lastAssistant.content
+          const finalText = lastAssistant.content
             .filter((c): c is { type: "text"; text: string } => c.type === "text")
             .map((c) => c.text)
             .join("\n")
             .trim();
+          assistantText = finalText || lastPromotedNarration;
         }
       }
       if (
@@ -5819,7 +6199,12 @@ export class ChatSopEngine {
     }
 
     const stripped = extractAndStripPersonaInit(assistantText);
-    assistantText = stripContextCompactDisclaimers(stripped.cleanText).trim();
+    const reasoningCleaner = new ReasoningTagStreamFilter();
+    const cleanedReplyParts = reasoningCleaner.push(stripped.cleanText);
+    const cleanedReplyTail = reasoningCleaner.flush();
+    assistantText = stripContextCompactDisclaimers(
+      `${cleanedReplyParts.text}${cleanedReplyTail.text}`,
+    ).trim();
     if (!extractedInitRaw && stripped.extractedRaw) {
       extractedInitRaw = stripped.extractedRaw;
     }
@@ -6382,6 +6767,12 @@ export class ChatSopEngine {
       outputTokens: usePerStepWatermark ? (watermarkOutputTokens || outputTokens) : outputTokens,
       cacheReadTokens: usePerStepWatermark ? (watermarkCacheReadTokens || cacheReadTokens) : cacheReadTokens,
       usageSemantics: providerUsageSemantics,
+      ...(usePerStepWatermark && turnLlmConfig.contextWindow
+        ? {
+            contextWindowTokens: turnLlmConfig.contextWindow,
+            reserveOutputTokens: computeRecommendedMaxTokens(turnLlmConfig.contextWindow),
+          }
+        : {}),
       toolCount: effectiveTurnToolCount,
       harvestedPaths: harvestedPaths.size > 0 ? Array.from(harvestedPaths) : undefined,
       rawToolCalls,

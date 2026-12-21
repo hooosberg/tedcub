@@ -8,6 +8,7 @@ import type { HealthInfo } from "../api";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
+  shouldSyncCustomApiFields,
 } from "./llmSettingsFormSync";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -226,4 +227,11 @@ test("extractLlmSettingsFormSnapshot maps kernelConfig directories and custom AP
   assert.equal(snap.carryoverTurns, 4);
   assert.equal(snap.sopHubDir, "C:\\Users\\demo\\sop-hub");
   assert.equal(snap.workspaceRootDir, "C:\\Users\\demo\\projects");
+});
+
+test("shouldSyncCustomApiFields syncs external updates only when form is clean", () => {
+  assert.equal(shouldSyncCustomApiFields(true, true, false), true);
+  assert.equal(shouldSyncCustomApiFields(true, true, true), false);
+  assert.equal(shouldSyncCustomApiFields(false, true, false), false);
+  assert.equal(shouldSyncCustomApiFields(true, false, false), false);
 });

@@ -626,6 +626,7 @@ export interface StreamHandlers {
   onPlanUpdate?: (steps: TaskPlanStep[]) => void;
   onInteractivePrompt?: (prompt: InteractivePromptPayload) => void;
   onDelta?: (delta: string) => void;
+  onDeltaReset?: (text: string) => void;
   onToolStart?: (toolName: string) => void;
   onToolEnd?: (toolName: string, status: string, durationMs: number) => void;
   onPermissionRequest?: (request: PendingApprovalRequest) => void;
@@ -970,6 +971,53 @@ async function consumeRawSseStream(
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let abortReadResolve: (() => void) | null = null;
+  const onSignalAbort = () => {
+    void reader.cancel().catch(() => {});
+    abortReadResolve?.();
+    abortReadResolve = null;
+  };
+  if (signal) {
+    if (signal.aborted) {
+      onSignalAbort();
+      return;
+    }
+    signal.addEventListener("abort", onSignalAbort, { once: true });
+  }
+
+  const readNextChunk = async (): Promise<{
+    value?: Uint8Array;
+    done: boolean;
+  }> => {
+    if (!signal) {
+      return reader.read();
+    }
+    if (signal.aborted) {
+      return { done: true };
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      abortReadResolve = () => {
+        if (settled) return;
+        settled = true;
+        resolve({ done: true });
+      };
+      reader.read().then(
+        (resChunk) => {
+          if (settled) return;
+          settled = true;
+          abortReadResolve = null;
+          resolve(resChunk);
+        },
+        (err) => {
+          if (settled) return;
+          settled = true;
+          abortReadResolve = null;
+          reject(err);
+        },
+      );
+    });
+  };
 
   const processChunk = async (chunk: string) => {
     const dataLines = chunk
@@ -988,16 +1036,18 @@ async function consumeRawSseStream(
 
   try {
     while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
+      if (signal?.aborted) break;
+      const { value, done } = await readNextChunk();
+      if (done || signal?.aborted) break;
       buffer += decoder.decode(value, { stream: true });
       const chunks = buffer.split(/\r?\n\r?\n/);
       buffer = chunks.pop() || "";
       for (const chunk of chunks) {
+        if (signal?.aborted) break;
         await processChunk(chunk);
       }
     }
-    if (buffer.trim()) {
+    if (!signal?.aborted && buffer.trim()) {
       await processChunk(buffer);
     }
   } catch (err) {
@@ -1005,6 +1055,11 @@ async function consumeRawSseStream(
       return;
     }
     throw err;
+  } finally {
+    abortReadResolve = null;
+    if (signal) {
+      signal.removeEventListener("abort", onSignalAbort);
+    }
   }
 }
 
@@ -1047,6 +1102,8 @@ async function consumeSseStream(
       } else if (ev.type === "interactive_prompt" && ev.prompt) {
         handlers.onInteractivePrompt?.(ev.prompt as InteractivePromptPayload);
       } else if (ev.type === "delta") handlers.onDelta?.(ev.text);
+      else if (ev.type === "delta_reset")
+        handlers.onDeltaReset?.(typeof ev.text === "string" ? ev.text : "");
       else if (ev.type === "tool_start") handlers.onToolStart?.(ev.toolName);
       else if (ev.type === "tool_end") handlers.onToolEnd?.(ev.toolName, ev.status, ev.durationMs);
       else if (ev.type === "permission_request" && ev.request) {
@@ -1983,25 +2040,47 @@ export const api = {
   ) =>
     consumeSseStream(`/api/rooms/${roomId}/active-turn/stream`, null, handlers, signal),
 
-  abortRun: (runId: string) =>
-    jsonFetch<{ ok: boolean; aborted: boolean; runId: string; roomId: string | null }>(
-      `/api/runs/${encodeURIComponent(runId)}/abort`,
-      {
-        method: "POST",
-      },
-    ),
+  abortRun: (runId: string, timeoutMs = 3500) => {
+    const ctrl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+    return jsonFetch<{
+      ok: boolean;
+      aborted: boolean;
+      forced?: boolean;
+      runId: string;
+      roomId: string | null;
+    }>(`/api/runs/${encodeURIComponent(runId)}/abort`, {
+      method: "POST",
+      signal: ctrl.signal,
+    }).finally(() => globalThis.clearTimeout(timer));
+  },
 
   abortRoomTurn: (
     roomId: string,
-    options?: { reason?: string; keepUserMessage?: boolean; wait?: boolean },
-  ) =>
-    jsonFetch<{ ok: boolean; aborted: boolean; settled?: boolean; roomId: string }>(
-      `/api/rooms/${roomId}/abort`,
-      {
-        method: "POST",
-        ...(options ? { body: JSON.stringify(options) } : {}),
-      },
-    ),
+    options?: {
+      reason?: string;
+      keepUserMessage?: boolean;
+      wait?: boolean;
+      force?: boolean;
+      timeoutMs?: number;
+    },
+  ) => {
+    const { timeoutMs = 3500, ...bodyOptions } = options || {};
+    const hasBody = Object.keys(bodyOptions).length > 0;
+    const ctrl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+    return jsonFetch<{
+      ok: boolean;
+      aborted: boolean;
+      forced?: boolean;
+      settled?: boolean;
+      roomId: string;
+    }>(`/api/rooms/${roomId}/abort`, {
+      method: "POST",
+      signal: ctrl.signal,
+      ...(hasBody ? { body: JSON.stringify(bodyOptions) } : {}),
+    }).finally(() => globalThis.clearTimeout(timer));
+  },
 
   previewRewind: (roomId: string, messageId: string, mode: RewindMode = "before") => {
     const qs = new URLSearchParams({ messageId, mode });

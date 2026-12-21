@@ -12,6 +12,7 @@ import {
 } from "./gemini-cli.js";
 import { extractRawPathsFromToolInput } from "./agy-acp-client.js";
 import { InTurnWatermark } from "./turn-watermark.js";
+import { ReasoningTagStreamFilter } from "./reasoning-stream-filter.js";
 import {
   killProcessTree,
   probeProcessTreeActivity,
@@ -560,6 +561,11 @@ export async function runExternalCliTurn(
   let stderrBuf = "";
   let plainStdoutFallback = "";
   let sawStructuredEvent = false;
+  let thinkingBuf = "";
+  let thinkingSegSeq = 0;
+  let activeThinkingStepId: string | null = null;
+  let activeThinkingStartedAt = 0;
+  const reasoningTagFilter = new ReasoningTagStreamFilter();
   let aborted = false;
   let timedOut = false;
   let timeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "context_rollover" | undefined;
@@ -580,12 +586,64 @@ export async function runExternalCliTurn(
     opts.onStep?.({ ...(stepMap.get(step.id) || step) });
   };
 
-  const emitDelta = (chunk: string) => {
+  const appendThinkingChunk = (chunk: string, titleZh = "深度推理中", titleEn = "Deep reasoning") => {
     if (!chunk) return;
+    lastActivityAt = Date.now();
+    if (!activeThinkingStepId) {
+      thinkingSegSeq += 1;
+      activeThinkingStepId = `cli_think_${thinkingSegSeq}`;
+      activeThinkingStartedAt = Date.now();
+    }
+    thinkingBuf = `${thinkingBuf}${chunk}`.slice(-3200);
+    const lines = thinkingBuf
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    upsertStep({
+      id: activeThinkingStepId,
+      kind: "thinking",
+      title: isZh ? titleZh : titleEn,
+      detail: lines[lines.length - 1]?.slice(0, 120),
+      outputPreview: thinkingBuf.trim(),
+      state: "active",
+    });
+  };
+
+  const closeActiveThinking = () => {
+    if (!activeThinkingStepId) return;
+    const prev = stepMap.get(activeThinkingStepId);
+    if (prev && prev.state === "active") {
+      upsertStep({
+        ...prev,
+        title: isZh ? "推理过程" : "Reasoning",
+        state: "done",
+        durationMs: activeThinkingStartedAt ? Date.now() - activeThinkingStartedAt : undefined,
+      });
+    }
+    activeThinkingStepId = null;
+    thinkingBuf = "";
+    activeThinkingStartedAt = 0;
+  };
+
+  const emitReplyDelta = (chunk: string) => {
+    if (!chunk) return;
+    closeActiveThinking();
     lastActivityAt = Date.now();
     if (ttftMs === null) ttftMs = Date.now() - startedAt;
     streamedText += chunk;
     opts.onDelta?.(chunk);
+  };
+
+  const emitDelta = (rawDelta: string) => {
+    if (!rawDelta) return;
+    lastActivityAt = Date.now();
+    const filtered = reasoningTagFilter.push(rawDelta);
+    if (filtered.thinking) {
+      appendThinkingChunk(filtered.thinking);
+    }
+    if (filtered.text) {
+      emitReplyDelta(filtered.text);
+    }
   };
 
   const emitFullTextDiff = (nextFull: string) => {
@@ -633,6 +691,7 @@ export async function runExternalCliTurn(
         if (delta?.type === "text_delta" && typeof delta.text === "string") {
           emitDelta(delta.text);
         } else if (delta?.type === "thinking_delta" && typeof delta.thinking === "string") {
+          appendThinkingChunk(delta.thinking);
           opts.onStatus?.(isZh ? "Claude 正在深度思考…" : "Claude is thinking…");
         }
         return;
@@ -647,6 +706,7 @@ export async function runExternalCliTurn(
           if (!blk || typeof blk !== "object") continue;
           const b = blk as Record<string, unknown>;
           if (b.type === "tool_use") {
+            closeActiveThinking();
             activeTools += 1;
             const callId = String(b.id || `claude_tool_${steps.length + 1}`);
             const name = String(b.name || "tool");
@@ -720,12 +780,23 @@ export async function runExternalCliTurn(
               : extractTextFromContentBlocks(item.content);
           if (text) emitFullTextDiff(text);
         } else if (itemType === "reasoning") {
+          const rText =
+            typeof item.text === "string"
+              ? item.text
+              : extractTextFromContentBlocks(item.summary ?? item.content);
+          if (rText) {
+            appendThinkingChunk(rText);
+          }
+          if (evType === "item.completed") {
+            closeActiveThinking();
+          }
           opts.onStatus?.(isZh ? "Codex 正在推理规划…" : "Codex is reasoning…");
         } else if (
           itemType === "command_execution" ||
           itemType === "mcp_tool_call" ||
           itemType === "file_change"
         ) {
+          closeActiveThinking();
           const done = evType === "item.completed" || item.status === "completed";
           const failed = item.status === "failed" || Boolean(item.exit_code && Number(item.exit_code) !== 0);
           if (evType === "item.started") activeTools += 1;
@@ -790,7 +861,15 @@ export async function runExternalCliTurn(
     // opencode-cli JSONL
     const evType = String(obj.type || "");
     const part = obj.part as Record<string, unknown> | undefined;
-    if (evType === "text" || part?.type === "text") {
+    if (evType === "reasoning" || part?.type === "reasoning") {
+      const rDelta =
+        (typeof obj.delta === "string" && obj.delta) ||
+        (typeof part?.delta === "string" && part.delta) ||
+        (typeof obj.text === "string" && obj.text) ||
+        (typeof part?.text === "string" && part.text) ||
+        "";
+      if (rDelta) appendThinkingChunk(rDelta);
+    } else if (evType === "text" || part?.type === "text") {
       const delta =
         (typeof obj.delta === "string" && obj.delta) ||
         (typeof part?.delta === "string" && part.delta) ||
@@ -802,6 +881,7 @@ export async function runExternalCliTurn(
       if (delta) emitDelta(delta);
       else if (text) emitFullTextDiff(text);
     } else if (evType === "tool_use" || part?.type === "tool") {
+      closeActiveThinking();
       const toolName = String(part?.tool || obj.tool || "tool");
       const callId = String(part?.callID || part?.id || obj.id || `oc_${steps.length + 1}`);
       const partState = part?.state as Record<string, unknown> | undefined;
@@ -834,6 +914,24 @@ export async function runExternalCliTurn(
       if (cache) cacheReadTokens += Number(cache.read || 0) || 0;
     }
   };
+
+  if (opts.signal?.aborted) {
+    return {
+      ok: false,
+      aborted: true,
+      timedOut: false,
+      text: "",
+      sessionId: opts.existingSessionId || "",
+      resumed: false,
+      ttftMs: null,
+      durationMs: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      steps: [],
+      error: isZh ? "已手动中止执行" : "Turn aborted by user",
+    };
+  }
 
   opts.onStatus?.(
     isZh
@@ -916,14 +1014,23 @@ export async function runExternalCliTurn(
     });
 
     let settled = false;
+    let abortSettleTimer: NodeJS.Timeout | null = null;
     const finish = (code: number | null, errMsg?: string) => {
       if (settled) return;
       settled = true;
       clearInterval(watchdogTimer);
+      if (abortSettleTimer) {
+        clearTimeout(abortSettleTimer);
+        abortSettleTimer = null;
+      }
       guardHandle.unregister();
       opts.signal?.removeEventListener("abort", onAbort);
 
       if (lineBuf.trim()) handleJsonLine(lineBuf);
+      const flushedReasoning = reasoningTagFilter.flush();
+      if (flushedReasoning.thinking) appendThinkingChunk(flushedReasoning.thinking);
+      if (flushedReasoning.text && !aborted) emitReplyDelta(flushedReasoning.text);
+      closeActiveThinking();
 
       const resolvedText = (finalText || streamedText || (!sawStructuredEvent ? plainStdoutFallback : "")).trim();
       const ok = !aborted && !timedOut && !errMsg && code === 0;
@@ -975,7 +1082,11 @@ export async function runExternalCliTurn(
 
     const onAbort = () => {
       aborted = true;
-      if (child.pid) void killProcessTree(child.pid, { graceMs: 400 });
+      if (child.pid) void killProcessTree(child.pid, { graceMs: 250 });
+      if (!abortSettleTimer) {
+        abortSettleTimer = setTimeout(() => finish(null), 1_200);
+        abortSettleTimer.unref?.();
+      }
     };
     if (opts.signal) {
       if (opts.signal.aborted) {

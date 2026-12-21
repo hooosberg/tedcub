@@ -27,6 +27,29 @@ export interface ExecutionPhaseContext {
   steps: ExecutionStep[];
 }
 
+/**
+ * Provider-agnostic waterfall visibility rule:
+ * Keeps the compact 4~5 line live activity/thinking waterfall visible before reply text starts,
+ * AND whenever any tool/thinking/SOP step is still actively running (even if an API/Ollama/custom
+ * endpoint streamed brief interim narration before invoking tools).
+ */
+export function shouldShowExecutionWaterfall(ctx: {
+  live: boolean;
+  hasStartedText?: boolean;
+  open?: boolean;
+  steps?: ExecutionStep[];
+}): boolean {
+  if (!ctx.live || ctx.open) return false;
+  if (!ctx.hasStartedText) return true;
+  return Boolean(
+    ctx.steps?.some(
+      (s) =>
+        s.state === "active" &&
+        (s.kind === "tool" || s.kind === "thinking" || s.kind === "sop"),
+    ),
+  );
+}
+
 const PHASE_PHRASES: Record<ExecutionPhase, { zh: string[]; en: string[] }> = {
   boot: {
     zh: [

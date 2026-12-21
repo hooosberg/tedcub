@@ -1197,12 +1197,71 @@ const KNOWN_CHANNEL_ERROR_CODES = new Set<ChannelErrorCode>([
   "CHANNEL_ERROR",
 ]);
 
+/**
+ * Strip noisy HTML error pages (e.g. Cloudflare 530/502/504 boilerplate) down to a concise
+ * single-line diagnostic so chat bubbles, traces, and error classifiers never drown in HTML/JS.
+ */
+export function summarizeChannelErrorDetail(raw: string | null | undefined): string {
+  const collapsed = String(raw || "").replace(/\s+/g, " ").trim();
+  if (!collapsed) return "";
+  if (!/<!doctype\s+html|<html\b/i.test(collapsed)) {
+    return collapsed;
+  }
+
+  const htmlStart = collapsed.search(/<!doctype\s+html|<html\b/i);
+  const prefix = htmlStart > 0 ? collapsed.slice(0, htmlStart).trim() : "";
+  const html = htmlStart >= 0 ? collapsed.slice(htmlStart) : collapsed;
+
+  const titleMatch = html.match(/<title[^>]*>(.*?)<\/title>/i);
+  const rawTitle = titleMatch ? titleMatch[1].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() : "";
+
+  const cfErrCodeMatch =
+    html.match(/<span[^>]*data-translate=["']error["'][^>]*>[^<]*<\/span>\s*<span[^>]*>\s*(\d{3,4})\s*<\/span>/i) ||
+    html.match(/errorCode\s*:\s*(\d{3,4})/i) ||
+    html.match(/\bError\s*(\d{3,4})\b/i);
+  const cfRayMatch = html.match(/Ray ID\s*:\s*([a-z0-9-]+)/i);
+  const isCfTunnel1033 =
+    /cloudflare tunnel error/i.test(rawTitle) ||
+    /cloudflare tunnel error/i.test(html) ||
+    cfErrCodeMatch?.[1] === "1033";
+
+  const parts: string[] = [];
+  if (prefix) parts.push(prefix);
+  if (rawTitle) {
+    parts.push(rawTitle);
+  } else if (isCfTunnel1033) {
+    parts.push("Cloudflare Tunnel error");
+  }
+  if (cfErrCodeMatch && !parts.join(" ").includes(`Error ${cfErrCodeMatch[1]}`)) {
+    parts.push(`Error ${cfErrCodeMatch[1]}`);
+  }
+  if (cfRayMatch) {
+    parts.push(`Ray ID: ${cfRayMatch[1]}`);
+  }
+
+  let summary = parts.join(" · ").trim();
+  if (!summary) {
+    summary = html.replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+  if (isCfTunnel1033) {
+    summary = `${summary} — tunnel origin offline`;
+  }
+  if (summary.length > 260) {
+    summary = `${summary.slice(0, 257).trimEnd()}...`;
+  }
+  return summary;
+}
+
 export function classifyChannelError(input: {
   error?: string | null;
   timedOut?: boolean;
 }): ChannelErrorCode {
   if (input.timedOut) return "TIMEOUT";
-  const msg = String(input.error || "").trim();
+  const msg = summarizeChannelErrorDetail(input.error);
   if (!msg) return "CHANNEL_ERROR";
   const alreadyTagged = msg.match(/^\[CHANNEL_ERROR\s*·\s*[^·\]]+\s*·\s*([A-Z0-9_]+)\]/);
   if (alreadyTagged && KNOWN_CHANNEL_ERROR_CODES.has(alreadyTagged[1] as ChannelErrorCode)) {
@@ -1243,7 +1302,7 @@ export function classifyChannelError(input: {
   if (/enoent|command not found|未安装|not installed/i.test(msg)) {
     return "CLI_NOT_INSTALLED";
   }
-  if (/未运行|not running|econnrefused/i.test(msg)) {
+  if (/未运行|not running|econnrefused|\b530\b|cloudflare tunnel error|error\s*1033|origin dns error|error\s*1016/i.test(msg)) {
     return "SERVICE_NOT_RUNNING";
   }
   if (/(?:tls|ssl)\s+handshake\s+timeout|timeout|timed out|超时/i.test(msg)) {
@@ -1262,7 +1321,7 @@ export function formatStructuredChannelError(input: {
   timedOut?: boolean;
 }): StructuredChannelError {
   const code = classifyChannelError({ error: input.error, timedOut: input.timedOut });
-  const rawDetail = String(input.error || "").replace(/\s+/g, " ").trim();
+  const rawDetail = summarizeChannelErrorDetail(input.error);
   const detail = rawDetail || (input.timedOut ? "Request timed out" : "Channel request failed");
   return {
     code,

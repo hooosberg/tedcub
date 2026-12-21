@@ -42,7 +42,9 @@ export function createWorkspaceHost(deps: WorkspaceHostDeps): WorkspaceHost {
   const { kernel, engine, activeTurnHub } = deps;
   return {
     dispatch(req) {
-      const model = engine.getActiveModelInfo().model;
+      const model =
+        engine.getRoomActiveModelInfo?.(req.targetRoomId).model ??
+        engine.getActiveModelInfo().model;
       const run = activeTurnHub.createRun(req.targetRoomId, req.text, undefined, model, {
         source: "dispatch",
       });

@@ -19,6 +19,7 @@ import type { CoreCapabilitiesManager } from "./core-capabilities.js";
 import { callTedcubTool, listTedcubToolSurface, type TedcubToolSurfaceContext } from "./mcp-bridge.js";
 import { getCapabilitiesPlatformAdapter } from "./platform/index.js";
 import { killProcessTree, processGuard } from "./process-guard.js";
+import { racePromiseWithAbort } from "./reasoning-stream-filter.js";
 
 /** Short Chinese timeline labels for surface tools (purely cosmetic; unknown names fall back to the raw name). */
 const SURFACE_LABELS: Record<string, string> = {
@@ -490,6 +491,12 @@ export function createNativeSopTools(
       "在本机执行一条 shell 命令（受授权闸门、敏感路径防火墙与危险命令黑名单约束），返回退出码与输出尾部。用于跑构建、测试、脚本、git 查询等；单次默认 120s 上限（最大 600s），更久的渲染/构建请用 `node \"$TEDCUB_DETACH_SCRIPT\" --log <日志> -- <命令>` 脱离启动后配合 tedcub_schedule(purpose=\"self_check\") 复查。严禁自行杀掉或重启 Tedcub（后端改动请调 tedcub_restart_core）。",
     parameters: RunCommandSchema,
     execute: async (_id, params: Static<typeof RunCommandSchema>, signal?: AbortSignal) => {
+      if (signal?.aborted) {
+        return {
+          content: [{ type: "text", text: `$ ${params.command}\n[已中止，未启动命令]` }],
+          details: { ok: false, exitCode: null, aborted: true },
+        };
+      }
       const baseDir = kernel.resolveDefaultWorkDir(roomId) || os.homedir();
       const cwd = params.cwd ? expandLocalPath(params.cwd, baseDir) : baseDir;
       const timeoutMs = Math.min(Math.max(params.timeoutSeconds ?? 120, 5), 600) * 1000;
@@ -498,7 +505,9 @@ export function createNativeSopTools(
       return await new Promise((resolve) => {
         let out = "";
         let timedOut = false;
+        let aborted = false;
         let settled = false;
+        let abortFinishTimer: NodeJS.Timeout | null = null;
         const child = spawn(shellSpec.command, shellSpec.args, {
           cwd,
           detached: shellSpec.detached,
@@ -527,29 +536,45 @@ export function createNativeSopTools(
           detail: `run_command:${params.command.slice(0, 60)}`,
           terminate: () => kill(200),
         });
-        const timer = setTimeout(() => {
-          timedOut = true;
-          kill(300);
-        }, timeoutMs);
-        const onAbort = () => kill(200);
-        signal?.addEventListener("abort", onAbort, { once: true });
         const finish = (code: number | null, errMsg?: string) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          if (abortFinishTimer) {
+            clearTimeout(abortFinishTimer);
+            abortFinishTimer = null;
+          }
           guard.unregister();
           signal?.removeEventListener("abort", onAbort);
           const tail = out.length > 12_000 ? `…(前略 ${out.length - 12_000} 字符)\n${out.slice(-12_000)}` : out;
           const status = errMsg
             ? `启动失败：${errMsg}`
-            : timedOut
-              ? `超时 ${Math.round(timeoutMs / 1000)}s 已终止`
-              : `退出码 ${code}`;
+            : aborted
+              ? "已中止"
+              : timedOut
+                ? `超时 ${Math.round(timeoutMs / 1000)}s 已终止`
+                : `退出码 ${code}`;
           resolve({
             content: [{ type: "text", text: `$ ${params.command}\n[${status}] (cwd: ${cwd})\n${tail}`.trim() }],
-            details: { ok: !errMsg && !timedOut && code === 0, exitCode: code, timedOut },
+            details: { ok: !errMsg && !aborted && !timedOut && code === 0, exitCode: code, timedOut, aborted },
           });
         };
+        const timer = setTimeout(() => {
+          timedOut = true;
+          kill(300);
+        }, timeoutMs);
+        const onAbort = () => {
+          aborted = true;
+          kill(150);
+          if (!abortFinishTimer) {
+            abortFinishTimer = setTimeout(() => finish(null), 800);
+            abortFinishTimer.unref?.();
+          }
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) {
+          onAbort();
+        }
         child.on("error", (err) => finish(null, err.message));
         child.on("close", (code) => finish(code));
       });
@@ -577,8 +602,25 @@ export function createNativeSopTools(
       label: SURFACE_LABELS[def.name] || def.name,
       description: def.description,
       parameters: Type.Unsafe<Record<string, unknown>>(def.inputSchema),
-      execute: async (_id: string, rawParams: unknown) => {
-        const res = await callTedcubTool(kernel, def.name, (rawParams || {}) as Record<string, unknown>, surfaceCtx);
+      execute: async (_id: string, rawParams: unknown, signal?: AbortSignal) => {
+        if (signal?.aborted) {
+          return {
+            content: [{ type: "text" as const, text: "已中止，未继续执行工具" }],
+            details: { ok: false, aborted: true },
+          };
+        }
+        const raced = await racePromiseWithAbort(
+          callTedcubTool(kernel, def.name, (rawParams || {}) as Record<string, unknown>, surfaceCtx),
+          signal,
+          { graceMs: 0 },
+        );
+        if (!raced.settled) {
+          return {
+            content: [{ type: "text" as const, text: "已中止工具调用" }],
+            details: { ok: false, aborted: true },
+          };
+        }
+        const res = raced.value;
         return {
           content: [{ type: "text" as const, text: res.text || (res.ok ? "OK" : "调用失败") }],
           details: { ok: res.ok },

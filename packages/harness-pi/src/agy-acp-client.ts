@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { racePromiseWithAbort } from "./reasoning-stream-filter.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -1266,7 +1267,29 @@ export async function runAgyAcpTurn(
     );
 
     try {
-      await daemon.ensureReady();
+      const readyRace = await racePromiseWithAbort(daemon.ensureReady(), opts.signal, {
+        graceMs: 0,
+        onAbort: () => daemon.markTainted(),
+      });
+      if (!readyRace.settled) {
+        abortedByUser = true;
+        return {
+          result: {
+            ok: false,
+            aborted: true,
+            text: "",
+            sessionId: conversationId,
+            resumed,
+            ttftMs: null,
+            durationMs: Date.now() - startedAt,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            steps: finalizeSteps(false),
+            error: "用户已停止生成",
+          },
+        };
+      }
     } catch (bootErr) {
       return {
         fallbackRecommended: true,
@@ -1324,15 +1347,39 @@ export async function runAgyAcpTurn(
     );
     if (resumed && opts.existingSessionId) {
       try {
-        const res = await daemon.call(
-          "session/resume",
-          {
-            sessionId: opts.existingSessionId,
-            cwd,
-            mcpServers: mcpServersPayload,
-          },
-          20_000,
+        const resRace = await racePromiseWithAbort(
+          daemon.call(
+            "session/resume",
+            {
+              sessionId: opts.existingSessionId,
+              cwd,
+              mcpServers: mcpServersPayload,
+            },
+            20_000,
+          ),
+          opts.signal,
+          { graceMs: 0, onAbort: () => daemon.markTainted() },
         );
+        if (!resRace.settled) {
+          abortedByUser = true;
+          return {
+            result: {
+              ok: false,
+              aborted: true,
+              text: "",
+              sessionId: conversationId,
+              resumed,
+              ttftMs: null,
+              durationMs: Date.now() - startedAt,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              steps: finalizeSteps(false),
+              error: "用户已停止生成",
+            },
+          };
+        }
+        const res = resRace.value;
         conversationId = res?.sessionId || opts.existingSessionId;
       } catch (resumeErr) {
         // Return clean zero-output failure so ChatSopEngine triggers its lossless sliding-window retry
@@ -1353,14 +1400,38 @@ export async function runAgyAcpTurn(
         };
       }
     } else {
-      const created = await daemon.call(
-        "session/new",
-        {
-          cwd,
-          mcpServers: mcpServersPayload,
-        },
-        30_000,
+      const createRace = await racePromiseWithAbort(
+        daemon.call(
+          "session/new",
+          {
+            cwd,
+            mcpServers: mcpServersPayload,
+          },
+          30_000,
+        ),
+        opts.signal,
+        { graceMs: 0, onAbort: () => daemon.markTainted() },
       );
+      if (!createRace.settled) {
+        abortedByUser = true;
+        return {
+          result: {
+            ok: false,
+            aborted: true,
+            text: "",
+            sessionId: conversationId,
+            resumed,
+            ttftMs: null,
+            durationMs: Date.now() - startedAt,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            steps: finalizeSteps(false),
+            error: "用户已停止生成",
+          },
+        };
+      }
+      const created = createRace.value;
       conversationId = created?.sessionId || "";
       if (!conversationId) {
         throw new Error("ACP session/new 未返回 sessionId");
@@ -1370,29 +1441,75 @@ export async function runAgyAcpTurn(
     // 2. Pin model & optional reasoning effort
     const targetModel = opts.model || "gemini-helium-high";
     try {
-      await daemon.call(
-        "session/set_model",
-        {
-          sessionId: conversationId,
-          modelId: targetModel,
-        },
-        10_000,
+      const modelRace = await racePromiseWithAbort(
+        daemon.call(
+          "session/set_model",
+          {
+            sessionId: conversationId,
+            modelId: targetModel,
+          },
+          10_000,
+        ),
+        opts.signal,
+        { graceMs: 0, onAbort: () => daemon.markTainted() },
       );
+      if (!modelRace.settled) {
+        abortedByUser = true;
+        return {
+          result: {
+            ok: false,
+            aborted: true,
+            text: "",
+            sessionId: conversationId,
+            resumed,
+            ttftMs: null,
+            durationMs: Date.now() - startedAt,
+            inputTokens: 0,
+            outputTokens: 0,
+            cacheReadTokens: 0,
+            steps: finalizeSteps(false),
+            error: "用户已停止生成",
+          },
+        };
+      }
     } catch {
       // Best-effort: continue with session default if custom slug is not recognized
     }
 
     if (opts.effort) {
       try {
-        await daemon.call(
-          "session/set_config_option",
-          {
-            sessionId: conversationId,
-            configId: "thought_level",
-            value: opts.effort,
-          },
-          10_000,
+        const effortRace = await racePromiseWithAbort(
+          daemon.call(
+            "session/set_config_option",
+            {
+              sessionId: conversationId,
+              configId: "thought_level",
+              value: opts.effort,
+            },
+            10_000,
+          ),
+          opts.signal,
+          { graceMs: 0, onAbort: () => daemon.markTainted() },
         );
+        if (!effortRace.settled) {
+          abortedByUser = true;
+          return {
+            result: {
+              ok: false,
+              aborted: true,
+              text: "",
+              sessionId: conversationId,
+              resumed,
+              ttftMs: null,
+              durationMs: Date.now() - startedAt,
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadTokens: 0,
+              steps: finalizeSteps(false),
+              error: "用户已停止生成",
+            },
+          };
+        }
       } catch {
         // Ignore if model does not expose thought_level config option
       }
@@ -2112,14 +2229,14 @@ export async function runAgyAcpTurn(
         unregisterPermissionHandler = null;
         opts.onStatus?.("正在停止执行…");
         const reasonStr = String((opts.signal as { reason?: unknown } | undefined)?.reason || "");
-        const isForcedRoomTermination = /room_|whitelist|shutdown|deleted|cleared|archived/i.test(
+        const isForcedRoomTermination = /force|room_|whitelist|shutdown|deleted|cleared|archived/i.test(
           reasonStr,
         );
         daemon.notify("session/cancel", { sessionId: conversationId });
         if (isForcedRoomTermination) {
           daemon.markTainted();
         }
-        scheduleCancelGrace("aborted", isForcedRoomTermination ? 350 : 2_500);
+        scheduleCancelGrace("aborted", isForcedRoomTermination ? 200 : 1_200);
       };
       if (opts.signal) {
         if (opts.signal.aborted) {
