@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
+    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B 专属本地模型</a> ·
     <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot 具身机器人仓</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
   </p>
@@ -330,6 +331,7 @@ npm run package:windows:zip
 
 - **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页学术版](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [可复现基准脚本 (`paper/`)](./paper)）
 - **底层协议、具身兄弟仓与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由、6 层抗投毒治理与断点续跑规范） · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot)（真物理 MuJoCo 具身智能工作台与三赛道基准 · [产品页](https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（[GitHub](https://github.com/hooosberg/AgentLimb)，MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
+- **专属离线本地模型（`Tedcub-9B`）**：[**`hooosberg/tedcub-9b`**](https://github.com/hooosberg/tedcub-9b)（[Hugging Face 权重](https://huggingface.co/hooosberg/tedcub-9b)，Apache-2.0）— 基于 `Qwen/Qwen3.5-9B`（`bf16` LoRA → `Q4_K_M` GGUF，`5.43 GiB`）针对 Tedcub 完整长骨架、`SOP.md`（`run.yaml` / `trails.log`）与 `AgentLimb` 工具调用专项微调（`num_ctx 16384`，16 GB Apple Silicon 实测约占 5 GB 显存），一键运行：`ollama run hf.co/hooosberg/tedcub-9b:Q4_K_M`。
 - **同作者生态项目与桌面工具**：
   <table>
     <tr>

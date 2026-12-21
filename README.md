@@ -19,6 +19,7 @@
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
+    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B (Local Model)</a> ·
     <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot (Embodied)</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
   </p>
@@ -329,6 +330,7 @@ npm run package:windows:zip
 
 - **Joint Technical Report (v3.1)**: [*Procedural Long-Term Memory Meets Bounded Context Economics: Co-Designing `SOP.md` and `Tedcub`*](./paper/SOP_Tedcub_Technical_Report_EN.md) ([Web Edition](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [中文版](./paper/SOP_Tedcub_Technical_Report_CN.md) · [Reproducible Benchmarks (`paper/`)](./paper))
 - **Core Protocol, Embodied Sibling & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing, 6-layer anti-poisoning governance & `run.yaml` checkpoints) · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot) (real-physics MuJoCo embodied workbench & 3-track benchmark · [Overview](https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) ([GitHub](https://github.com/hooosberg/AgentLimb), MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
+- **Dedicated Offline Local Model (`Tedcub-9B`)**: [**`hooosberg/tedcub-9b`**](https://github.com/hooosberg/tedcub-9b) ([Hugging Face Weights](https://huggingface.co/hooosberg/tedcub-9b), Apache-2.0) — domain-specialized `Qwen/Qwen3.5-9B` (`bf16` LoRA → `Q4_K_M` GGUF, `5.43 GiB`) tuned directly on full-length Tedcub runtime skeletons, `SOP.md` (`run.yaml`, `trails.log`), and `AgentLimb` tool calls (`num_ctx 16384`, ~5 GB VRAM on 16 GB Apple Silicon): `ollama run hf.co/hooosberg/tedcub-9b:Q4_K_M`.
 - **Companion Projects by Hooosberg**:
   <table>
     <tr>
