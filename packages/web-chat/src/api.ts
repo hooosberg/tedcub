@@ -2143,6 +2143,17 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  refreshProviderModuleModels: (id: LlmProviderMode) =>
+    jsonFetch<{
+      ok: boolean;
+      id: LlmProviderMode;
+      models: string[];
+      modules: ProviderModulePublicState[];
+      llm: HealthInfo["llm"];
+    }>(`/api/config/llm/modules/${encodeURIComponent(id)}/refresh-models`, {
+      method: "POST",
+    }),
+
   installProviderModuleStream: async (
     id: "zengate" | "ninerouter",
     payload: { forceReinstall?: boolean; lang?: "zh" | "en"; activateAsDefault?: boolean },

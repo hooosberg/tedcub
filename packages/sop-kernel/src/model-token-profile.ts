@@ -152,7 +152,7 @@ const MODEL_PROFILE_RULES: ModelProfileRule[] = [
     id: "openai-gpt",
     familyLabel: "OpenAI GPT / Codex",
     providerMatch: /^codex-cli$/i,
-    modelMatch: /\b(?:gpt-[45](?:o)?|codex|o1|o3|o4)\b/i,
+    modelMatch: /\b(?:gpt-[456](?:o)?|codex|o1|o3|o4)\b/i,
     recommendedSoftTokenLimit: 60000,
     contextTier: "large-200k+",
     referenceInputUsdPer1M: 2.0,

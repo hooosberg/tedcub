@@ -245,6 +245,7 @@ export function LlmSettingsDialog({
     error?: string;
   } | null>(null);
   const [ollamaCustomModel, setOllamaCustomModel] = useState("");
+  const [cliCustomModel, setCliCustomModel] = useState("");
   const ollamaPullAbortRef = useRef<AbortController | null>(null);
 
   const [gatewayInstallState, setGatewayInstallState] = useState<{
@@ -459,6 +460,26 @@ export function LlmSettingsDialog({
     setModuleNotice(null);
     try {
       await onRefreshHealth?.();
+    } finally {
+      setRecheckingId(null);
+    }
+  };
+
+  const handleRefreshCliModels = async (id: LlmProviderMode) => {
+    setRecheckingId(id);
+    setModuleNotice(null);
+    try {
+      const res = await api.refreshProviderModuleModels(id);
+      await onRefreshHealth?.();
+      setModuleNotice({
+        id,
+        kind: "ok",
+        text: isZh
+          ? `已同步模型列表（当前 ${res.models.length} 个可用）`
+          : `Model list refreshed (${res.models.length} available)`,
+      });
+    } catch (err) {
+      setModuleNotice({ id, kind: "warn", text: (err as Error).message });
     } finally {
       setRecheckingId(null);
     }
@@ -1289,6 +1310,22 @@ export function LlmSettingsDialog({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-1.5">
+                    {(id === "claude-cli" || id === "codex-cli" || id === "opencode-cli") && (
+                      <button
+                        type="button"
+                        disabled={isRechecking || isBusy}
+                        onClick={() => void handleRefreshCliModels(id)}
+                        title={
+                          isZh
+                            ? "从本机 CLI 重新发现可用模型列表"
+                            : "Refresh available models from local CLI"
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${isRechecking ? "animate-spin" : ""}`} />
+                        <span>{isZh ? "刷新模型" : "Refresh"}</span>
+                      </button>
+                    )}
                     {isScriptInstallableGateway && (
                       <button
                         type="button"
@@ -1323,6 +1360,47 @@ export function LlmSettingsDialog({
                     )}
                   </div>
                 </div>
+
+                {(id === "gemini-cli" ||
+                  id === "claude-cli" ||
+                  id === "codex-cli" ||
+                  id === "opencode-cli") && (
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      value={cliCustomModel}
+                      onChange={(e) => setCliCustomModel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && cliCustomModel.trim()) {
+                          e.preventDefault();
+                          const next = cliCustomModel.trim();
+                          setCliCustomModel("");
+                          void handleChangeModuleDefaultModel(id, next);
+                        }
+                      }}
+                      disabled={isBusy}
+                      placeholder={
+                        isZh
+                          ? "自定义模型 ID（如 gpt-6.3-astra / claude-fable-5-1[1m]）"
+                          : "Custom model ID (e.g. gpt-6.3-astra)"
+                      }
+                      className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-2 py-1 font-mono text-[11px] outline-none focus:border-blue-500"
+                    />
+                    <button
+                      type="button"
+                      disabled={isBusy || !cliCustomModel.trim()}
+                      onClick={() => {
+                        const next = cliCustomModel.trim();
+                        if (!next) return;
+                        setCliCustomModel("");
+                        void handleChangeModuleDefaultModel(id, next);
+                      }}
+                      className="shrink-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                    >
+                      {isZh ? "设为默认模型" : "Apply"}
+                    </button>
+                  </div>
+                )}
 
                 {thisGatewayInstall && (
                   <div className="overflow-hidden rounded-xl border border-slate-800/85 bg-[#0d1117] text-slate-100">

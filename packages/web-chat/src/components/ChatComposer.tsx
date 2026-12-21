@@ -300,6 +300,7 @@ export function ChatComposer({
     error?: string;
   } | null>(null);
   const [ollamaCustomModel, setOllamaCustomModel] = useState("");
+  const [cliCustomModel, setCliCustomModel] = useState("");
   const ollamaPullAbortRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
@@ -1188,7 +1189,7 @@ export function ChatComposer({
                         ? `当前模块：${providerShortLabel} · 模型：${activeModelId} · 点击随时切换`
                         : `Module: ${providerShortLabel} · Model: ${activeModelId} · Click to switch`
                     }
-                    className="inline-flex h-8 min-w-0 max-w-[230px] items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
+                    className="inline-flex h-8 min-w-0 max-w-full items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
                     {switchingModel ? (
                       <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -1206,7 +1207,7 @@ export function ChatComposer({
                         {providerShortLabel}
                       </span>
                     )}
-                    <span className="truncate">{activeModelId}</span>
+                    <span className="min-w-0 truncate">{activeModelId}</span>
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
                   </button>
                 </Popover.Trigger>
@@ -1446,6 +1447,47 @@ export function ChatComposer({
                             </div>
                           </div>
                         </>
+                      )}
+
+                      {/* External CLI custom model slug input */}
+                      {(viewingModuleId === "gemini-cli" ||
+                        viewingModuleId === "claude-cli" ||
+                        viewingModuleId === "codex-cli" ||
+                        viewingModuleId === "opencode-cli") && (
+                        <div className="mt-1.5 border-t border-slate-100 px-1 pt-1.5">
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              value={cliCustomModel}
+                              onChange={(e) => setCliCustomModel(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" && cliCustomModel.trim()) {
+                                  e.preventDefault();
+                                  const next = cliCustomModel.trim();
+                                  setCliCustomModel("");
+                                  void handlePickModel(next, viewingModuleId);
+                                }
+                              }}
+                              placeholder={
+                                isZh ? "输入自定义模型 ID…" : "Custom model slug…"
+                              }
+                              className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50/70 px-2 py-1 font-mono text-[10.5px] text-slate-700 outline-none focus:border-blue-400 focus:bg-white"
+                            />
+                            <button
+                              type="button"
+                              disabled={!cliCustomModel.trim()}
+                              onClick={() => {
+                                const next = cliCustomModel.trim();
+                                if (!next) return;
+                                setCliCustomModel("");
+                                void handlePickModel(next, viewingModuleId);
+                              }}
+                              className="inline-flex shrink-0 items-center rounded-lg bg-slate-900 px-2 py-1 text-[10.5px] font-medium text-white hover:bg-slate-800 disabled:opacity-40"
+                            >
+                              {isZh ? "切换" : "Use"}
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
 

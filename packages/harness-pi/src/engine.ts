@@ -87,6 +87,7 @@ import {
   runExternalCliTurn,
   type GenericExternalCliProvider,
 } from "./external-cli.js";
+import { getExternalCliModels } from "./external-cli-models.js";
 import {
   isExternalCliMode,
   type ProviderPluginId,
@@ -1710,7 +1711,7 @@ export class ChatSopEngine {
         const baseModels =
           id === "gemini-cli"
             ? getAgyCliModels()
-            : descriptor.presetModels || [descriptor.defaultModel];
+            : getExternalCliModels(id);
         const models = Array.from(
           new Set([...baseModels, ...(slot?.defaultModel ? [slot.defaultModel] : [])].filter(Boolean)),
         );

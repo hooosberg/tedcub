@@ -40,6 +40,7 @@ import {
   IosSimulatorPluginManager,
   isManagerRoom,
   processGuard,
+  refreshExternalCliModels,
   resourceGate,
   stopAllManagedServicesSync,
   type CoreCapabilityId,
@@ -76,8 +77,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.41";
-  let build = "049";
+  let version = "0.1.42";
+  let build = "050";
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(prototypeRoot, "package.json"), "utf8")) as {
       version?: string;
@@ -3845,6 +3846,27 @@ app.patch("/api/config/llm/modules/:id", async (c) => {
   });
 });
 
+app.post("/api/config/llm/modules/:id/refresh-models", async (c) => {
+  const id = normalizeEngineMode(c.req.param("id"));
+  if (id === "claude-cli" || id === "codex-cli" || id === "opencode-cli") {
+    const models = await refreshExternalCliModels(id);
+    return c.json({
+      ok: true,
+      id,
+      models,
+      modules: engine.getModulesPublicState(),
+      llm: engine.getLlmPublicConfig(),
+    });
+  }
+  return c.json({
+    ok: true,
+    id,
+    models: engine.getModulesPublicState().find((m) => m.id === id)?.models || [],
+    modules: engine.getModulesPublicState(),
+    llm: engine.getLlmPublicConfig(),
+  });
+});
+
 app.post("/api/config/llm/modules/:id/install", async (c) => {
   const rawId = c.req.param("id");
   if (rawId !== "zengate" && rawId !== "ninerouter") {
@@ -4254,7 +4276,7 @@ app.post("/api/token-optimization/open-calibrator", async (c) => {
   const telemetry = summarizeModelTraceTelemetry(traces, llm.mode, llm.model);
   const profile = tokenOptimization.profile;
   const isClaude = /\bclaude\b/i.test(llm.model || "") || llm.mode === "claude-cli";
-  const isCodex = /\b(?:gpt-5|codex)\b/i.test(llm.model || "") || llm.mode === "codex-cli";
+  const isCodex = /\b(?:gpt-[56]|codex)\b/i.test(llm.model || "") || llm.mode === "codex-cli";
 
   const observedPRewrite = telemetry.avgFirstStepTokens > 0 ? telemetry.avgFirstStepTokens : 22_000;
   const observedGrowth = telemetry.avgStepGrowthTokens > 0 ? telemetry.avgStepGrowthTokens : 2_139;

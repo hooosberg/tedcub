@@ -28,12 +28,20 @@ export const AGY_PLUGIN_PRESET_MODELS = [
 ];
 
 export const CLAUDE_CLI_PRESET_MODELS = [
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
+  "claude-haiku-5-5",
+  "claude-fable-5-1[1m]",
   "claude-sonnet-4-5",
   "claude-opus-4-1",
   "claude-haiku-4-5",
 ];
 
 export const CODEX_CLI_PRESET_MODELS = [
+  "gpt-6-luna",
+  "gpt-6.2-sol",
+  "gpt-6.1-sol",
+  "gpt-5.6-luna",
   "gpt-5.3-codex",
   "gpt-5.2-codex",
   "o4-mini",
