@@ -178,10 +178,24 @@
   animation: thinking-phrase-swap 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+@keyframes tedcub-neural-flow {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.tedcub-neural-flow {
+  animation: tedcub-neural-flow 1.35s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .stream-token-fade,
   .thinking-line-enter,
-  .thinking-phrase-swap {
+  .thinking-phrase-swap,
+  .tedcub-neural-flow {
     animation: none;
   }
 }
@@ -190,7 +204,8 @@
 html[data-tedcub-occluded="true"] .chat-typing-cursor,
 html[data-tedcub-occluded="true"] .thinking-shimmer-text,
 html[data-tedcub-occluded="true"] .thinking-caret,
-html[data-tedcub-occluded="true"] .animate-pulse {
+html[data-tedcub-occluded="true"] .animate-pulse,
+html[data-tedcub-occluded="true"] .tedcub-neural-flow {
   animation-play-state: paused !important;
 }
 

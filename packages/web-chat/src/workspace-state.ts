@@ -31,7 +31,9 @@ const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "about",
 ]);
 
-export type RailSectionId = "chats" | "contacts" | "token-opt";
+export type RailSectionId = "chats" | "contacts" | "token-opt" | "sop-memory";
+
+export type SopMemoryTabId = "loop" | "memory" | "topology";
 
 export interface SelectedContactRef {
   kind: "persona" | "room";
@@ -49,7 +51,7 @@ export type PersistedStage =
     };
 
 export interface SettingsSubTabState {
-  dashboard: "overview" | "memory" | "kernel";
+  dashboard: "overview" | "memory" | "kernel" | "topology";
   sop: "hub" | "sop";
   plugins: "ui" | "pi";
   archive: "trash" | "dataset";
@@ -58,6 +60,7 @@ export interface SettingsSubTabState {
 export interface PersistedWorkspaceState {
   version: 1;
   rail?: RailSectionId;
+  sopMemoryTab?: SopMemoryTabId;
   selectedContact?: SelectedContactRef | null;
   stage: PersistedStage;
   settings: {
@@ -100,7 +103,11 @@ function sanitizeSettingsTab(value: unknown): SettingsTabId {
 function sanitizeSubTabs(raw: unknown): SettingsSubTabState {
   const obj = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
   const dashboard =
-    obj.dashboard === "memory" || obj.dashboard === "kernel" ? obj.dashboard : "overview";
+    obj.dashboard === "memory" ||
+    obj.dashboard === "kernel" ||
+    obj.dashboard === "topology"
+      ? obj.dashboard
+      : "overview";
   return {
     dashboard,
     sop: obj.sop === "sop" ? "sop" : "hub",
@@ -212,7 +219,15 @@ function parseWorkspaceState(raw: string | null): PersistedWorkspaceState | null
         ? "contacts"
         : parsed.rail === "token-opt"
           ? "token-opt"
-          : "chats";
+          : parsed.rail === "sop-memory"
+            ? "sop-memory"
+            : "chats";
+    const sopMemoryTab: SopMemoryTabId | undefined =
+      parsed.sopMemoryTab === "loop" ||
+      parsed.sopMemoryTab === "memory" ||
+      parsed.sopMemoryTab === "topology"
+        ? parsed.sopMemoryTab
+        : undefined;
     const rawContact = parsed.selectedContact as Record<string, unknown> | null | undefined;
     const selectedContact: SelectedContactRef | null =
       rawContact &&
@@ -226,6 +241,7 @@ function parseWorkspaceState(raw: string | null): PersistedWorkspaceState | null
     return {
       version: 1,
       rail,
+      sopMemoryTab,
       selectedContact,
       stage,
       settings,

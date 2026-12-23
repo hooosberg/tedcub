@@ -8,9 +8,10 @@ import {
   ChevronRight,
   Cpu,
   FolderSync,
+  GitBranch,
   Layers,
+  Maximize2,
   RefreshCw,
-  Search,
   Server,
   Sparkles,
   Trash2,
@@ -22,15 +23,16 @@ import {
   type SopHubSnapshot,
   type ToolErrorLogEntry,
   type TrailEntry,
-  type TrailSign,
   type TurnTrace,
   type VirtualRoom,
 } from "../api";
 import { useAppPreferences } from "../preferences";
 import type { UiPluginId, UiPluginStateMap } from "../plugins";
 import { shellBridge, type OsShellInfo } from "../shell-bridge";
+import { MemoryRulesView } from "./MemoryRulesView";
+import { SopTopologyTab } from "./SopTopologyTab";
 
-export type DashboardSubTab = "overview" | "memory" | "kernel";
+export type DashboardSubTab = "overview" | "memory" | "kernel" | "topology";
 
 const OVERLAPPING_EXTERNAL_MCPS = new Set([
   "sop-md",
@@ -53,6 +55,8 @@ export function SystemDashboardPanel({
   onForceRollover,
   onClearTraces,
   onSynced,
+  onStartAiGuide,
+  onOpenSopMemoryFullscreen,
 }: {
   open: boolean;
   activeSubTab: DashboardSubTab;
@@ -67,6 +71,8 @@ export function SystemDashboardPanel({
   onForceRollover: () => Promise<void>;
   onClearTraces: () => Promise<void>;
   onSynced: (msg: string, ok: boolean) => void;
+  onStartAiGuide?: (prompt: string, title?: string, targetPersonaId?: string | null) => void;
+  onOpenSopMemoryFullscreen?: (tab: "memory" | "topology") => void;
 }) {
   const { language } = useAppPreferences();
   const isZh = language !== "en";
@@ -76,8 +82,6 @@ export function SystemDashboardPanel({
   const [confirmClearTraces, setConfirmClearTraces] = useState(false);
   const [clearingTraces, setClearingTraces] = useState(false);
 
-  const [sopFilter, setSopFilter] = useState("");
-  const [showAllSopNodes, setShowAllSopNodes] = useState(false);
   const [inlineNotice, setInlineNotice] = useState<string | null>(null);
 
   const [piSnap, setPiSnap] = useState<PiCapabilitiesSnapshot | null>(null);
@@ -131,26 +135,6 @@ export function SystemDashboardPanel({
     void loadKernelSnapshot();
   }, [open, activeSubTab, loadKernelSnapshot]);
 
-  const activeSegment = room?.segments.find((s) => s.segmentId === room.activeSegmentId);
-  const softLimit = health?.kernelConfig.rolloverSoftTokenLimit ?? 60000;
-  const segTokens = activeSegment?.estimatedTokens ?? 0;
-  const meterPercent = Math.min(100, Math.round((segTokens / Math.max(1, softLimit)) * 100));
-
-  const filteredSopNodes = useMemo(() => {
-    const nodes = hub?.nodes || [];
-    const q = sopFilter.trim().toLowerCase();
-    if (!q) return nodes;
-    return nodes.filter(
-      (n) =>
-        n.id.toLowerCase().includes(q) ||
-        (n.title || "").toLowerCase().includes(q) ||
-        n.relPath.toLowerCase().includes(q),
-    );
-  }, [hub?.nodes, sopFilter]);
-
-  const visibleSopNodes =
-    sopFilter.trim() || showAllSopNodes ? filteredSopNodes : filteredSopNodes.slice(0, 8);
-
   const activeProvider = useMemo(
     () => piSnap?.providerPlugins?.find((p) => p.active || p.id === engineMode) ?? null,
     [piSnap, engineMode],
@@ -158,14 +142,6 @@ export function SystemDashboardPanel({
   const isHostCliMode = activeProvider
     ? activeProvider.kind === "external-agent"
     : ["gemini-cli", "claude-cli", "codex-cli", "opencode-cli"].includes(engineMode);
-
-  const signBadgeClass = (sign: TrailSign) => {
-    if (sign === "x") return "bg-rose-100 text-rose-700";
-    if (sign === "~") return "bg-amber-100 text-amber-800";
-    if (sign === "-") return "bg-orange-100 text-orange-700";
-    if (sign === "!") return "bg-violet-100 text-violet-700";
-    return "bg-emerald-100 text-emerald-700";
-  };
 
   const handleSyncLocalDev = async () => {
     setSyncingLocal(true);
@@ -183,6 +159,14 @@ export function SystemDashboardPanel({
       setSyncingLocal(false);
     }
   };
+
+  const sopTopologyEnabled = pluginStates["sop-consolidation"] !== false;
+
+  useEffect(() => {
+    if (!sopTopologyEnabled && activeSubTab === "topology") {
+      onSubTabChange("overview");
+    }
+  }, [sopTopologyEnabled, activeSubTab, onSubTabChange]);
 
   const subTabs: Array<{
     id: DashboardSubTab;
@@ -206,13 +190,22 @@ export function SystemDashboardPanel({
       label: isZh ? "内核骨架" : "Kernel",
       icon: Cpu,
     },
+    ...(sopTopologyEnabled
+      ? [
+          {
+            id: "topology" as DashboardSubTab,
+            label: isZh ? "SOP 图谱" : "SOP Graph",
+            icon: GitBranch,
+          },
+        ]
+      : []),
   ];
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       {/* Compact Secondary Tab Strip */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-6 py-2">
-        <div className="flex items-center gap-1.5">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-slate-100 bg-slate-50/60 px-4 py-2 md:px-6">
+        <div className="flex flex-wrap items-center gap-1.5">
           {subTabs.map((item) => {
             const Icon = item.icon;
             const active = activeSubTab === item.id;
@@ -221,7 +214,7 @@ export function SystemDashboardPanel({
                 key={item.id}
                 type="button"
                 onClick={() => onSubTabChange(item.id)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
+                className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1 text-[11.5px] font-medium transition ${
                   active
                     ? "bg-slate-900 text-white"
                     : "text-slate-600 hover:bg-slate-200/70 hover:text-slate-900"
@@ -234,29 +227,50 @@ export function SystemDashboardPanel({
           })}
         </div>
 
-        {activeSubTab === "kernel" && (
-          <button
-            type="button"
-            disabled={loadingPi}
-            onClick={() => void loadKernelSnapshot()}
-            title={isZh ? "刷新内核状态" : "Refresh kernel status"}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loadingPi ? "animate-spin" : ""}`} />
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {(activeSubTab === "memory" || activeSubTab === "topology") &&
+            onOpenSopMemoryFullscreen && (
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenSopMemoryFullscreen(activeSubTab === "topology" ? "topology" : "memory")
+                }
+                title={
+                  isZh
+                    ? "在左侧「SOP 中枢神经系统」全屏打开"
+                    : "Open in SOP Central Nervous System"
+                }
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+              >
+                <Maximize2 className="h-3 w-3" />
+                <span>{isZh ? "全屏视图" : "Full View"}</span>
+              </button>
+            )}
+
+          {activeSubTab === "kernel" && (
+            <button
+              type="button"
+              disabled={loadingPi}
+              onClick={() => void loadKernelSnapshot()}
+              title={isZh ? "刷新内核状态" : "Refresh kernel status"}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 transition hover:bg-slate-50 hover:text-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingPi ? "animate-spin" : ""}`} />
+            </button>
+          )}
+        </div>
       </div>
 
       {inlineNotice && (
         <div
           role="status"
-          className="mx-6 mt-3 rounded-lg bg-slate-100/90 px-3 py-1.5 text-[11.5px] leading-relaxed text-slate-600"
+          className="mx-4 mt-3 rounded-lg bg-slate-100/90 px-3 py-1.5 text-[11.5px] leading-relaxed text-slate-600 md:mx-6"
         >
           {inlineNotice}
         </div>
       )}
 
-      <div className="flex-1 space-y-5 overflow-y-auto px-6 py-5 text-xs">
+      <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4 text-xs md:px-6 md:py-5">
         {/* Sub-Tab 1: Runtime Overview & Traces */}
         {activeSubTab === "overview" && (
           <>
@@ -494,163 +508,16 @@ export function SystemDashboardPanel({
 
         {/* Sub-Tab 2: Read-Only Memory, Trails & SOP Rules */}
         {activeSubTab === "memory" && (
-          <>
-            <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5 text-[11.5px] text-slate-600">
-              {isZh
-                ? "此页为只读视图。如需新增避坑规则、检索 SOP 或校验中枢图谱，直接在聊天窗口吩咐 AI 即可。"
-                : "Read-only overview. To add guardrails, search SOPs, or validate your SOP hub, simply ask AI in chat."}
-            </div>
-
-            {/* Active Session Segment Watermark */}
-            {room && (
-              <section className="space-y-2 rounded-xl border border-slate-200/80 bg-white p-3.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-800">
-                    {isZh ? "当前对话切段水位" : "Current Chat Context"} · {room.activeSegmentId}
-                  </span>
-                  <span className="font-mono text-[11px] tabular-nums text-slate-500">
-                    ~{segTokens.toLocaleString()} / {softLimit.toLocaleString()} tok
-                  </span>
-                </div>
-                <div className="h-1.5 overflow-hidden rounded-full bg-slate-100">
-                  <div
-                    className="h-full rounded-full bg-slate-900 transition-[width] duration-200"
-                    style={{ width: `${meterPercent}%` }}
-                  />
-                </div>
-                <div className="flex items-center justify-between gap-2 pt-0.5 text-[11px] text-slate-500">
-                  <span className="truncate">
-                    {room.runState.goal || (isZh ? "自然对话推进" : "General conversation")}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      setInlineNotice(null);
-                      try {
-                        await onForceRollover();
-                        setInlineNotice(isZh ? "已为当前对话开启新段" : "Started new segment");
-                      } catch (err) {
-                        setInlineNotice((err as Error).message || (isZh ? "切段失败" : "Rollover failed"));
-                      }
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-200"
-                  >
-                    <RefreshCw className="h-3 w-3" />
-                    <span>{isZh ? "手动切段" : "Rollover"}</span>
-                  </button>
-                </div>
-              </section>
-            )}
-
-            {/* Read-only Guardrail Trails */}
-            <section className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h3 className="font-semibold text-slate-900">
-                  {isZh ? `避坑与痕量记忆 (${trails.length})` : `Guardrail Trails (${trails.length})`}
-                </h3>
-              </div>
-              {trails.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-slate-400">
-                  {isZh ? "暂无避坑痕量记录" : "No guardrail trails recorded"}
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {trails.map((t, i) => (
-                    <div
-                      key={`${t.target}-${i}`}
-                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span
-                            className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-md font-mono text-[11px] font-bold ${signBadgeClass(t.sign)}`}
-                          >
-                            {t.sign}
-                          </span>
-                          <span className="truncate font-semibold text-slate-900">{t.target}</span>
-                        </div>
-                        {t.status && (
-                          <span className="shrink-0 truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                            {t.status}
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-1 leading-relaxed text-slate-600">{t.note}</div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
-
-            {/* Read-only Mounted SOP Hub Nodes */}
-            <section className="space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h3 className="font-semibold text-slate-900">
-                  {isZh
-                    ? `已挂载 SOP 节点 (${hub?.nodes.length ?? 0})`
-                    : `Mounted SOP Nodes (${hub?.nodes.length ?? 0})`}
-                </h3>
-                {hub?.connected && (
-                  <span className="font-mono text-[10.5px] text-slate-400">
-                    {hub.hubName} (v{hub.workspaceVersion})
-                  </span>
-                )}
-              </div>
-
-              {(hub?.nodes.length ?? 0) > 6 && (
-                <div className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-1.5 focus-within:border-slate-400 focus-within:bg-white">
-                  <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                  <input
-                    type="text"
-                    value={sopFilter}
-                    onChange={(e) => setSopFilter(e.target.value)}
-                    placeholder={isZh ? "筛选 SOP 节点名称或路径…" : "Filter SOP nodes…"}
-                    className="w-full bg-transparent text-xs text-slate-800 outline-none placeholder:text-slate-400"
-                  />
-                </div>
-              )}
-
-              {visibleSopNodes.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-slate-200 px-3 py-4 text-center text-slate-400">
-                  {hub?.connected
-                    ? isZh
-                      ? "没有匹配的 SOP 节点"
-                      : "No matching SOP nodes"
-                    : isZh
-                      ? "尚未挂载个人 SOP 中枢（可在「模型与通道 → 高级设置」配置目录）"
-                      : "No SOP Hub mounted"}
-                </div>
-              ) : (
-                <div className="space-y-1.5">
-                  {visibleSopNodes.map((n) => (
-                    <div
-                      key={`${n.id}-${n.relPath}`}
-                      className="rounded-xl border border-slate-200/80 bg-white px-3 py-2"
-                    >
-                      <div className="font-medium text-slate-800">{n.id}</div>
-                      {n.title && <div className="text-[11px] text-slate-500">{n.title}</div>}
-                      <div className="truncate font-mono text-[10px] text-slate-400">{n.relPath}</div>
-                    </div>
-                  ))}
-                  {!sopFilter.trim() && filteredSopNodes.length > 8 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowAllSopNodes((v) => !v)}
-                      className="w-full rounded-xl border border-slate-200/80 bg-slate-50/70 py-1.5 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-100"
-                    >
-                      {showAllSopNodes
-                        ? isZh
-                          ? "收起列表"
-                          : "Show less"
-                        : isZh
-                          ? `展开全部 ${filteredSopNodes.length} 个 SOP 节点`
-                          : `Show all ${filteredSopNodes.length} nodes`}
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-          </>
+          <MemoryRulesView
+            room={room}
+            health={health}
+            hub={hub}
+            trails={trails}
+            isZh={isZh}
+            variant="embedded"
+            onForceRollover={onForceRollover}
+            onNotice={(msg) => setInlineNotice(msg)}
+          />
         )}
 
         {/* Sub-Tab 3: Read-Only Kernel Skeleton & External Overlap */}
@@ -919,6 +786,22 @@ export function SystemDashboardPanel({
               </section>
             )}
           </>
+        )}
+
+        {/* Sub-Tab 4: Lazy SOP Slow-Consolidation Graph & Maintenance */}
+        {activeSubTab === "topology" && sopTopologyEnabled && (
+          <SopTopologyTab
+            active={open && activeSubTab === "topology"}
+            isZh={isZh}
+            variant="embedded"
+            onStartAiGuide={onStartAiGuide}
+            onNotify={onSynced}
+            onOpenFullscreen={
+              onOpenSopMemoryFullscreen
+                ? () => onOpenSopMemoryFullscreen("topology")
+                : undefined
+            }
+          />
         )}
       </div>
 

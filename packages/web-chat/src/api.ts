@@ -45,6 +45,14 @@ import type {
   SopBackpropResult,
   SopGraphValidationResult,
   SopHubSnapshot,
+  SopTopologyBrokenRef,
+  SopTopologyDiagnostics,
+  SopTopologyEdge,
+  SopTopologyMountStatus,
+  SopTopologyNode,
+  SopTopologyNodeKind,
+  SopTopologyReport,
+  SopTopologyTrailsHealth,
   SopUpstreamUpdateCheck,
   SquadDelegateSpec,
   SquadDispatchRunRecord,
@@ -83,6 +91,74 @@ import type {
   ProviderPluginDescriptor,
 } from "@chat-sop/provider-plugins";
 import type { TrafficLightSnapshot } from "@chat-sop/harness-pi";
+
+export type SopMaintenanceInterval = "weekly" | "biweekly" | "monthly" | "manual";
+export type SopMaintenanceDeliveryMode = "notify_only" | "dispatch_partner";
+export type SopMaintenanceStatus = "never" | "healthy" | "attention" | "disconnected";
+
+export interface SopMaintenanceConfig {
+  enabled: boolean;
+  interval: SopMaintenanceInterval;
+  deliveryMode: SopMaintenanceDeliveryMode;
+  targetPersonaId: string | null;
+  lastCheckAt: string | null;
+  lastStatus: SopMaintenanceStatus;
+  lastIssueCount: number;
+  lastSummary: string;
+  lastDispatchedAt: string | null;
+  nextDueAt: string | null;
+  updatedAt: string;
+}
+
+export interface SopMaintenanceCheckOutcome {
+  report: SopTopologyReport;
+  config: SopMaintenanceConfig;
+  prompt: string;
+  skippedZeroToken: boolean;
+  dispatchedRoomId: string | null;
+}
+
+export interface HotProjectEntry {
+  id: string;
+  label: string;
+  root: string;
+  topic?: string;
+  partners: string[];
+  keyFiles: string[];
+  hits: number;
+  lastActive: string;
+  pinned?: boolean;
+}
+
+export interface HotScriptEntry {
+  label: string;
+  path: string;
+  purpose?: string;
+  lastUsed: string;
+  hits: number;
+  inScratch?: boolean;
+}
+
+export interface HotDecisionEntry {
+  decision: string;
+  room: string;
+  partner?: string;
+  timestamp: string;
+}
+
+export interface HotContextData {
+  version: string;
+  updatedAt: string;
+  projects: HotProjectEntry[];
+  scripts: HotScriptEntry[];
+  decisions: HotDecisionEntry[];
+}
+
+export interface HotContextResponse {
+  path: string;
+  defaultWorkDir: string;
+  hotContext: HotContextData;
+}
 
 export type { TrafficLightSnapshot };
 
@@ -135,6 +211,14 @@ export type {
   SopBackpropResult,
   SopGraphValidationResult,
   SopHubSnapshot,
+  SopTopologyBrokenRef,
+  SopTopologyDiagnostics,
+  SopTopologyEdge,
+  SopTopologyMountStatus,
+  SopTopologyNode,
+  SopTopologyNodeKind,
+  SopTopologyReport,
+  SopTopologyTrailsHealth,
   SopUpstreamUpdateCheck,
   SquadDelegateSpec,
   SquadDispatchRunRecord,
@@ -1303,6 +1387,26 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ query }),
     }),
+  getSopTopology: () =>
+    jsonFetch<{ report: SopTopologyReport; maintenanceConfig: SopMaintenanceConfig }>(
+      "/api/sop/topology",
+    ),
+  getSopMaintenanceConfig: () =>
+    jsonFetch<{ config: SopMaintenanceConfig }>("/api/sop/maintenance-config"),
+  updateSopMaintenanceConfig: (
+    patch: Partial<
+      Pick<SopMaintenanceConfig, "enabled" | "interval" | "deliveryMode" | "targetPersonaId">
+    >,
+  ) =>
+    jsonFetch<{ config: SopMaintenanceConfig }>("/api/sop/maintenance-config", {
+      method: "PUT",
+      body: JSON.stringify(patch),
+    }),
+  runSopMaintenanceCheck: (payload?: { allowDispatch?: boolean; locale?: "zh-CN" | "en" }) =>
+    jsonFetch<SopMaintenanceCheckOutcome>("/api/sop/maintenance-check", {
+      method: "POST",
+      body: JSON.stringify(payload || {}),
+    }),
 
   listRooms: () => jsonFetch<{ rooms: VirtualRoom[]; personas: Persona[] }>("/api/rooms"),
   listPersonas: () => jsonFetch<{ personas: Persona[] }>("/api/personas"),
@@ -2161,6 +2265,7 @@ export const api = {
   },
 
   listTrails: () => jsonFetch<{ trails: TrailEntry[] }>("/api/trails"),
+  getHotContext: () => jsonFetch<HotContextResponse>("/api/hot-context"),
   appendTrail: (payload: {
     sign: TrailSign;
     target: string;

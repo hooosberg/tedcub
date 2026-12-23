@@ -56,6 +56,7 @@ import {
   type SettingsTabId,
 } from "./components/SettingsWindow";
 import { Sidebar } from "./components/Sidebar";
+import { SopMemoryStage, type SopMemoryStageTab } from "./components/SopMemoryStage";
 import { shellBridge, type AppUpdateState } from "./shell-bridge";
 import { triggerDevReload } from "./utils/dev-reload";
 import {
@@ -373,6 +374,9 @@ export default function App() {
   } | null>(null);
   const [activeRail, setActiveRail] = useState<RailSectionId>(
     initialWorkspace?.rail ?? "chats",
+  );
+  const [sopMemoryTab, setSopMemoryTab] = useState<SopMemoryStageTab>(
+    initialWorkspace?.sopMemoryTab ?? "loop",
   );
   const [selectedContact, setSelectedContact] = useState<SelectedContactRef | null>(
     initialWorkspace?.selectedContact ?? null,
@@ -1278,10 +1282,15 @@ export default function App() {
 
   const refreshSopStatus = useCallback(async () => {
     try {
-      const [h, hubRes] = await Promise.all([api.health(), api.getHub()]);
+      const [h, hubRes, trailsRes] = await Promise.all([
+        api.health(),
+        api.getHub(),
+        api.listTrails(),
+      ]);
       setHealth(h);
       setLiveTrafficLight(h.trafficLight);
       setHub(hubRes.hub);
+      setTrails(trailsRes.trails);
     } catch {
       // ignore transient refresh failure
     }
@@ -2398,6 +2407,7 @@ export default function App() {
     savePersistedWorkspaceState({
       version: 1,
       rail: activeRail,
+      sopMemoryTab,
       selectedContact,
       stage: isInRoom
         ? {
@@ -2432,6 +2442,7 @@ export default function App() {
   }, [
     booting,
     activeRail,
+    sopMemoryTab,
     selectedContact,
     draftMode,
     activeRoomId,
@@ -7165,6 +7176,9 @@ export default function App() {
 
   const handleSelectRailStable = useCallback((nextRail: RailSectionId) => {
     const cur = latestUiActionsRef.current;
+    if (nextRail === "sop-memory") {
+      void refreshSopStatus();
+    }
     if (cur.isPreviewOpen) {
       cur.handleCollapseRightPane();
       setActiveRail(nextRail);
@@ -7178,7 +7192,7 @@ export default function App() {
       }
     }
     setActiveRail(nextRail);
-  }, []);
+  }, [refreshSopStatus]);
 
   const handleOpenGeneralSettingsStable = useCallback(() => {
     latestUiActionsRef.current.openSettingsWindow("general");
@@ -7497,6 +7511,53 @@ export default function App() {
                   }}
                   onOpenModelSettings={() => openSettingsWindow("model")}
                   onStartCalibration={handleStartTokenCalibration}
+                />
+              </div>
+            )}
+            {activeRail === "sop-memory" && (
+              <div className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white">
+                <SopMemoryStage
+                  activeTab={sopMemoryTab}
+                  onTabChange={setSopMemoryTab}
+                  sopTopologyEnabled={uiPlugins["sop-consolidation"] !== false}
+                  room={selectedRoom}
+                  health={health}
+                  hub={hub}
+                  trails={trails}
+                  onToggleMobileSidebar={() => setMobileSidebarOpen(true)}
+                  onRefreshAll={async () => {
+                    await refreshAll();
+                  }}
+                  onForceRollover={handleForceRollover}
+                  onOpenHubSettings={() => openSettingsWindow("model")}
+                  onStartAiGuide={(prompt, _title, targetPersonaId) => {
+                    setShowSettingsWindow(false);
+                    if (sending || reviewRunning) {
+                      detachForegroundTurnToBackground();
+                    }
+                    setActiveRail("chats");
+                    if (targetPersonaId) {
+                      const targetRoom = rooms.find(
+                        (r) =>
+                          r.kind !== "group" &&
+                          !r.parentGroupId &&
+                          !r.archived &&
+                          !r.deletedAt &&
+                          r.primaryPersonaId === targetPersonaId,
+                      );
+                      if (targetRoom) {
+                        setDraftMode(false);
+                        setActiveRoomId(targetRoom.id);
+                        setPendingRoomAutoSend({ roomId: targetRoom.id, prompt });
+                        return;
+                      }
+                    }
+                    setDraftMode(true);
+                    setActiveRoomId("");
+                    setDraftNotices([]);
+                    setDraftTextForKey("draft", "");
+                    setPendingAiGuidePrompt(prompt);
+                  }}
                 />
               </div>
             )}
@@ -7978,12 +8039,28 @@ export default function App() {
         onTogglePlugin={handleToggleUiPlugin}
         onIosSimulatorStatusChange={handleIosSimulatorStatusChange}
         onOpenIosSimulatorTab={handleOpenIosSimulator}
-        onStartAiGuide={(prompt) => {
+        onStartAiGuide={(prompt, _title, targetPersonaId) => {
           setShowSettingsWindow(false);
           if (sending || reviewRunning) {
             detachForegroundTurnToBackground();
           }
           setActiveRail("chats");
+          if (targetPersonaId) {
+            const targetRoom = rooms.find(
+              (r) =>
+                r.kind !== "group" &&
+                !r.parentGroupId &&
+                !r.archived &&
+                !r.deletedAt &&
+                r.primaryPersonaId === targetPersonaId,
+            );
+            if (targetRoom) {
+              setDraftMode(false);
+              setActiveRoomId(targetRoom.id);
+              setPendingRoomAutoSend({ roomId: targetRoom.id, prompt });
+              return;
+            }
+          }
           setDraftMode(true);
           setActiveRoomId("");
           setDraftNotices([]);
@@ -8062,6 +8139,12 @@ export default function App() {
           // SopInspectorDrawer renders quiet inline feedback directly inside SettingsWindow
         }}
         onLoadTabData={handleLoadSettingsTabData}
+        onOpenSopMemoryFullscreen={(tab) => {
+          setShowSettingsWindow(false);
+          setSopMemoryTab(tab);
+          setActiveRail("sop-memory");
+          void refreshSopStatus();
+        }}
         appUpdateState={appUpdateState}
         onAppUpdateStateChange={setAppUpdateState}
       />

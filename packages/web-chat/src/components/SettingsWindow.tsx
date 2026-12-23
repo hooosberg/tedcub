@@ -162,6 +162,7 @@ export function SettingsWindow({
   onClearTraces,
   onSynced,
   onLoadTabData,
+  onOpenSopMemoryFullscreen,
   appUpdateState,
   onAppUpdateStateChange,
 }: {
@@ -183,7 +184,7 @@ export function SettingsWindow({
   onTogglePlugin: (id: UiPluginId) => void;
   onIosSimulatorStatusChange?: (status: IosSimulatorPluginStatus) => void;
   onOpenIosSimulatorTab?: () => void;
-  onStartAiGuide?: (prompt: string, title?: string) => void;
+  onStartAiGuide?: (prompt: string, title?: string, targetPersonaId?: string | null) => void;
   onSaveLlmAndContext: (payload: {
     mode: LlmProviderMode;
     baseUrl?: string;
@@ -212,6 +213,7 @@ export function SettingsWindow({
   onTrailAdded?: (trails: TrailEntry[]) => void;
   onSynced: (msg: string, ok: boolean) => void;
   onLoadTabData?: (tab: SettingsTabId) => void;
+  onOpenSopMemoryFullscreen?: (tab: "memory" | "topology") => void;
   appUpdateState?: AppUpdateState | null;
   onAppUpdateStateChange?: (next: AppUpdateState | null) => void;
 }) {
@@ -488,6 +490,8 @@ export function SettingsWindow({
                   onForceRollover={onForceRollover}
                   onClearTraces={onClearTraces}
                   onSynced={onSynced}
+                  onStartAiGuide={onStartAiGuide}
+                  onOpenSopMemoryFullscreen={onOpenSopMemoryFullscreen}
                 />
               )}
 

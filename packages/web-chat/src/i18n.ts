@@ -173,6 +173,8 @@ const ZH_CN = {
   "rail.schedules.short": "定时",
   "rail.tokenOpt": "Token 优化",
   "rail.tokenOpt.short": "Token",
+  "rail.sopMemory": "SOP 中枢神经系统",
+  "rail.sopMemory.short": "中枢",
   "rail.settings": "设置",
 
   "contacts.title": "通讯录",
@@ -406,6 +408,8 @@ const EN: Record<I18nKey, string> = {
   "rail.schedules.short": "Schedule",
   "rail.tokenOpt": "Token Optimization",
   "rail.tokenOpt.short": "Tokens",
+  "rail.sopMemory": "SOP Central Nervous System",
+  "rail.sopMemory.short": "SOP",
   "rail.settings": "Settings",
 
   "contacts.title": "Contacts",

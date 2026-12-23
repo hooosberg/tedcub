@@ -25,6 +25,11 @@ import {
 } from "./hot-context.js";
 import { SopHubAdapter, type SopHubSnapshot } from "./hub.js";
 import {
+  inspectSopTopology,
+  type InspectSopTopologyOptions,
+  type SopTopologyReport,
+} from "./topology-audit.js";
+import {
   TrailGovernanceError,
   validateBackpropCandidate,
   validateTrailCandidate,
@@ -1410,6 +1415,10 @@ export class SopKernel {
 
   searchHub(query: string, limit = 8) {
     return this.hub.searchHub(query, limit);
+  }
+
+  inspectSopTopology(options?: InspectSopTopologyOptions): SopTopologyReport {
+    return inspectSopTopology(this.hub.getHubDir(), options);
   }
 
   // ==================== Global Persona Management ====================
