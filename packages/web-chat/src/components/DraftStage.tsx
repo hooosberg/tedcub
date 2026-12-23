@@ -27,6 +27,7 @@ export function DraftStage({
   rooms = EMPTY_ROOMS,
   runningRoomIds = EMPTY_STRING_LIST,
   enableMentions = true,
+  enableGoalCommand = true,
   onInputChange,
   onAttachmentsChange,
   onSend,
@@ -57,6 +58,7 @@ export function DraftStage({
   rooms?: VirtualRoom[];
   runningRoomIds?: string[];
   enableMentions?: boolean;
+  enableGoalCommand?: boolean;
   onInputChange: (val: string) => void;
   onAttachmentsChange: (
     next: ChatAttachment[] | ((prev: ChatAttachment[]) => ChatAttachment[]),
@@ -277,6 +279,7 @@ export function DraftStage({
             rooms={rooms}
             runningRoomIds={runningRoomIds}
             enableMentions={enableMentions}
+            enableGoalCommand={enableGoalCommand}
             minRows={2}
             placeholder={t("draft.placeholder")}
             onChange={onInputChange}

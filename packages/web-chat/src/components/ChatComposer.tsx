@@ -10,17 +10,23 @@ import {
   Folder,
   Image as ImageIcon,
   Loader2,
+  Paperclip,
   Plus,
+  RefreshCw,
   Settings2,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Slash,
+  Sparkles,
   Square,
+  Target,
   Upload,
   X,
 } from "lucide-react";
 import {
   api,
+  type AgyAccountsPublicState,
   type ChatAttachment,
   type HealthInfo,
   type LlmProviderMode,
@@ -32,17 +38,52 @@ import {
   type VirtualRoom,
 } from "../api";
 import {
+  computeComposerTokenInsertion,
   defaultComposerPluginRegistry,
   type ActiveTriggerResolution,
+  type ComposerPluginMenuItem,
   type ComposerPluginRegistry,
   type ComposerSuggestion,
 } from "../composer";
 import { useAppPreferences } from "../preferences";
 import { shellBridge, type NativePickedLocalPathItem } from "../shell-bridge";
 import { computeScrollIntoContainerTop } from "../utils/room-status";
+import {
+  buildAgyAccountTooltip,
+  formatAgyPct,
+  getAgyQuotaBadgeClass,
+  getAgyQuotaBarClass,
+  getAgyQuotaTextClass,
+  isAgyUsageMissingOrStale,
+  resolveAgyQuotaPool,
+} from "../utils/agy-quota";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const MAX_TEXTAREA_HEIGHT_PX = 180;
+
+function renderComposerMenuIcon(icon?: ComposerPluginMenuItem["icon"]) {
+  switch (icon) {
+    case "at":
+      return <AtSign className="h-3.5 w-3.5" />;
+    case "target":
+      return <Target className="h-3.5 w-3.5" />;
+    case "slash":
+      return <Slash className="h-3.5 w-3.5" />;
+    default:
+      return <Sparkles className="h-3.5 w-3.5" />;
+  }
+}
+
+function getComposerMenuIconTone(icon?: ComposerPluginMenuItem["icon"]): string {
+  switch (icon) {
+    case "at":
+      return "bg-blue-50 text-blue-600";
+    case "target":
+      return "bg-indigo-50 text-indigo-600";
+    default:
+      return "bg-slate-100 text-slate-600";
+  }
+}
 
 function formatBytes(size: number): string {
   if (size < 1024) return `${size}B`;
@@ -221,6 +262,7 @@ export function ChatComposer({
   draftAuthPreset = null,
   pluginRegistry = defaultComposerPluginRegistry,
   enableMentions = true,
+  enableGoalCommand = true,
   autoFocus = false,
   minRows = 1,
   onChange,
@@ -255,6 +297,7 @@ export function ChatComposer({
   draftAuthPreset?: PermissionProfilePreset | null;
   pluginRegistry?: ComposerPluginRegistry;
   enableMentions?: boolean;
+  enableGoalCommand?: boolean;
   autoFocus?: boolean;
   minRows?: number;
   onChange: (val: string) => void;
@@ -279,6 +322,8 @@ export function ChatComposer({
   const composerRootRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const mentionListRef = useRef<HTMLDivElement | null>(null);
+  const mirrorRef = useRef<HTMLDivElement | null>(null);
+  const [textareaScrollbarWidth, setTextareaScrollbarWidth] = useState(0);
   const [mentionPopoverLayout, setMentionPopoverLayout] = useState<{
     placement: "above" | "below";
     maxHeightPx: number;
@@ -292,7 +337,11 @@ export function ChatComposer({
     () => new Map(),
   );
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
+  const lastCaretRef = useRef<number | null>(null);
+  const pendingPlusCaretRef = useRef<number | null>(null);
+  const skipPlusReturnFocusRef = useRef(false);
   const [authPickerOpen, setAuthPickerOpen] = useState(false);
   const [switchingAuth, setSwitchingAuth] = useState(false);
   const [pickerModuleId, setPickerModuleId] = useState<LlmProviderMode | null>(null);
@@ -306,7 +355,73 @@ export function ChatComposer({
   } | null>(null);
   const [ollamaCustomModel, setOllamaCustomModel] = useState("");
   const [cliCustomModel, setCliCustomModel] = useState("");
+  const [agyAccountsState, setAgyAccountsState] = useState<AgyAccountsPublicState | null>(null);
+  const [switchingAgyAccount, setSwitchingAgyAccount] = useState(false);
+  const [refreshingAgyQuota, setRefreshingAgyQuota] = useState(false);
+  const [agySwitchHint, setAgySwitchHint] = useState<string | null>(null);
+  const agyRefreshingRef = useRef(false);
   const ollamaPullAbortRef = useRef<AbortController | null>(null);
+
+  const handleRefreshAgyQuota = async (accountId?: string) => {
+    if (agyRefreshingRef.current) return;
+    agyRefreshingRef.current = true;
+    setRefreshingAgyQuota(true);
+    try {
+      const res = await api.refreshAgyAccounts(accountId);
+      if (res.ok && res.state) {
+        setAgyAccountsState(res.state);
+        window.dispatchEvent(new CustomEvent("tedcub:agy-accounts-changed", { detail: res.state }));
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      agyRefreshingRef.current = false;
+      setRefreshingAgyQuota(false);
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    const syncAccounts = async () => {
+      try {
+        const res = await api.getAgyAccounts(false);
+        if (active && res.ok && res.state) setAgyAccountsState(res.state);
+      } catch {
+        // non-fatal
+      }
+    };
+    void syncAccounts();
+    const onChanged = (e: Event) => {
+      const detail = (e as CustomEvent<AgyAccountsPublicState>).detail;
+      if (detail) setAgyAccountsState(detail);
+      else void syncAccounts();
+    };
+    window.addEventListener("tedcub:agy-accounts-changed", onChanged);
+    return () => {
+      active = false;
+      window.removeEventListener("tedcub:agy-accounts-changed", onChanged);
+    };
+  }, []);
+
+  const handleQuickSwitchAgyAccount = async (accountId: string) => {
+    if (switchingAgyAccount || agyAccountsState?.activeAccountId === accountId) return;
+    setSwitchingAgyAccount(true);
+    setAgySwitchHint(null);
+    try {
+      const res = await api.setActiveAgyAccount(accountId);
+      if (res.ok && res.state) {
+        setAgyAccountsState(res.state);
+        window.dispatchEvent(new CustomEvent("tedcub:agy-accounts-changed", { detail: res.state }));
+        if (res.deferredToNextTurn) {
+          setAgySwitchHint(isZh ? "已切换，下轮生效" : "Switched · next turn");
+        }
+      }
+    } catch {
+      setAgySwitchHint(isZh ? "切换失败" : "Switch failed");
+    } finally {
+      setSwitchingAgyAccount(false);
+    }
+  };
 
   useEffect(() => {
     return () => {
@@ -334,18 +449,72 @@ export function ChatComposer({
       el.style.height = `${desired}px`;
       el.style.overflowY = "hidden";
     }
+    const sbw = Math.max(0, el.offsetWidth - el.clientWidth);
+    setTextareaScrollbarWidth((prev) => (prev === sbw ? prev : sbw));
+    if (mirrorRef.current) {
+      mirrorRef.current.scrollTop = el.scrollTop;
+    }
   }, [value, minRows, fontScale, textareaRef]);
 
-  const activeTrigger = useMemo<ActiveTriggerResolution | null>(() => {
-    if (!enableMentions || activeCaret === null) return null;
-    return pluginRegistry.resolveAtCaret(value, activeCaret, {
+  const disabledPluginIds = useMemo<ReadonlySet<string> | undefined>(() => {
+    const disabled = new Set<string>();
+    if (!enableMentions) disabled.add("persona-mention");
+    if (!enableGoalCommand) disabled.add("goal-command");
+    return disabled.size > 0 ? disabled : undefined;
+  }, [enableMentions, enableGoalCommand]);
+
+  const composerCtx = useMemo(
+    () => ({
       isGroup,
       currentRoomId,
       groupMembers,
       rooms,
       runningRoomIds,
-    });
-  }, [enableMentions, activeCaret, value, pluginRegistry, isGroup, currentRoomId, groupMembers, rooms, runningRoomIds]);
+    }),
+    [isGroup, currentRoomId, groupMembers, rooms, runningRoomIds],
+  );
+
+  const plusMenuItems = useMemo(
+    () => pluginRegistry.listMenuItems(disabledPluginIds),
+    [pluginRegistry, disabledPluginIds],
+  );
+
+  const activeHighlights = useMemo(
+    () => pluginRegistry.findHighlights(value, composerCtx, disabledPluginIds),
+    [pluginRegistry, value, composerCtx, disabledPluginIds],
+  );
+
+  const renderedHighlightNodes = useMemo(() => {
+    if (!value || activeHighlights.length === 0) return null;
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+    for (const span of activeHighlights) {
+      if (span.start > cursor) {
+        nodes.push(value.slice(cursor, span.start));
+      }
+      nodes.push(
+        <span
+          key={`${span.pluginId}:${span.start}:${span.end}`}
+          className="tedcub-composer-token-pill"
+        >
+          {value.slice(span.start, span.end)}
+        </span>,
+      );
+      cursor = span.end;
+    }
+    if (cursor < value.length) {
+      nodes.push(value.slice(cursor));
+    }
+    if (value.endsWith("\n")) {
+      nodes.push("\u200b");
+    }
+    return nodes;
+  }, [value, activeHighlights]);
+
+  const activeTrigger = useMemo<ActiveTriggerResolution | null>(() => {
+    if (activeCaret === null) return null;
+    return pluginRegistry.resolveAtCaret(value, activeCaret, composerCtx, disabledPluginIds);
+  }, [activeCaret, value, pluginRegistry, composerCtx, disabledPluginIds]);
 
   const suggestions = activeTrigger?.suggestions ?? [];
   const isZh = language === "zh-CN";
@@ -403,6 +572,38 @@ export function ChatComposer({
   }, [modelPickerOpen, effectiveMode, enabledModules]);
 
   const viewingModuleId: LlmProviderMode = pickerModuleId || effectiveMode;
+
+  const activeAgyAccount = useMemo(() => {
+    if (!agyAccountsState?.accounts?.length) return null;
+    return (
+      agyAccountsState.accounts.find((a) => a.id === agyAccountsState.activeAccountId) ||
+      agyAccountsState.accounts[0]
+    );
+  }, [agyAccountsState]);
+
+  const activeAgyPool = useMemo(() => {
+    if (!activeAgyAccount) return null;
+    return resolveAgyQuotaPool(activeAgyAccount, effectiveMode === "gemini-cli" ? activeModelId : undefined);
+  }, [activeAgyAccount, effectiveMode, activeModelId]);
+
+  const viewingAgyModelId = viewingModuleId === effectiveMode ? activeModelId : undefined;
+  const viewingAgyPoolLabel = useMemo(() => {
+    const sample = activeAgyAccount ? resolveAgyQuotaPool(activeAgyAccount, viewingAgyModelId) : null;
+    return sample?.isThirdPartyPool ? "Claude / GPT" : "Gemini";
+  }, [activeAgyAccount, viewingAgyModelId]);
+
+  // Silently backfill missing or stale Antigravity quota when using Gemini CLI or opening its picker
+  useEffect(() => {
+    if (!agyAccountsState?.accounts?.length) return;
+    const shouldInspect =
+      effectiveMode === "gemini-cli" || (modelPickerOpen && viewingModuleId === "gemini-cli");
+    if (!shouldInspect) return;
+    const stale = agyAccountsState.accounts.filter((a) => isAgyUsageMissingOrStale(a));
+    if (stale.length === 0) return;
+    const targetId = stale.length === 1 ? stale[0].id : undefined;
+    void handleRefreshAgyQuota(targetId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveMode, modelPickerOpen, viewingModuleId, agyAccountsState?.accounts?.length]);
   const viewingModuleModels = useMemo(
     () =>
       getAvailableModelsForMode(
@@ -433,6 +634,7 @@ export function ChatComposer({
   useEffect(() => {
     if (!value) {
       setActiveCaret(null);
+      lastCaretRef.current = null;
     }
   }, [value]);
 
@@ -446,16 +648,62 @@ export function ChatComposer({
   // Clear transient composer UI state when switching rooms/roles
   useEffect(() => {
     setActiveCaret(null);
+    setPlusMenuOpen(false);
     setDragActive(false);
     setSelectedMentionMap(new Map());
+    lastCaretRef.current = null;
+    pendingPlusCaretRef.current = null;
   }, [currentRoomId]);
 
   const syncTriggerState = (text: string, caret: number) => {
+    lastCaretRef.current = caret;
     if (!text) {
       setActiveCaret(null);
       return;
     }
     setActiveCaret(caret);
+  };
+
+  const handlePickFilesFromPlusMenu = async () => {
+    skipPlusReturnFocusRef.current = true;
+    setPlusMenuOpen(false);
+    if (window.TedcubNativeShell?.pickLocalPaths) {
+      const picked =
+        (await shellBridge.pickLocalPaths?.(
+          isZh
+            ? "选择文件、图片或文件夹（仅传本地路径，零上传）"
+            : "Select files, images, or folders (local path only)",
+        )) || [];
+      if (picked.length > 0) {
+        appendLocalPathItems(picked);
+      }
+      return;
+    }
+    fileInputRef.current?.click();
+  };
+
+  const handleInsertPluginFromPlusMenu = (item: ComposerPluginMenuItem) => {
+    skipPlusReturnFocusRef.current = true;
+    setPlusMenuOpen(false);
+    const caret = pendingPlusCaretRef.current ?? value.length;
+    const { nextText, nextCaret } = computeComposerTokenInsertion(
+      value,
+      caret,
+      item.insertToken,
+    );
+    lastCaretRef.current = nextCaret;
+    onChange(nextText);
+    requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+      if (item.openSuggestionsAfterInsert) {
+        setActiveCaret(nextCaret);
+      } else {
+        setActiveCaret(null);
+      }
+    });
   };
 
   const insertTextsAtTrigger = (texts: string[]) => {
@@ -879,11 +1127,11 @@ export function ChatComposer({
                       >
                         <Check className="h-2.5 w-2.5" strokeWidth={3} />
                       </span>
-                    ) : (
+                    ) : cand.actionLabel ? (
                       <span className="shrink-0 rounded-md bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600">
-                        {isZh ? "全员并行" : "All"}
+                        {!isZh && cand.actionLabelEn ? cand.actionLabelEn : cand.actionLabel}
                       </span>
-                    )}
+                    ) : null}
                   </button>
                 );
               })}
@@ -1068,119 +1316,240 @@ export function ChatComposer({
 
         {/* ZONE 2 (Middle): Adaptive Text Input Area (Auto-grows up to 180px, then scrolls) */}
         <div className="px-4 pt-3 pb-1.5">
-          <textarea
-            ref={textareaRef}
-            rows={minRows > 1 ? minRows : 1}
-            value={value}
-            onChange={(e) => {
-              onChange(e.target.value);
-              syncTriggerState(e.target.value, e.target.selectionStart ?? e.target.value.length);
-            }}
-            onClick={(e) => {
-              const target = e.currentTarget;
-              syncTriggerState(target.value, target.selectionStart ?? target.value.length);
-            }}
-            onBlur={() => {
-              setActiveCaret(null);
-            }}
-            onPaste={(e) => {
-              void handlePaste(e);
-            }}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (activeTrigger && e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
+          <div className="relative w-full min-w-0">
+            {activeHighlights.length > 0 && (
+              <div
+                ref={mirrorRef}
+                aria-hidden="true"
+                className="pointer-events-none absolute overflow-hidden whitespace-pre-wrap break-words text-[14px] leading-[1.57] text-slate-900"
+                style={{
+                  top: "-3px",
+                  bottom: "-3px",
+                  left: "-4px",
+                  right: "-4px",
+                  paddingTop: "3px",
+                  paddingBottom: "3px",
+                  paddingLeft: "4px",
+                  paddingRight: `${4 + textareaScrollbarWidth}px`,
+                }}
+              >
+                {renderedHighlightNodes}
+              </div>
+            )}
+            <textarea
+              ref={textareaRef}
+              rows={minRows > 1 ? minRows : 1}
+              value={value}
+              onChange={(e) => {
+                onChange(e.target.value);
+                syncTriggerState(e.target.value, e.target.selectionStart ?? e.target.value.length);
+              }}
+              onScroll={(e) => {
+                if (mirrorRef.current) {
+                  mirrorRef.current.scrollTop = e.currentTarget.scrollTop;
+                }
+              }}
+              onClick={(e) => {
+                const target = e.currentTarget;
+                syncTriggerState(target.value, target.selectionStart ?? target.value.length);
+              }}
+              onKeyUp={(e) => {
+                lastCaretRef.current = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+              }}
+              onSelect={(e) => {
+                lastCaretRef.current = e.currentTarget.selectionStart ?? e.currentTarget.value.length;
+              }}
+              onBlur={() => {
                 setActiveCaret(null);
-                return;
-              }
-              if (e.key === "Escape" && streaming && (onRequestStopByEsc || onStop)) {
-                e.preventDefault();
-                e.stopPropagation();
-                (onRequestStopByEsc || onStop)!();
-                return;
-              }
-              if (activeTrigger && suggestions.length > 0) {
-                if (e.key === "ArrowDown") {
+              }}
+              onPaste={(e) => {
+                void handlePaste(e);
+              }}
+              onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (activeTrigger && e.key === "Escape") {
                   e.preventDefault();
-                  setActiveSuggestionIdx((i) => (i + 1) % suggestions.length);
-                  return;
-                }
-                if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setActiveSuggestionIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
-                  return;
-                }
-                if (e.key === "Tab") {
-                  e.preventDefault();
-                  const cand = suggestions[activeSuggestionIdx];
-                  if (cand) {
-                    applySuggestion(cand);
-                  }
-                  return;
-                }
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  if (activeTrigger.plugin.multiSelect && selectedMentionMap.size > 0) {
-                    confirmSelectedMentions();
-                  } else {
-                    applySuggestion(suggestions[activeSuggestionIdx], true);
-                  }
-                  return;
-                }
-              }
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                if (canSend) {
+                  e.stopPropagation();
                   setActiveCaret(null);
-                  onSubmit();
+                  return;
                 }
-              }
-            }}
-            placeholder={resolvedPlaceholder}
-            className="block w-full min-w-0 resize-none bg-transparent text-[14px] leading-[1.57] text-slate-900 outline-none placeholder:text-slate-400 placeholder:transition-opacity placeholder:duration-150 focus:placeholder:opacity-0"
-            style={{
-              minHeight: minRows > 1 ? "62px" : "42px",
-              maxHeight: `${MAX_TEXTAREA_HEIGHT_PX}px`,
-            }}
-          />
+                if (e.key === "Escape" && streaming && (onRequestStopByEsc || onStop)) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  (onRequestStopByEsc || onStop)!();
+                  return;
+                }
+                if (activeTrigger && suggestions.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setActiveSuggestionIdx((i) => (i + 1) % suggestions.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setActiveSuggestionIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
+                    return;
+                  }
+                  if (e.key === "Tab") {
+                    e.preventDefault();
+                    const cand = suggestions[activeSuggestionIdx];
+                    if (cand) {
+                      applySuggestion(cand);
+                    }
+                    return;
+                  }
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    if (activeTrigger.plugin.multiSelect && selectedMentionMap.size > 0) {
+                      confirmSelectedMentions();
+                    } else {
+                      applySuggestion(suggestions[activeSuggestionIdx], true);
+                    }
+                    return;
+                  }
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  if (canSend) {
+                    setActiveCaret(null);
+                    onSubmit();
+                  }
+                }
+              }}
+              placeholder={resolvedPlaceholder}
+              className={`relative block w-full min-w-0 resize-none bg-transparent text-[14px] leading-[1.57] outline-none placeholder:text-slate-400 placeholder:transition-opacity placeholder:duration-150 focus:placeholder:opacity-0 ${
+                activeHighlights.length > 0 ? "tedcub-composer-overlay-input" : "text-slate-900"
+              }`}
+              style={{
+                minHeight: minRows > 1 ? "62px" : "42px",
+                maxHeight: `${MAX_TEXTAREA_HEIGHT_PX}px`,
+              }}
+            />
+          </div>
         </div>
 
         {/* ZONE 3 (Bottom): Action Bar — Left: `+` & Inline Model Picker | Right: Send / Stop */}
         <div className="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
           <div className="flex min-w-0 flex-1 items-center gap-1">
-            {/* `+` Add File / Folder Path Button */}
-            <button
-              type="button"
-              disabled={(disabled && !(streaming && allowSendWhileStreaming)) || uploading}
-              onClick={async () => {
-                if (window.TedcubNativeShell?.pickLocalPaths) {
-                  const picked =
-                    (await shellBridge.pickLocalPaths?.(
-                      isZh
-                        ? "选择文件、图片或文件夹（仅传本地路径，零上传）"
-                        : "Select files, images, or folders (local path only)",
-                    )) || [];
-                  if (picked.length > 0) {
-                    appendLocalPathItems(picked);
+            {/* `+` Action Menu: Add Files + Registered Composer Plugins */}
+            <Popover.Root
+              open={plusMenuOpen}
+              onOpenChange={(open) => {
+                if (open) {
+                  const el = textareaRef.current;
+                  if (el && document.activeElement === el) {
+                    pendingPlusCaretRef.current = el.selectionStart ?? value.length;
+                  } else if (
+                    lastCaretRef.current !== null &&
+                    lastCaretRef.current <= value.length
+                  ) {
+                    pendingPlusCaretRef.current = lastCaretRef.current;
+                  } else {
+                    pendingPlusCaretRef.current = value.length;
                   }
-                  return;
                 }
-                fileInputRef.current?.click();
+                setPlusMenuOpen(open);
               }}
-              title={
-                isZh
-                  ? "添加文件、图片或文件夹（支持拖入路径 / 粘贴截图）"
-                  : "Attach files, images, or folders (drag & drop or paste)"
-              }
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-40"
             >
-              {uploading ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : (
-                <Plus className="h-4 w-4" />
-              )}
-            </button>
+              <Popover.Trigger asChild>
+                <button
+                  type="button"
+                  disabled={(disabled && !(streaming && allowSendWhileStreaming)) || uploading}
+                  title={
+                    isZh
+                      ? "添加文件或插入快捷功能（@ 搭档 / /goal 目标）"
+                      : "Add files or insert quick actions (@ partner / /goal)"
+                  }
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition disabled:opacity-40 ${
+                    plusMenuOpen
+                      ? "bg-slate-200/80 text-slate-900"
+                      : "text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+                  }`}
+                >
+                  {uploading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Plus
+                      className={`h-4 w-4 transition-transform duration-150 ${
+                        plusMenuOpen ? "rotate-45" : ""
+                      }`}
+                    />
+                  )}
+                </button>
+              </Popover.Trigger>
+
+              <Popover.Portal>
+                <Popover.Content
+                  side="top"
+                  align="start"
+                  sideOffset={8}
+                  onCloseAutoFocus={(e) => {
+                    if (skipPlusReturnFocusRef.current) {
+                      e.preventDefault();
+                      skipPlusReturnFocusRef.current = false;
+                    }
+                  }}
+                  className="z-50 w-64 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
+                >
+                  <button
+                    type="button"
+                    onClick={() => void handlePickFilesFromPlusMenu()}
+                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-slate-50"
+                  >
+                    <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-100 text-slate-600">
+                      <Paperclip className="h-3.5 w-3.5" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-[12px] font-medium text-slate-900">
+                        {isZh ? "添加文件" : "Add file"}
+                      </div>
+                      <div className="truncate text-[10.5px] text-slate-400">
+                        {isZh ? "文件、图片或文件夹（支持拖入/粘贴）" : "Files, images, or folders"}
+                      </div>
+                    </div>
+                  </button>
+
+                  {plusMenuItems.length > 0 && (
+                    <>
+                      <div className="my-1 border-t border-slate-100" />
+                      <div className="space-y-0.5">
+                        {plusMenuItems.map(({ pluginId, menuItem }) => (
+                          <button
+                            key={pluginId}
+                            type="button"
+                            onClick={() => handleInsertPluginFromPlusMenu(menuItem)}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition hover:bg-slate-50"
+                          >
+                            <span
+                              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${getComposerMenuIconTone(menuItem.icon)}`}
+                            >
+                              {renderComposerMenuIcon(menuItem.icon)}
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate text-[12px] font-medium text-slate-900">
+                                  {!isZh && menuItem.labelEn ? menuItem.labelEn : menuItem.label}
+                                </span>
+                                {menuItem.shortcutHint && (
+                                  <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-500">
+                                    {menuItem.shortcutHint}
+                                  </span>
+                                )}
+                              </div>
+                              <div className="truncate text-[10.5px] text-slate-400">
+                                {!isZh && menuItem.descriptionEn
+                                  ? menuItem.descriptionEn
+                                  : menuItem.description}
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </Popover.Content>
+              </Popover.Portal>
+            </Popover.Root>
 
             {/* Inline Modular Model Picker (Top: Enabled Modules -> Bottom: Models) */}
             {health && (
@@ -1190,9 +1559,11 @@ export function ChatComposer({
                     type="button"
                     disabled={switchingModel}
                     title={
-                      isZh
-                        ? `当前模块：${providerShortLabel} · 模型：${activeModelId} · 点击随时切换`
-                        : `Module: ${providerShortLabel} · Model: ${activeModelId} · Click to switch`
+                      effectiveMode === "gemini-cli" && activeAgyAccount
+                        ? `${isZh ? `当前模块：${providerShortLabel} · 模型：${activeModelId}` : `Module: ${providerShortLabel} · Model: ${activeModelId}`}\n${buildAgyAccountTooltip(activeAgyAccount, activeModelId, isZh)}\n${isZh ? "点击随时切换" : "Click to switch"}`
+                        : isZh
+                          ? `当前模块：${providerShortLabel} · 模型：${activeModelId} · 点击随时切换`
+                          : `Module: ${providerShortLabel} · Model: ${activeModelId} · Click to switch`
                     }
                     className="inline-flex h-8 min-w-0 max-w-full items-center gap-1 rounded-full px-2.5 text-[12px] font-medium text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
                   >
@@ -1213,6 +1584,13 @@ export function ChatComposer({
                       </span>
                     )}
                     <span className="min-w-0 truncate">{activeModelId}</span>
+                    {effectiveMode === "gemini-cli" && activeAgyPool?.tightest && (
+                      <span
+                        className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums leading-none ${getAgyQuotaBadgeClass(activeAgyPool.tightest.remainingFraction)}`}
+                      >
+                        {formatAgyPct(activeAgyPool.tightest)}
+                      </span>
+                    )}
                     <ChevronDown className="h-3 w-3 shrink-0 opacity-65" />
                   </button>
                 </Popover.Trigger>
@@ -1296,6 +1674,147 @@ export function ChatComposer({
                     )}
 
                     {/* Bottom: Model List for Selected Module */}
+                    {viewingModuleId === "gemini-cli" &&
+                      agyAccountsState &&
+                      agyAccountsState.accounts.length >= 1 && (
+                        <div className="mb-1.5 border-b border-slate-100 px-1 pb-1.5">
+                          <div className="mb-1 flex items-center justify-between gap-1 px-1 text-[10px] text-slate-400">
+                            <span className="truncate">
+                              {isZh
+                                ? `Antigravity 账号 · ${viewingAgyPoolLabel}`
+                                : `Antigravity · ${viewingAgyPoolLabel}`}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              {agySwitchHint && (
+                                <span className="font-medium text-emerald-600">{agySwitchHint}</span>
+                              )}
+                              <button
+                                type="button"
+                                disabled={refreshingAgyQuota}
+                                onClick={() => void handleRefreshAgyQuota()}
+                                title={isZh ? "刷新全部账号额度" : "Refresh all account quotas"}
+                                className="rounded p-0.5 text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-50"
+                              >
+                                <RefreshCw
+                                  className={`h-2.5 w-2.5 ${refreshingAgyQuota ? "animate-spin" : ""}`}
+                                />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="space-y-1">
+                            {agyAccountsState.accounts.map((acct) => {
+                              const pool = resolveAgyQuotaPool(acct, viewingAgyModelId);
+                              const fivePct = formatAgyPct(pool.fiveHour);
+                              const weekPct = formatAgyPct(pool.weekly);
+                              const isCurrent = acct.id === agyAccountsState.activeAccountId;
+                              const canSwitch =
+                                Boolean(agyAccountsState.supported) &&
+                                agyAccountsState.accounts.length >= 2 &&
+                                !isCurrent;
+                              const rowClass = `w-full rounded-lg border px-2 py-1.5 text-left transition ${
+                                isCurrent
+                                  ? "border-emerald-300/80 bg-emerald-50/55"
+                                  : canSwitch
+                                    ? "border-slate-200/80 bg-slate-50/70 hover:bg-slate-100"
+                                    : "border-slate-200/80 bg-slate-50/70"
+                              }`;
+                              const rowBody = (
+                                <>
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="flex min-w-0 items-center gap-1 text-[10.5px] font-medium text-slate-700">
+                                      {isCurrent && (
+                                        <Check className="h-2.5 w-2.5 shrink-0 text-emerald-600" />
+                                      )}
+                                      <span className="truncate">{acct.label}</span>
+                                    </span>
+                                    {fivePct || weekPct ? (
+                                      <span className="flex shrink-0 items-center gap-2 font-mono text-[9.5px] tabular-nums">
+                                        {fivePct && pool.fiveHour && (
+                                          <span className="text-slate-400">
+                                            5h{" "}
+                                            <span
+                                              className={`font-semibold ${getAgyQuotaTextClass(pool.fiveHour.remainingFraction)}`}
+                                            >
+                                              {fivePct}
+                                            </span>
+                                          </span>
+                                        )}
+                                        {weekPct && pool.weekly && (
+                                          <span className="text-slate-400">
+                                            {isZh ? "周 " : "wk "}
+                                            <span
+                                              className={`font-semibold ${getAgyQuotaTextClass(pool.weekly.remainingFraction)}`}
+                                            >
+                                              {weekPct}
+                                            </span>
+                                          </span>
+                                        )}
+                                      </span>
+                                    ) : (
+                                      <span className="shrink-0 text-[9.5px] text-slate-400">
+                                        {acct.usage?.signedIn === false
+                                          ? isZh
+                                            ? "未登录"
+                                            : "Signed out"
+                                          : refreshingAgyQuota
+                                            ? isZh
+                                              ? "刷新中…"
+                                              : "Refreshing…"
+                                            : "—"}
+                                      </span>
+                                    )}
+                                  </div>
+                                  {(pool.fiveHour || pool.weekly) && (
+                                    <div className="mt-1 grid grid-cols-2 gap-1.5">
+                                      <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
+                                        {pool.fiveHour && (
+                                          <div
+                                            className={`h-full rounded-full transition-all ${getAgyQuotaBarClass(pool.fiveHour.remainingFraction)}`}
+                                            style={{
+                                              width: `${Math.max(2, Math.round(pool.fiveHour.remainingFraction * 100))}%`,
+                                            }}
+                                          />
+                                        )}
+                                      </div>
+                                      <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
+                                        {pool.weekly && (
+                                          <div
+                                            className={`h-full rounded-full transition-all ${getAgyQuotaBarClass(pool.weekly.remainingFraction)}`}
+                                            style={{
+                                              width: `${Math.max(2, Math.round(pool.weekly.remainingFraction * 100))}%`,
+                                            }}
+                                          />
+                                        )}
+                                      </div>
+                                    </div>
+                                  )}
+                                </>
+                              );
+                              return canSwitch ? (
+                                <button
+                                  key={acct.id}
+                                  type="button"
+                                  disabled={switchingAgyAccount}
+                                  onClick={() => void handleQuickSwitchAgyAccount(acct.id)}
+                                  title={buildAgyAccountTooltip(acct, viewingAgyModelId, isZh)}
+                                  className={`${rowClass} disabled:opacity-50`}
+                                >
+                                  {rowBody}
+                                </button>
+                              ) : (
+                                <div
+                                  key={acct.id}
+                                  title={buildAgyAccountTooltip(acct, viewingAgyModelId, isZh)}
+                                  className={rowClass}
+                                >
+                                  {rowBody}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                     {viewingModuleState && !viewingModuleState.available && (
                       <div className="mb-1.5 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-800">
                         {isZh

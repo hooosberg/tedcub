@@ -43,6 +43,7 @@ import {
   type PendingApprovalRequest,
   type PermissionProfilePreset,
   type Persona,
+  type RoomGoal,
   type SopHubSnapshot,
   type TaskLeaseGrant,
   type VirtualRoom,
@@ -146,6 +147,8 @@ interface ChatStageProps {
   streamingText: string;
   streamingSteps: ExecutionStep[];
   taskPlan?: LiveTaskPlanState | null;
+  activeGoal?: RoomGoal | null;
+  onGoalAction?: (action: "pause" | "resume" | "stop") => void | Promise<void>;
   onDismissTaskPlan?: () => void;
   interactivePrompt?: InteractivePromptPayload | null;
   onSubmitInteractivePrompt?: (
@@ -195,6 +198,7 @@ interface ChatStageProps {
   artifactDrawerOpen?: boolean;
   onToggleArtifactDrawer?: () => void;
   enableMentions?: boolean;
+  enableGoalCommand?: boolean;
   enableSquadPlugin?: boolean;
   squadBoardOpen?: boolean;
   onOpenSquadBoard?: (groupRoomId?: string) => void;
@@ -1102,6 +1106,8 @@ export function ChatStage({
   streamingText,
   streamingSteps,
   taskPlan = null,
+  activeGoal = null,
+  onGoalAction,
   onDismissTaskPlan,
   interactivePrompt = null,
   onSubmitInteractivePrompt,
@@ -1145,6 +1151,7 @@ export function ChatStage({
   artifactDrawerOpen = false,
   onToggleArtifactDrawer,
   enableMentions = true,
+  enableGoalCommand = true,
   enableSquadPlugin = false,
   squadBoardOpen = false,
   onOpenSquadBoard,
@@ -3149,8 +3156,13 @@ export function ChatStage({
               onSubmit={onSubmitInteractivePrompt}
               onDismiss={onDismissInteractivePrompt}
             />
-          ) : taskPlan && onDismissTaskPlan ? (
-            <TaskPlanTray plan={taskPlan} onDismiss={onDismissTaskPlan} />
+          ) : (taskPlan && onDismissTaskPlan) || (enableGoalCommand && activeGoal) ? (
+            <TaskPlanTray
+              plan={taskPlan}
+              goal={enableGoalCommand ? activeGoal : null}
+              onGoalAction={onGoalAction}
+              onDismiss={onDismissTaskPlan || (() => {})}
+            />
           ) : null}
           <div className="relative z-10">
             <ChatComposer
@@ -3170,6 +3182,7 @@ export function ChatStage({
               roomPreferredLlm={room.preferredLlm}
               roomAuthState={room.authState}
               enableMentions={enableMentions}
+              enableGoalCommand={enableGoalCommand}
               placeholder={
                 sending || reviewRunning
                   ? t("chat.composerStreamingPlaceholder")

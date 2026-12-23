@@ -29,20 +29,31 @@ import {
   type PermissionProfilePreset,
 } from "@chat-sop/harness-auth";
 import {
+  cancelAgyAccountLogin,
   ChatSopEngine,
+  configureAgyAccountsStore,
   CoreCapabilitiesManager,
   countDispatchesToday,
   detectInstalledExternalClis,
+  disposeAgyAcpDaemonsForAccount,
   disposeIdleAgyAcpDaemons,
+  disposePendingAgyAccountLogins,
+  getAgyAccountsPublicState,
   getPiCapabilitiesSnapshot,
   handleTedcubMcpRequestAsync,
   hasDispatchDailyOverrideToday,
   IosSimulatorPluginManager,
   isManagerRoom,
   processGuard,
+  refreshAgyAccountUsage,
   refreshExternalCliModels,
+  removeAgyAccount,
   resourceGate,
+  setActiveAgyAccount,
+  startAgyAccountLogin,
   stopAllManagedServicesSync,
+  submitAgyAccountLoginCode,
+  updateAgyAccountLabel,
   type CoreCapabilityId,
   type EngineMode,
 } from "@chat-sop/harness-pi";
@@ -77,8 +88,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.43";
-  let build = "051";
+  let version = "0.1.44";
+  let build = "052";
   try {
     const rawText = fs
       .readFileSync(path.join(prototypeRoot, "package.json"), "utf8")
@@ -367,7 +378,31 @@ const sleepGuard = new SleepGuard({
   listRunningTurnRoomIds: () => activeTurnHub.listRunningRoomIds(),
   listRunningInteractiveTurnRoomIds: () => activeTurnHub.listRunningInteractiveRoomIds(),
   isSquadGroupRunning: (groupRoomId) => squadRunner.isGroupRunning(groupRoomId),
-  hasRunningScheduledWork: () => activeTurnHub.hasRunningScheduleTurn(),
+  hasRunningScheduledWork: () => {
+    if (activeTurnHub.hasRunningScheduleTurn()) return true;
+    // Hold sleep-guard across detached background jobs, pending `self_check` hops, and open
+    // `active` / `waiting_job` goals — releasing immediately once paused/done/stopped/failed.
+    try {
+      if (resourceGate.listDetachedJobs().length > 0) return true;
+    } catch {
+      // non-fatal
+    }
+    try {
+      const pendingSelfChecks = kernel
+        .listScheduledTasks({ status: "active" })
+        .some((t) => t.purpose === "self_check");
+      if (pendingSelfChecks) return true;
+    } catch {
+      // non-fatal
+    }
+    try {
+      return kernel
+        .listOpenRoomGoals()
+        .some((g) => g.state === "active" || g.state === "waiting_job");
+    } catch {
+      return false;
+    }
+  },
   getGlobalMode: () => lanAccess.getEffectiveSleepGuardMode(),
   getGlobalIdleTimeoutMs: () => lanAccess.getEffectiveSleepGuardIdleMs(),
   autoResetDelayMs: 300,
@@ -402,6 +437,7 @@ squadRunner.subscribe(() => {
 kernel.onScheduledTasksChanged(() => {
   sleepGuard.sync();
 });
+configureAgyAccountsStore({ dataDir: defaultDataDir });
 const iosSimulatorPlugin = new IosSimulatorPluginManager({ dataDir: defaultDataDir });
 engine.setIosSimulatorPlugin(iosSimulatorPlugin);
 const coreCapabilities = new CoreCapabilitiesManager({ dataDir: defaultDataDir });
@@ -3892,6 +3928,133 @@ app.post("/api/config/llm/modules/:id/refresh-models", async (c) => {
   });
 });
 
+// ==================== Antigravity CLI Multi-Account Switching (macOS isolated keychain) ====================
+
+app.get("/api/agy-accounts", async (c) => {
+  const shouldRefresh = c.req.query("refresh") === "1";
+  const accountId = c.req.query("accountId")?.trim() || undefined;
+  try {
+    const state = shouldRefresh
+      ? await refreshAgyAccountUsage(accountId)
+      : getAgyAccountsPublicState();
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/agy-accounts/refresh", async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string };
+  try {
+    const state = await refreshAgyAccountUsage(
+      typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : undefined,
+    );
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/agy-accounts/active", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can switch CLI accounts" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string };
+  const targetId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+  if (!targetId) {
+    return c.json({ ok: false, error: "Missing accountId" }, 400);
+  }
+  try {
+    const state = setActiveAgyAccount(targetId);
+    const activeTurnCount = activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount();
+    return c.json({
+      ok: true,
+      state,
+      deferredToNextTurn: activeTurnCount > 0,
+      activeTurnCount,
+    });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.patch("/api/agy-accounts/:id", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can rename CLI accounts" }, 403);
+  }
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { label?: string };
+  try {
+    const state = updateAgyAccountLabel(id, String(body.label || ""));
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.delete("/api/agy-accounts/:id", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can remove CLI accounts" }, 403);
+  }
+  const id = c.req.param("id");
+  try {
+    const state = await removeAgyAccount(id, (removedId) => {
+      disposeAgyAcpDaemonsForAccount(removedId, true);
+    });
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/agy-accounts/login/start", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can start CLI sign-in" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { label?: string; accountId?: string };
+  try {
+    const session = await startAgyAccountLogin({
+      label: typeof body.label === "string" ? body.label : undefined,
+      accountId: typeof body.accountId === "string" ? body.accountId : undefined,
+    });
+    return c.json({ ok: true, session });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/agy-accounts/login/submit", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can complete CLI sign-in" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { sessionId?: string; code?: string };
+  try {
+    const res = await submitAgyAccountLoginCode(
+      String(body.sessionId || ""),
+      String(body.code || ""),
+    );
+    return c.json(res);
+  } catch (err: any) {
+    return c.json(
+      {
+        ok: false,
+        error: String(err?.message || err),
+        ...(err?.verifyUrl ? { verifyUrl: String(err.verifyUrl) } : {}),
+      },
+      400,
+    );
+  }
+});
+
+app.post("/api/agy-accounts/login/cancel", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can cancel CLI sign-in" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { sessionId?: string };
+  const res = cancelAgyAccountLogin(String(body.sessionId || ""));
+  return c.json({ ok: true, ...res });
+});
+
 app.post("/api/config/llm/modules/:id/install", async (c) => {
   const rawId = c.req.param("id");
   if (rawId !== "zengate" && rawId !== "ninerouter") {
@@ -4575,6 +4738,54 @@ app.delete("/api/auth/directories", async (c) => {
   return c.json({ policy });
 });
 
+app.get("/api/rooms/:id/goal", (c) => {
+  const roomId = c.req.param("id");
+  const room = kernel.getRoom(roomId);
+  if (!room) return c.json({ error: "Room not found" }, 404);
+  const goal = kernel.getActiveRoomGoal(roomId) || kernel.listRoomGoals(roomId, 1)[0] || null;
+  const events = goal ? kernel.listGoalEvents(goal.id, 60) : [];
+  return c.json({ goal, events });
+});
+
+app.post("/api/rooms/:id/goal/action", async (c) => {
+  const roomId = c.req.param("id");
+  const room = kernel.getRoom(roomId);
+  if (!room) return c.json({ error: "Room not found" }, 404);
+  const body = (await c.req.json().catch(() => ({}))) as { action?: string; reason?: string };
+  const action = String(body.action || "").trim().toLowerCase();
+  const active = kernel.getActiveRoomGoal(roomId);
+  if (!active) return c.json({ error: "No active goal in this room" }, 404);
+
+  if (action === "pause" || action === "stop") {
+    const res = kernel.transitionRoomGoal({
+      goalId: active.id,
+      toState: action === "pause" ? "paused" : "stopped",
+      actor: "user",
+      reason: body.reason?.trim() || `api_${action}`,
+      pauseReason: action === "pause" ? body.reason?.trim() || "用户在界面暂停" : undefined,
+    });
+    if (!res.ok) return c.json({ error: res.error }, 400);
+    for (const st of kernel.listScheduledTasks({ roomId, status: "active" })) {
+      if (st.purpose === "self_check") kernel.deleteScheduledTask(st.id);
+    }
+    sleepGuard.sync();
+    return c.json({ goal: res.goal, events: kernel.listGoalEvents(active.id, 60) });
+  }
+  if (action === "resume") {
+    const res = kernel.transitionRoomGoal({
+      goalId: active.id,
+      toState: "active",
+      actor: "user",
+      reason: body.reason?.trim() || "api_resume",
+      consecutiveErrors: 0,
+    });
+    if (!res.ok) return c.json({ error: res.error }, 400);
+    sleepGuard.sync();
+    return c.json({ goal: res.goal, events: kernel.listGoalEvents(active.id, 60) });
+  }
+  return c.json({ error: `Unsupported action: ${action}` }, 400);
+});
+
 app.get("/api/rooms/:id/auth", (c) => {
   const roomId = c.req.param("id");
   const snapshot = engine.getRoomAuthSnapshot(roomId);
@@ -5027,6 +5238,7 @@ function handleGracefulShutdown(signal: string, exitCode = 0): void {
   sleepGuard.dispose();
   iosSimulatorPlugin.disposeSync();
   coreCapabilities.dispose();
+  disposePendingAgyAccountLogins();
   const stoppedServices = stopAllManagedServicesSync();
   if (stoppedServices.length > 0) {
     console.log(`[ServiceLifecycle] shutdown (${signal}) stopped managed services=[${stoppedServices.join(",")}]`);

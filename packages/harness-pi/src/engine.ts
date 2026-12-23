@@ -82,6 +82,7 @@ import {
   type AgyCliRunOptions,
   type RawAgyToolCallEvent,
 } from "./gemini-cli.js";
+import { getActiveAgyAccountId } from "./agy-accounts.js";
 import {
   detectInstalledExternalClis,
   probeExternalCliHealth,
@@ -140,6 +141,14 @@ import {
   classifyAutoRecoveryDecision,
   isPermanentNonRecoverableError,
 } from "./turn-recovery.js";
+import {
+  evaluateGoalStopHook,
+  formatGoalEventsAudit,
+  formatGoalSummary,
+  parseGoalSlashCommand,
+  runGoalVerifyCommand,
+  stripGoalSlashTokenForModel,
+} from "./goal-plugin.js";
 import { grantHolderRoomId, grantRoomRead, tierOfRoom } from "./room-access.js";
 import { createNativeSopTools, resolveToolProfile } from "./tools.js";
 import { ensureNineRouterRunning, stopNineRouterService } from "./ninerouter.js";
@@ -3590,6 +3599,187 @@ export class ChatSopEngine {
 
     try {
       const preRoom = this.kernel.getRoom(roomId);
+      // Modular `/goal` slash plugin hook: handles deterministic control commands with 0 LLM tokens,
+      // and creates/resumes SQLite goal state before running the turn so the 4-line contract plugin injects cleanly.
+      // We keep `userText` intact for chat history persistence/UI, and strip `/goal` only from `modelUserText`
+      // so downstream CLIs (e.g. `agy`) do not activate a competing built-in `/goal` Stop Hook.
+      let modelUserText = userText;
+      const goalCmd =
+        !options?.isScheduledTurn &&
+        !options?.groupContextId &&
+        !options?.disabledContextPlugins?.includes("goal-contract")
+          ? parseGoalSlashCommand(userText)
+          : null;
+      if (goalCmd && preRoom) {
+        const isZhGoal = uiLocale === "zh-CN";
+        const replyGoalImmediate = (replyText: string, freshRoom: VirtualRoom): SendMessageResult => {
+          const userMsg = options?.skipPersistUserMessage
+            ? {
+                id: `u_${Date.now()}`,
+                segmentId: freshRoom.activeSegmentId || "seg_001",
+                role: "user" as const,
+                content: userText,
+                createdAt: new Date().toISOString(),
+                estimatedTokens: 0,
+                meta: { kind: "normal" as const },
+              }
+            : this.kernel.recordRoomMessage(roomId, {
+                role: "user",
+                content: userText,
+                meta: { kind: "normal", ...(options?.userMessageMeta || {}) },
+              }).message;
+          const recorded = this.kernel.recordRoomMessage(roomId, {
+            role: "assistant",
+            content: replyText,
+            personaId: options?.personaId || freshRoom.activePersonaId,
+            meta: { kind: "normal" },
+          });
+          const trace: TurnTrace = {
+            traceId,
+            timestamp: new Date().toISOString(),
+            roomId,
+            roomName: recorded.room.name,
+            segmentId: recorded.room.activeSegmentId,
+            personaName: recorded.message.personaName || "",
+            engineMode: "demo",
+            model: "goal-plugin",
+            userPreview: userText.slice(0, 80),
+            status: "ok",
+            timings: { preTurnMs: 0, ttftMs: 0, llmTotalMs: 0, postTurnMs: 0, totalMs: Date.now() - t0 },
+            contextStats: { systemPromptChars: 0, windowMessagesCount: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0 },
+            toolEvents: [],
+            rolloverTriggered: false,
+            bottleneckHint: "goal-plugin 0-token",
+          };
+          const result: SendMessageResult = {
+            userMessage: userMsg,
+            assistantMessage: recorded.message,
+            rollover: { triggered: false },
+            room: recorded.room,
+            toolAudit: [],
+            steps: [],
+            engineMode: "demo",
+            trace,
+          };
+          onEvent?.({ type: "delta", text: replyText });
+          onEvent?.({ type: "done", result });
+          return result;
+        };
+
+        if (goalCmd.kind === "status") {
+          const g = this.kernel.getActiveRoomGoal(roomId) || this.kernel.listRoomGoals(roomId, 1)[0] || null;
+          return replyGoalImmediate(formatGoalSummary(g, isZhGoal), preRoom);
+        }
+        if (goalCmd.kind === "events") {
+          const g = this.kernel.getActiveRoomGoal(roomId) || this.kernel.listRoomGoals(roomId, 1)[0] || null;
+          const evs = g ? this.kernel.listGoalEvents(g.id, 40) : [];
+          return replyGoalImmediate(formatGoalEventsAudit(evs, isZhGoal), preRoom);
+        }
+        if (goalCmd.kind === "pause") {
+          const active = this.kernel.getActiveRoomGoal(roomId);
+          if (!active) {
+            return replyGoalImmediate(isZhGoal ? "当前会话没有进行中的 `/goal`。" : "No active `/goal` to pause.", preRoom);
+          }
+          const tr = this.kernel.transitionRoomGoal({
+            goalId: active.id,
+            toState: "paused",
+            actor: "user",
+            reason: goalCmd.reason || "user_paused_cmd",
+            pauseReason: goalCmd.reason || (isZhGoal ? "用户执行 /goal pause" : "Paused via /goal pause"),
+          });
+          // Cancel pending goal/self_check timers on explicit pause
+          for (const st of this.kernel.listScheduledTasks({ roomId, status: "active" })) {
+            if (st.purpose === "self_check") this.kernel.deleteScheduledTask(st.id);
+          }
+          return replyGoalImmediate(
+            tr.ok && tr.goal ? formatGoalSummary(tr.goal, isZhGoal) : tr.error || "Pause failed",
+            preRoom,
+          );
+        }
+        if (goalCmd.kind === "stop") {
+          const active = this.kernel.getActiveRoomGoal(roomId);
+          if (!active) {
+            return replyGoalImmediate(isZhGoal ? "当前会话没有进行中的 `/goal`。" : "No active `/goal` to stop.", preRoom);
+          }
+          const tr = this.kernel.transitionRoomGoal({
+            goalId: active.id,
+            toState: "stopped",
+            actor: "user",
+            reason: goalCmd.reason || "user_stopped_cmd",
+          });
+          for (const st of this.kernel.listScheduledTasks({ roomId, status: "active" })) {
+            if (st.purpose === "self_check") this.kernel.deleteScheduledTask(st.id);
+          }
+          return replyGoalImmediate(
+            tr.ok && tr.goal ? formatGoalSummary(tr.goal, isZhGoal) : tr.error || "Stop failed",
+            preRoom,
+          );
+        }
+        if (goalCmd.kind === "start") {
+          modelUserText = stripGoalSlashTokenForModel(userText, goalCmd, isZhGoal);
+          const created = this.kernel.createRoomGoal({
+            roomId,
+            objective: goalCmd.objective,
+            verifyCmd: goalCmd.verifyCmd,
+            maxHops: goalCmd.maxHops,
+            maxHours: goalCmd.maxHours,
+            actor: "user",
+            reason: "user_slash_goal",
+          });
+          onEvent?.({
+            type: "step_upsert",
+            step: {
+              id: `goal_started_${created.id}`,
+              kind: "sop",
+              title: isZhGoal ? `已开启长任务目标 · ${created.id}` : `Goal started · ${created.id}`,
+              detail: created.objective.slice(0, 80),
+              state: "done",
+            },
+          });
+        } else if (goalCmd.kind === "resume") {
+          const active = this.kernel.getActiveRoomGoal(roomId);
+          if (!active) {
+            return replyGoalImmediate(isZhGoal ? "当前会话没有可恢复的 `/goal`。" : "No paused `/goal` to resume.", preRoom);
+          }
+          modelUserText = stripGoalSlashTokenForModel(userText, goalCmd, isZhGoal);
+          if (active.state === "paused" || active.state === "paused_approval") {
+            this.kernel.transitionRoomGoal({
+              goalId: active.id,
+              toState: "active",
+              actor: "user",
+              reason: "user_resumed_cmd",
+              consecutiveErrors: 0,
+            });
+          }
+        }
+      } else if (preRoom && options?.origin === "user" && !options?.isScheduledTurn) {
+        // If user clicks Resume button ("继续") or replies concisely to resume a paused goal, reactivate cleanly.
+        const existingGoal = this.kernel.getActiveRoomGoal(roomId);
+        if (
+          existingGoal &&
+          (existingGoal.state === "paused_approval" || existingGoal.state === "paused") &&
+          /^(?:继续|接着|继续执行|恢复|continue|resume|yes|confirm|是)\b/i.test(userText.trim())
+        ) {
+          this.kernel.transitionRoomGoal({
+            goalId: existingGoal.id,
+            toState: "active",
+            actor: "user",
+            reason: "user_resumed_reply",
+            consecutiveErrors: 0,
+          });
+        } else if (
+          existingGoal &&
+          existingGoal.state === "paused_approval" &&
+          /(?:停止目标|stop goal)/i.test(userText.trim())
+        ) {
+          this.kernel.transitionRoomGoal({
+            goalId: existingGoal.id,
+            toState: "stopped",
+            actor: "user",
+            reason: "user_stopped_from_approval_card",
+          });
+        }
+      }
       if (preRoom && preRoom.kind === "group" && !options?.groupContextId) {
         const delegatedTarget = this.resolveGroupDelegatedMemberTarget(preRoom, userText, options);
         if (delegatedTarget) {
@@ -3857,7 +4047,7 @@ export class ChatSopEngine {
       ? ""
       : buildBuiltinSkillsCatalogPrompt(turnLocale, options?.disabledContextPlugins);
     const resolveUpload = (storageName: string) => this.kernel.resolveUploadPath(storageName);
-    const promptText = buildPromptTextWithAttachments(userText, options?.attachments, resolveUpload);
+    const promptText = buildPromptTextWithAttachments(modelUserText, options?.attachments, resolveUpload);
 
     // 2.5 Pluggable Turn Context Plugins (skipped on single-file Fast-Path to eliminate extra cross-room tokens)
     const turnContextExtras = fastPathCheck.hit
@@ -4023,6 +4213,8 @@ export class ChatSopEngine {
     let turnTimedOut = false;
     let turnTimeoutReason: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover" | undefined;
     let turnPermissionDenied = false;
+    let turnPermissionTimedOut = false;
+    let turnPermissionTimeoutReason: string | undefined;
     let turnResourceDeferred = false;
     let turnResourceDeferredKind: "heavy" | "scan" | undefined;
     let turnAbortedMidTask = false;
@@ -4055,6 +4247,8 @@ export class ChatSopEngine {
         turnTimedOut = false;
         turnTimeoutReason = undefined;
         turnPermissionDenied = false;
+        turnPermissionTimedOut = false;
+        turnPermissionTimeoutReason = undefined;
         turnResourceDeferred = false;
         turnResourceDeferredKind = undefined;
         turnAbortedMidTask = false;
@@ -4578,6 +4772,9 @@ export class ChatSopEngine {
           ? resolvedCliSoftLimit
           : ctxCfgForCli.rolloverSoftTokenLimit,
       );
+      // Lock active Antigravity account slot for this entire turn (including auto-continuations)
+      // so switching accounts mid-turn cleanly takes effect on the next turn without disrupting this one.
+      const turnAgyAccountId = getActiveAgyAccountId();
       const runSelectedCli = async (
         promptStr: string,
         sessionIdOverride?: string,
@@ -4591,6 +4788,7 @@ export class ChatSopEngine {
                 model: turnLlmConfig.model || "gemini-helium-high",
                 prompt: promptStr,
                 roomId,
+                accountId: turnAgyAccountId,
                 existingSessionId: sessionIdOverride,
                 cwd: resolvedTurnCwd,
                 mcpServers: acpMcpServers,
@@ -5090,6 +5288,8 @@ export class ChatSopEngine {
       } else {
         runError = cliRes.error || `${cliProviderMode} 执行失败`;
         turnPermissionDenied = Boolean(cliRes.permissionDenied);
+        turnPermissionTimedOut = Boolean(cliRes.permissionTimedOut);
+        turnPermissionTimeoutReason = cliRes.permissionTimeoutReason;
         turnResourceDeferred = Boolean(cliRes.resourceDeferred);
         turnResourceDeferredKind = cliRes.resourceDeferredKind;
         turnAbortedMidTask = Boolean(cliRes.abortedMidTask);
@@ -6601,6 +6801,7 @@ export class ChatSopEngine {
         hasInteractivePrompt: Boolean(latestInteractivePrompt),
         isDemoMode: turnModelInfo.provider === "demo",
         permissionDenied: turnPermissionDenied,
+        permissionTimedOut: turnPermissionTimedOut,
         resourceDeferred: turnResourceDeferred,
         resourceDeferredKind: turnResourceDeferredKind,
         timedOut: turnTimedOut,
@@ -6678,6 +6879,58 @@ export class ChatSopEngine {
         assistantText = assistantText
           ? `${assistantText}\n\n---\n${finalWrapUp}`
           : finalWrapUp;
+      }
+    }
+
+    // Modular `/goal` Stop Hook (0 overhead when room has no open goal):
+    // Prevents polite premature exit at phase boundaries, converts approval timeouts into
+    // `paused_approval` resume cards, and enforces bounded hop/deadline/loop caps.
+    if (!options?.groupContextId && !options?.disabledContextPlugins?.includes("goal-contract")) {
+      try {
+        const hasActiveSelfCheckNow = this.kernel
+          .listScheduledTasks({ roomId, status: "active" })
+          .some((t) => t.purpose === "self_check");
+        const activeRoomNow = this.kernel.getRoom(roomId);
+        const goalAuthDirs = this.getRoomAuthSnapshot(roomId)?.effectivePolicy.allowedDirectories || [];
+        const goalOut = await evaluateGoalStopHook({
+          kernel: this.kernel,
+          roomId,
+          personaId: effectivePersona.id,
+          personaName: effectivePersona.name,
+          personaAvatar: effectivePersona.avatar,
+          runError,
+          wasAborted,
+          permissionDenied: turnPermissionDenied,
+          permissionTimedOut: turnPermissionTimedOut,
+          permissionTimeoutReason: turnPermissionTimeoutReason,
+          loopDetected: turnTimeoutReason === "loop_detected",
+          autoRecoveryScheduled,
+          hasActiveSelfCheck: hasActiveSelfCheckNow,
+          isZh: isZhUi,
+          verifyCwd: goalAuthDirs[0] || process.cwd(),
+          runVerify: runGoalVerifyCommand,
+        });
+        if (goalOut.handled) {
+          if (goalOut.stepTitle) {
+            emitStep({
+              id: `goal_stop_hook_${Date.now()}`,
+              kind: "sop",
+              title: goalOut.stepTitle,
+              detail: goalOut.stepDetail,
+              state: "done",
+            });
+          }
+          if (goalOut.interactivePrompt) {
+            emitInteractivePrompt(goalOut.interactivePrompt);
+          }
+          if (goalOut.notice) {
+            assistantText = assistantText
+              ? `${assistantText}\n\n${goalOut.notice}`
+              : goalOut.notice;
+          }
+        }
+      } catch (goalErr) {
+        console.warn("[Engine] goal stop hook error:", (goalErr as Error).message);
       }
     }
 
@@ -7303,6 +7556,7 @@ export class ChatSopEngine {
               prompt: cliPrompt,
               roomId: groupId,
               daemonScopeKey: `${groupId}::${persona.id}`,
+              accountId: getActiveAgyAccountId(),
               existingSessionId: undefined,
               cwd: this.kernel.resolveDefaultWorkDir(),
               locale: turnLocale,

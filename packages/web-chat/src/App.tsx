@@ -4,6 +4,7 @@ import { AlertTriangle, EyeOff, FolderOpen, RotateCcw, Users } from "lucide-reac
 import { Toaster, toast } from "sonner";
 import {
   api,
+  isOpenGoalState,
   type ApprovalDecision,
   type ChatAttachment,
   type ChatMessage,
@@ -17,6 +18,7 @@ import {
   type PendingApprovalRequest,
   type PermissionProfilePreset,
   type Persona,
+  type RoomGoal,
   type TaskLeaseGrant,
   type RewindFilePreviewItem,
   type ScheduledTask,
@@ -422,6 +424,12 @@ export default function App() {
   const [streamingText, setStreamingText] = useState("");
   const [streamingSteps, setStreamingSteps] = useState<ExecutionStep[]>([]);
   const [liveTaskPlan, setLiveTaskPlan] = useState<LiveTaskPlanState | null>(null);
+  const [roomGoalState, setRoomGoalState] = useState<{
+    roomId: string;
+    goal: RoomGoal | null;
+  } | null>(null);
+  const goalFetchSeqRef = useRef(0);
+  const goalPluginEnabledRef = useRef(true);
   const [liveInteractivePrompt, setLiveInteractivePrompt] = useState<{
     roomId: string;
     prompt: InteractivePromptPayload;
@@ -2541,6 +2549,93 @@ export default function App() {
     [],
   );
 
+  goalPluginEnabledRef.current = uiPlugins["goal-command"];
+
+  const refreshRoomGoal = useCallback((roomId: string) => {
+    if (!roomId || !goalPluginEnabledRef.current) {
+      setRoomGoalState(null);
+      return;
+    }
+    const seq = ++goalFetchSeqRef.current;
+    void api
+      .getRoomGoal(roomId)
+      .then((res) => {
+        if (seq !== goalFetchSeqRef.current) return;
+        const open = res.goal && isOpenGoalState(res.goal.state) ? res.goal : null;
+        setRoomGoalState({ roomId, goal: open });
+      })
+      .catch(() => {
+        // Keep previous state on transient fetch errors; next trigger will re-sync.
+      });
+  }, []);
+
+  const maybeRefreshGoalForStep = useCallback(
+    (roomId: string, step: ExecutionStep) => {
+      if (!roomId || !goalPluginEnabledRef.current) return;
+      if (
+        step.id.startsWith("goal_") ||
+        /长任务目标|目标契约|目标状态|Goal\s*(?:started|→|auto-continue|paused|halted|verified)/i.test(
+          step.title || "",
+        )
+      ) {
+        refreshRoomGoal(roomId);
+      }
+    },
+    [refreshRoomGoal],
+  );
+
+  const handleGoalAction = useCallback(
+    async (action: "pause" | "resume" | "stop") => {
+      const targetRoomId = selectedRoom?.id;
+      if (!targetRoomId) return;
+      try {
+        const res = await api.performRoomGoalAction(targetRoomId, action);
+        const open = res.goal && isOpenGoalState(res.goal.state) ? res.goal : null;
+        setRoomGoalState({ roomId: targetRoomId, goal: open });
+        if (action === "resume" && open?.state === "active") {
+          appendSystemNotice(
+            language === "en"
+              ? `Goal ${open.id} resumed — send "continue" to run the next step immediately.`
+              : `目标 ${open.id} 已恢复为进行中；发一句「继续」即可立刻推进下一步。`,
+            targetRoomId,
+          );
+        }
+      } catch (err) {
+        appendSystemNotice(
+          language === "en"
+            ? `Goal action failed: ${(err as Error).message}`
+            : `目标操作失败：${(err as Error).message}`,
+          targetRoomId,
+        );
+      }
+    },
+    [selectedRoom?.id, appendSystemNotice, language],
+  );
+
+  useEffect(() => {
+    if (draftMode || !selectedRoom?.id || !uiPlugins["goal-command"]) {
+      goalFetchSeqRef.current += 1;
+      setRoomGoalState(null);
+      return;
+    }
+    const isGroupRoom =
+      selectedRoom.kind === "group" || selectedRoom.personas.length > 1;
+    if (isGroupRoom) {
+      goalFetchSeqRef.current += 1;
+      setRoomGoalState(null);
+      return;
+    }
+    setRoomGoalState((prev) => (prev?.roomId === selectedRoom.id ? prev : null));
+    refreshRoomGoal(selectedRoom.id);
+  }, [
+    draftMode,
+    selectedRoom?.id,
+    selectedRoom?.kind,
+    selectedRoom?.personas.length,
+    uiPlugins["goal-command"],
+    refreshRoomGoal,
+  ]);
+
   // Effect A: Load room messages on room switch & tear down any previous room's reattach stream
   useEffect(() => {
     if (draftMode || !activeRoomId) {
@@ -2920,6 +3015,7 @@ export default function App() {
               onStepUpsert: (step) => {
                 if (attachCtrl.signal.aborted) return;
                 upsertStreamStep(step);
+                maybeRefreshGoalForStep(targetRoomId, step);
               },
               onPlanUpdate: (steps) => {
                 if (attachCtrl.signal.aborted) return;
@@ -2954,6 +3050,7 @@ export default function App() {
                 clearLiveRoomTurnStatus(targetRoomId);
                 invalidateRoomMessagesCache(targetRoomId);
                 finalizeLiveTaskPlan(targetRoomId, "stopped");
+                refreshRoomGoal(targetRoomId);
                 if (ev.room) {
                   upsertFreshRoom(ev.room);
                 }
@@ -3001,6 +3098,7 @@ export default function App() {
             .catch(() => {});
         }
                 finalizeLiveTaskPlan(targetRoomId, "completing", res.plan);
+                refreshRoomGoal(res.room.id);
                 upsertFreshRoom(res.room);
                 if (res.room.personas.length > 0) {
                   setPersonas((prev) => {
@@ -3044,6 +3142,7 @@ export default function App() {
                 clearStopFallbackTimer();
                 clearLiveRoomTurnStatus(targetRoomId);
                 finalizeLiveTaskPlan(targetRoomId, "stopped");
+                refreshRoomGoal(targetRoomId);
                 setLiveReview(null);
                 await loadRoomMessages(targetRoomId).catch(() => {});
                 appendSystemNotice(
@@ -4148,6 +4247,7 @@ export default function App() {
 
     const disabledContextPlugins: string[] = [];
     if (!uiPlugins["persona-mention"]) disabledContextPlugins.push("persona-mention-summary");
+    if (!uiPlugins["goal-command"]) disabledContextPlugins.push("goal-contract");
     if (!uiPlugins["squad-board"]) disabledContextPlugins.push("squad-dispatch");
     if (!uiPlugins.scheduler) disabledContextPlugins.push("scheduler");
 
@@ -4357,6 +4457,7 @@ export default function App() {
       onStepUpsert: (step: ExecutionStep) => {
         if (isDetached()) return;
         upsertStreamStep(step);
+        if (targetRoomId) maybeRefreshGoalForStep(targetRoomId, step);
       },
       onPlanUpdate: (steps: TaskPlanStep[]) => {
         if (isDetached()) return;
@@ -4411,6 +4512,7 @@ export default function App() {
         if (isDetached()) return;
         clearStopFallbackTimer();
         finalizeLiveTaskPlan(targetRoomId, "stopped");
+        if (targetRoomId) refreshRoomGoal(targetRoomId);
         if (ev.partialSaved && ev.userMessage && ev.assistantMessage) {
           loadSeqRef.current += 1;
           setMessages((prev) => {
@@ -4509,6 +4611,7 @@ export default function App() {
         if (isDetached()) return;
         clearStopFallbackTimer();
         finalizeLiveTaskPlan(res.room.id, "completing", res.plan);
+        refreshRoomGoal(res.room.id);
         loadSeqRef.current += 1;
 
         if (res.rollover.triggered && targetRoomId) {
@@ -4636,6 +4739,7 @@ export default function App() {
         if (isDetached()) return;
         clearStopFallbackTimer();
         finalizeLiveTaskPlan(targetRoomId, "stopped");
+        if (targetRoomId) refreshRoomGoal(targetRoomId);
         if (targetRoomId) {
           try {
             const latestSeg = await api.getMessages(targetRoomId);
@@ -6912,6 +7016,23 @@ export default function App() {
     [uiPlugins.scheduler, scheduledTasks, rooms],
   );
 
+  const selectedRoomWaitingTaskId = selectedRoom?.id
+    ? waitingScheduleByRoom[selectedRoom.id]?.taskId ?? null
+    : null;
+  useEffect(() => {
+    if (draftMode || !selectedRoom?.id || !uiPlugins["goal-command"]) return;
+    if (selectedRoom.kind === "group" || selectedRoom.personas.length > 1) return;
+    refreshRoomGoal(selectedRoom.id);
+  }, [
+    selectedRoomWaitingTaskId,
+    draftMode,
+    selectedRoom?.id,
+    selectedRoom?.kind,
+    selectedRoom?.personas.length,
+    uiPlugins["goal-command"],
+    refreshRoomGoal,
+  ]);
+
   const effectiveTrafficLight = liveTrafficLight ?? health?.trafficLight ?? null;
 
   const roomResourceActivityByRoom = useMemo(
@@ -7493,6 +7614,7 @@ export default function App() {
                     rooms={rooms}
                     runningRoomIds={backgroundRunningRoomIds}
                     enableMentions={uiPlugins["persona-mention"]}
+                    enableGoalCommand={uiPlugins["goal-command"]}
                     leftSidebarCollapsed={hasDesktopLeft && isPreviewOpen}
                     onExpandLeftSidebar={handleCollapseRightPane}
                     rightPaneOpen={isPreviewOpen}
@@ -7560,6 +7682,14 @@ export default function App() {
                           ? liveTaskPlan
                           : null
                     }
+                    activeGoal={
+                      !activeSquadLiveFlow &&
+                      uiPlugins["goal-command"] &&
+                      roomGoalState?.roomId === selectedRoom.id
+                        ? roomGoalState.goal
+                        : null
+                    }
+                    onGoalAction={handleGoalAction}
                     onDismissTaskPlan={() => setLiveTaskPlan(null)}
                     interactivePrompt={activeInteractivePrompt}
                     onSubmitInteractivePrompt={handleSubmitInteractivePrompt}
@@ -7602,6 +7732,7 @@ export default function App() {
                     artifactDrawerOpen={isPreviewOpen}
                     onToggleArtifactDrawer={handleToggleArtifactDrawer}
                     enableMentions={uiPlugins["persona-mention"]}
+                    enableGoalCommand={uiPlugins["goal-command"]}
                     enableSquadPlugin={uiPlugins["squad-board"]}
                     squadBoardOpen={isSquadBoardOpen}
                     onOpenSquadBoard={uiPlugins["squad-board"] ? handleOpenSquadBoard : undefined}

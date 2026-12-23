@@ -16,7 +16,7 @@ export interface SecuritySecondaryReview {
   riskTier: SecurityReviewRiskTier;
   /** Whether this action affects the local host, a remote host, or both. */
   targetScope: SecurityReviewTargetScope;
-  /** Concrete target label, e.g. "远程主机 192.168.50.34" or "本机 macOS". */
+  /** Concrete target label, e.g. "远程主机 192.0.2.10" or "本机 macOS". */
   targetLabel?: string;
   /** True if purely read-only inspection (no writes/deletes/formats). */
   readOnly: boolean;

@@ -13,4 +13,5 @@ export * from "./file-rewind.js";
 export * from "./scheduler.js";
 export * from "./fallback-workspace.js";
 export * from "./trail-governance.js";
+export * from "./goal.js";
 export * from "./kernel.js";

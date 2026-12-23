@@ -16,8 +16,10 @@ import { AGY_PLUGIN_PRESET_MODELS } from "@chat-sop/provider-plugins";
 import {
   disposeAgyAcpDaemonForRoom,
   disposeAgyAcpDaemons,
+  disposeAgyAcpDaemonsForAccount,
   runAgyAcpTurn,
 } from "./agy-acp-client.js";
+import { resolveAgyAccountEnv } from "./agy-accounts.js";
 import { killProcessTree, processGuard, resolvePlatformSpawn } from "./process-guard.js";
 import {
   formatInteractivePromptFallbackText,
@@ -27,7 +29,11 @@ import {
 } from "./interactive-prompt-parser.js";
 import { isPlanToolName, normalizePlanPayload, planSignature } from "./plan-parser.js";
 
-export { disposeAgyAcpDaemonForRoom, disposeAgyAcpDaemons };
+export {
+  disposeAgyAcpDaemonForRoom,
+  disposeAgyAcpDaemons,
+  disposeAgyAcpDaemonsForAccount,
+};
 
 export interface AcpMcpServerHeader {
   name: string;
@@ -95,6 +101,8 @@ export interface AgyCliRunOptions {
   roomId?: string;
   /** Optional sub-scope key (e.g. `groupId::personaId`) for parallel member runs under one roomId. */
   daemonScopeKey?: string;
+  /** Optional Antigravity account slot id (defaults to currently active slot). */
+  accountId?: string;
   existingSessionId?: string;
   cwd?: string;
   /** Optional HTTP MCP servers appended into ACP session/new and session/resume (merges with host MCPs). */
@@ -135,6 +143,9 @@ export interface AgyCliRunResult {
   timedOut?: boolean;
   timeoutReason?: "idle" | "tool_idle" | "max_wall_clock" | "loop_detected" | "context_rollover";
   permissionDenied?: boolean;
+  /** True when denial came specifically from approval-card wait timeout (user away), NOT explicit user rejection. */
+  permissionTimedOut?: boolean;
+  permissionTimeoutReason?: string;
   /** True when ACP aborted the sub-turn solely due to a SOP `[x]` guardrail rejection (safe to auto-continue). */
   sopGuardBlocked?: boolean;
   sopGuardReason?: string;
@@ -611,6 +622,8 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
     };
   }
 
+  const accountResolved = await resolveAgyAccountEnv(opts.accountId, process.env);
+
   return await new Promise<AgyCliRunResult>((resolve) => {
     let stdoutBuf = "";
     let stderrText = "";
@@ -652,7 +665,7 @@ export async function runAgyCliTurn(opts: AgyCliRunOptions): Promise<AgyCliRunRe
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
-        ...process.env,
+        ...accountResolved.env,
         NO_COLOR: "1",
       },
     });

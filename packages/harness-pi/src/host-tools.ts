@@ -1,4 +1,5 @@
 import type { SopKernel } from "@chat-sop/sop-kernel";
+import { tedcubGoalHostTool } from "./goal-plugin.js";
 
 /**
  * Tedcub Host Tool Registry — single source of truth for tools whose capability lives in the
@@ -64,7 +65,7 @@ const restartCoreTool: HostToolSpec = {
   execute: async (ctx) => ctx.runtimeHost!.requestRestartWhenIdle(ctx.roomId),
 };
 
-export const HOST_TOOLS: readonly HostToolSpec[] = [restartCoreTool];
+export const HOST_TOOLS: readonly HostToolSpec[] = [restartCoreTool, tedcubGoalHostTool];
 
 const PROFILE_RANK = { chat: 0, work: 1, full: 2 } as const;
 

@@ -29,6 +29,12 @@ import {
 import { isPlanToolName, normalizePlanPayload, planSignature } from "./plan-parser.js";
 import { TurnProgressMonitor } from "./turn-progress-monitor.js";
 import { InTurnWatermark, payloadChars } from "./turn-watermark.js";
+import { didHostSleepDuringDelay } from "./turn-recovery.js";
+import {
+  DEFAULT_AGY_ACCOUNT_ID,
+  getActiveAgyAccountId,
+  resolveAgyAccountEnv,
+} from "./agy-accounts.js";
 
 interface PendingRpc {
   method: string;
@@ -514,6 +520,7 @@ class WarmAgyAcpDaemon {
   readonly bin: string;
   readonly scopeKey: string;
   readonly roomId: string;
+  readonly accountId: string;
   private child: ChildProcessWithoutNullStreams | null = null;
   private initPromise: Promise<void> | null = null;
   private reqId = 1;
@@ -533,10 +540,11 @@ class WarmAgyAcpDaemon {
   } | null = null;
   private cancelKillEscalation: (() => void) | null = null;
 
-  constructor(bin: string, scopeKey: string, roomId: string) {
+  constructor(bin: string, scopeKey: string, roomId: string, accountId = DEFAULT_AGY_ACCOUNT_ID) {
     this.bin = bin;
     this.scopeKey = scopeKey;
     this.roomId = roomId;
+    this.accountId = accountId;
   }
 
   isIdle(): boolean {
@@ -600,6 +608,7 @@ class WarmAgyAcpDaemon {
       }
     }
     const acpLaunch = resolvePlatformSpawn(this.bin, acpArgs);
+    const accountResolved = await resolveAgyAccountEnv(this.accountId, process.env);
     const child = spawn(acpLaunch.command, acpLaunch.args, {
       cwd: os.homedir(),
       detached,
@@ -608,7 +617,7 @@ class WarmAgyAcpDaemon {
       windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
       env: {
-        ...process.env,
+        ...accountResolved.env,
         NO_COLOR: "1",
         ...(this.roomId ? { TEDCUB_ROOM_ID: this.roomId } : {}),
       },
@@ -797,12 +806,26 @@ class WarmAgyAcpDaemon {
   call<T = any>(method: string, params: Record<string, unknown>, timeoutMs = 60_000): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const id = this.reqId++;
-      const timer = setTimeout(() => {
-        if (this.pending.has(id)) {
+      let sleepGraceLeft = 3;
+      const armTimer = (): NodeJS.Timeout => {
+        const armedAt = Date.now();
+        return setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          const elapsed = Date.now() - armedAt;
+          // Host slept (e.g. macOS idle sleep froze Node timer): grant a bounded grace window
+          // so Wi-Fi/TCP/ACP can recover instead of falsely killing the session on wake.
+          if (sleepGraceLeft > 0 && didHostSleepDuringDelay(elapsed, timeoutMs)) {
+            sleepGraceLeft -= 1;
+            const nextTimer = armTimer();
+            const entry = this.pending.get(id);
+            if (entry) entry.timer = nextTimer;
+            return;
+          }
           this.pending.delete(id);
           reject(new Error(`ACP RPC timeout (${method}, ${Math.round(timeoutMs / 1000)}s)`));
-        }
-      }, timeoutMs);
+        }, timeoutMs);
+      };
+      const timer = armTimer();
       this.pending.set(id, { method, resolve, reject, timer });
       try {
         this.writeJson({ jsonrpc: "2.0", id, method, params });
@@ -918,19 +941,45 @@ function evictExcessIdleDaemons(maxKeep = MAX_IDLE_DAEMONS, excludeScopeKey?: st
   }
 }
 
-function getDaemon(bin: string, roomId?: string, daemonScopeKey?: string): WarmAgyAcpDaemon {
+function getDaemon(
+  bin: string,
+  roomId?: string,
+  daemonScopeKey?: string,
+  accountId?: string,
+): WarmAgyAcpDaemon {
   const effectiveRoomId = roomId || "__shared__";
-  const scopeKey = daemonScopeKey
+  const effectiveAccountId = accountId?.trim() || getActiveAgyAccountId() || DEFAULT_AGY_ACCOUNT_ID;
+  const baseScopeKey = daemonScopeKey
     ? `${bin}::${daemonScopeKey}`
     : roomId
       ? `${bin}::${roomId}`
       : `${bin}::__shared__`;
+  const scopeKey =
+    effectiveAccountId === DEFAULT_AGY_ACCOUNT_ID
+      ? baseScopeKey
+      : `${baseScopeKey}::acct:${effectiveAccountId}`;
   let daemon = daemonByKey.get(scopeKey);
   if (!daemon) {
-    daemon = new WarmAgyAcpDaemon(bin, scopeKey, effectiveRoomId);
+    daemon = new WarmAgyAcpDaemon(bin, scopeKey, effectiveRoomId, effectiveAccountId);
     daemonByKey.set(scopeKey, daemon);
   }
   return daemon;
+}
+
+/**
+ * Disposes `agy acp` daemons associated with a specific Antigravity account slot.
+ * When `force` is false, only idle daemons are disposed so active turns finish cleanly.
+ */
+export function disposeAgyAcpDaemonsForAccount(accountId: string, force = false): number {
+  const target = accountId.trim() || DEFAULT_AGY_ACCOUNT_ID;
+  let count = 0;
+  for (const d of Array.from(daemonByKey.values())) {
+    if (d.accountId === target && (force || d.isIdle())) {
+      d.dispose(force);
+      count += 1;
+    }
+  }
+  return count;
 }
 
 /**
@@ -1005,7 +1054,7 @@ export async function runAgyAcpTurn(
     };
   }
 
-  const daemon = getDaemon(bin, opts.roomId, opts.daemonScopeKey);
+  const daemon = getDaemon(bin, opts.roomId, opts.daemonScopeKey, opts.accountId);
   daemon.beginTurn();
 
   const stepsMap = new Map<string, ExecutionStep>();
@@ -1031,11 +1080,14 @@ export async function runAgyAcpTurn(
   });
   let lastDeniedReason = "";
   let lastDeniedByPolicy = false;
+  let lastDeniedByTimeout = false;
+  let lastTimeoutDeniedReason = "";
   let lastDeniedBySopGuard = false;
   let lastSopGuardReason = "";
   let lastDeniedByResource = false;
   let lastResourceDeferredKind: "heavy" | "scan" | undefined;
   let lastResourceDeferredReason = "";
+  let sleepGraceResetsLeft = 3;
   let textCharsSinceLastDenial = 0;
   let textCharsSinceLastToolError = 0;
   let sawToolErrorAfterLastText = false;
@@ -1196,7 +1248,14 @@ export async function runAgyAcpTurn(
     }
     stopToolHeartbeat();
     if (idleTimeoutTimer) clearTimeout(idleTimeoutTimer);
+    const armedAt = Date.now();
     idleTimeoutTimer = setTimeout(() => {
+      if (sleepGraceResetsLeft > 0 && didHostSleepDuringDelay(Date.now() - armedAt, idleTimeoutMs)) {
+        sleepGraceResetsLeft -= 1;
+        opts.onStatus?.("检测到宿主机刚从休眠唤醒，已自动重置无响应等待计时…");
+        touchActivity();
+        return;
+      }
       triggerWatchdogTimeout?.("idle");
     }, idleTimeoutMs);
   };
@@ -1742,6 +1801,10 @@ export async function runAgyAcpTurn(
         lastSopGuardReason = authRes.reason;
       }
       lastDeniedByPolicy = !lastDeniedByResource && authRes.decision === "deny_policy";
+      if (!lastDeniedByResource && authRes.decision === "deny_timeout") {
+        lastDeniedByTimeout = true;
+        lastTimeoutDeniedReason = `操作「${title}」等待审批超时（${authRes.reason}）`;
+      }
       lastDeniedReason = `操作「${title}」未获授权（${authRes.reason}）`;
       return { optionId: rejectOptionId };
     });
@@ -2280,7 +2343,14 @@ export async function runAgyAcpTurn(
       touchActivity();
       const armMaxWallTimer = (delayMs: number) => {
         if (maxWallTimeoutTimer) clearTimeout(maxWallTimeoutTimer);
+        const armedAt = Date.now();
         maxWallTimeoutTimer = setTimeout(() => {
+          if (sleepGraceResetsLeft > 0 && didHostSleepDuringDelay(Date.now() - armedAt, delayMs)) {
+            sleepGraceResetsLeft -= 1;
+            opts.onStatus?.("检测到宿主机刚从休眠唤醒，已为长任务补回宽限窗口…");
+            armMaxWallTimer(Math.min(delayMs, 300_000));
+            return;
+          }
           const grace = progressMonitor.tryGrantGraceExtension();
           if (grace.granted) {
             const extraMs = Math.min(600_000, Math.max(60_000, Math.round(maxTimeoutMs * 0.25)));
@@ -2447,6 +2517,13 @@ export async function runAgyAcpTurn(
       lastDeniedByPolicy &&
       permissionDenialCount > 0 &&
       (wasBlockedWithoutReply || isCancelledStop);
+    const wasBlockedByApprovalTimeout =
+      !wasDeferredByResourceAbort &&
+      !wasBlockedBySopGuardAbort &&
+      !wasBlockedByPolicyGuardAbort &&
+      lastDeniedByTimeout &&
+      permissionDenialCount > 0 &&
+      (wasBlockedWithoutReply || isCancelledStop);
     const endedSilentlyAfterToolError =
       !isCancelledStop &&
       !wasBlockedWithoutReply &&
@@ -2458,6 +2535,7 @@ export async function runAgyAcpTurn(
       isCancelledStop &&
       !wasBlockedWithoutReply &&
       !lastDeniedByPolicy &&
+      !lastDeniedByTimeout &&
       !lastDeniedByResource &&
       !lastDeniedBySopGuard;
     let effectiveText = fullText.trim();
@@ -2508,6 +2586,10 @@ export async function runAgyAcpTurn(
           (!wasDeferredByResourceAbort &&
             (wasBlockedWithoutReply || wasBlockedBySopGuardAbort || wasBlockedByPolicyGuardAbort)) ||
           undefined,
+        permissionTimedOut: wasBlockedByApprovalTimeout || undefined,
+        permissionTimeoutReason: wasBlockedByApprovalTimeout
+          ? lastTimeoutDeniedReason || lastDeniedReason
+          : undefined,
         resourceDeferred: wasDeferredByResourceAbort || undefined,
         resourceDeferredKind: wasDeferredByResourceAbort ? lastResourceDeferredKind : undefined,
         resourceDeferredReason: wasDeferredByResourceAbort
@@ -2540,9 +2622,11 @@ export async function runAgyAcpTurn(
               : endedSilentlyAfterToolError
                 ? `工具执行出错后回合意外中断${lastToolErrorDetail ? `（${lastToolErrorDetail}）` : ""}`
                 : wasBlockedWithoutReply
-                  ? lastDeniedByPolicy
-                    ? `${lastDeniedReason}。该操作命中安全策略保护红线，已被直接拦截。`
-                    : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
+                  ? wasBlockedByApprovalTimeout
+                    ? `${lastTimeoutDeniedReason || lastDeniedReason}。这不是你的拒绝，进度已保留；回来后点击继续或调整本对话权限即可接着跑。`
+                    : lastDeniedByPolicy
+                      ? `${lastDeniedReason}。该操作命中安全策略保护红线，已被直接拦截。`
+                      : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
                   : "ACP 未返回文本内容",
       },
     };

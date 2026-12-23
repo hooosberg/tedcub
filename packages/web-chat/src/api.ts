@@ -2812,4 +2812,195 @@ export const api = {
       method: "POST",
       body: JSON.stringify({}),
     }),
+
+  // Antigravity CLI multi-account switching (macOS isolated keychain)
+  getAgyAccounts: (refresh = false) =>
+    jsonFetch<{ ok: boolean; state: AgyAccountsPublicState }>(
+      `/api/agy-accounts${refresh ? "?refresh=1" : ""}`,
+    ),
+
+  refreshAgyAccounts: (accountId?: string) =>
+    jsonFetch<{ ok: boolean; state: AgyAccountsPublicState }>("/api/agy-accounts/refresh", {
+      method: "POST",
+      body: JSON.stringify(accountId ? { accountId } : {}),
+    }),
+
+  setActiveAgyAccount: (accountId: string) =>
+    jsonFetch<{
+      ok: boolean;
+      state: AgyAccountsPublicState;
+      deferredToNextTurn: boolean;
+      activeTurnCount: number;
+    }>("/api/agy-accounts/active", {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    }),
+
+  updateAgyAccountLabel: (accountId: string, label: string) =>
+    jsonFetch<{ ok: boolean; state: AgyAccountsPublicState }>(
+      `/api/agy-accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ label }),
+      },
+    ),
+
+  removeAgyAccount: (accountId: string) =>
+    jsonFetch<{ ok: boolean; state: AgyAccountsPublicState }>(
+      `/api/agy-accounts/${encodeURIComponent(accountId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
+
+  startAgyAccountLogin: (payload?: { label?: string; accountId?: string }) =>
+    jsonFetch<{ ok: boolean; session: AgyAccountLoginStartResult }>(
+      "/api/agy-accounts/login/start",
+      {
+        method: "POST",
+        body: JSON.stringify(payload || {}),
+      },
+    ),
+
+  submitAgyAccountLoginCode: (sessionId: string, code: string) =>
+    jsonFetch<{
+      ok: boolean;
+      accountId: string;
+      email?: string;
+      state: AgyAccountsPublicState;
+    }>("/api/agy-accounts/login/submit", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, code }),
+    }),
+
+  cancelAgyAccountLogin: (sessionId: string) =>
+    jsonFetch<{ ok: boolean; cancelled: boolean }>("/api/agy-accounts/login/cancel", {
+      method: "POST",
+      body: JSON.stringify({ sessionId }),
+    }),
+
+  getRoomGoal: (roomId: string) =>
+    jsonFetch<{ goal: RoomGoal | null; events: GoalEvent[] }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/goal`,
+    ),
+
+  performRoomGoalAction: (
+    roomId: string,
+    action: "pause" | "resume" | "stop",
+    reason?: string,
+  ) =>
+    jsonFetch<{ goal: RoomGoal | null; events: GoalEvent[] }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/goal/action`,
+      {
+        method: "POST",
+        body: JSON.stringify({ action, ...(reason ? { reason } : {}) }),
+      },
+    ),
 };
+
+export interface AgyQuotaBucket {
+  id: string;
+  name: string;
+  window: "weekly" | "5h" | string;
+  remainingFraction: number;
+  resetTime?: string;
+  description?: string;
+}
+
+export interface AgyQuotaGroup {
+  name: string;
+  description?: string;
+  buckets: AgyQuotaBucket[];
+}
+
+export interface AgyAccountUsage {
+  email?: string;
+  signedIn: boolean;
+  checkedAt: string;
+  groups: AgyQuotaGroup[];
+  error?: string;
+}
+
+export interface AgyAccountPublic {
+  id: string;
+  label: string;
+  isDefault: boolean;
+  isBuiltIn: boolean;
+  email?: string;
+  isolatedHome?: string;
+  createdAt: string;
+  usage?: AgyAccountUsage;
+}
+
+export interface AgyAccountsPublicState {
+  supported: boolean;
+  platformReason?: string;
+  activeAccountId: string;
+  accounts: AgyAccountPublic[];
+}
+
+export interface AgyAccountLoginStartResult {
+  sessionId: string;
+  accountId: string;
+  label: string;
+  authUrl: string;
+  status: "awaiting_code";
+  createdAt: string;
+}
+
+export type GoalState =
+  | "active"
+  | "waiting_job"
+  | "paused_approval"
+  | "paused"
+  | "done"
+  | "stopped"
+  | "failed";
+
+export type GoalActor = "user" | "ai" | "system" | "verify";
+
+export interface GoalActiveJob {
+  pid?: number;
+  logPath?: string;
+  step?: string;
+  startedAt?: string;
+}
+
+export interface RoomGoal {
+  id: string;
+  roomId: string;
+  objective: string;
+  verifyCmd?: string;
+  state: GoalState;
+  hopCount: number;
+  maxHops: number;
+  consecutiveErrors: number;
+  activeJob?: GoalActiveJob;
+  pauseReason?: string;
+  lastEvidence?: string;
+  deadlineAt?: string;
+  createdAt: string;
+  updatedAt: string;
+  closedAt?: string;
+}
+
+export interface GoalEvent {
+  id?: number;
+  goalId: string;
+  roomId: string;
+  fromState: GoalState | null;
+  toState: GoalState;
+  actor: GoalActor;
+  reason: string;
+  evidence?: string;
+  ts: string;
+}
+
+export function isOpenGoalState(state: GoalState | null | undefined): boolean {
+  return (
+    state === "active" ||
+    state === "waiting_job" ||
+    state === "paused_approval" ||
+    state === "paused"
+  );
+}

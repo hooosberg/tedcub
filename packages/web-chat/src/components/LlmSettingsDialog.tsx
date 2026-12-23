@@ -22,6 +22,7 @@ import {
 } from "../api";
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
+import { AgyAccountsSection } from "./AgyAccountsSection";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
@@ -1439,6 +1440,8 @@ export function LlmSettingsDialog({
                     </button>
                   </div>
                 )}
+
+                {id === "gemini-cli" && <AgyAccountsSection isZh={isZh} />}
 
                 {thisGatewayInstall && (
                   <div className="overflow-hidden rounded-xl border border-slate-800/85 bg-[#0d1117] text-slate-100">
