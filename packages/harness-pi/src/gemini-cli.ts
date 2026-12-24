@@ -158,6 +158,8 @@ export interface AgyCliRunResult {
   policyGuardReason?: string;
   /** True when ACP terminated mid-task with zero closing text after a denial or terminal tool error. */
   abortedMidTask?: boolean;
+  /** Non-fatal ACP session config warnings (e.g. unsupported effort value, RPC rejection, or readback mismatch). */
+  configWarnings?: string[];
   text: string;
   sessionId: string;
   resumed: boolean;
@@ -551,6 +553,21 @@ function extractThinkingChunk(su: Record<string, any>): { delta?: string; full?:
             ? su.summary
             : undefined;
   return { delta, full };
+}
+
+/**
+ * Maps high/medium reasoning-tier `agy` CLI models to a fast `-low` sibling for lightweight
+ * non-tool jobs (summarization, secondary security review). Also handles Orchestrator slugs
+ * that have no `-low` suffix and reject `thought_level: "low"` in `agy acp`.
+ */
+export function resolveFastAgyModel(model: string): string {
+  const m = (model || "gemini-helium-low").trim();
+  if (m === "gemini-pro-orchestrator-neon") return "gemini-4-neon-low";
+  if (m === "gemini-pro-orchestrator") return "gemini-4-carbon-low";
+  if (/(?:-(?:xhigh|high|medium))$/.test(m)) {
+    return m.replace(/(?:-(?:xhigh|high|medium))$/, "-low");
+  }
+  return m;
 }
 
 /**

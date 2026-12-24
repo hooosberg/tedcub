@@ -21,8 +21,8 @@ import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bri
 import { triggerDevReload } from "../utils/dev-reload";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.45";
-const APP_FALLBACK_BUILD = "053";
+const APP_FALLBACK_VERSION = "0.1.46";
+const APP_FALLBACK_BUILD = "054";
 
 const CONTRIBUTORS = [
   {
@@ -32,6 +32,14 @@ const CONTRIBUTORS = [
     avatarUrl: "https://github.com/q5146242431.png?size=96",
     roleZh: "原生 Windows 10/11 WebView2 桌面壳与跨平台兼容（PR #1）",
     roleEn: "Native Windows 10/11 WebView2 desktop shell & cross-platform support (PR #1)",
+  },
+  {
+    name: "Mason",
+    handle: "korrachung",
+    url: "https://github.com/korrachung",
+    avatarUrl: "https://github.com/korrachung.png?size=96",
+    roleZh: "Windows 原生桥与表单防覆写排查（Issue #2）、ACP 推理挡位动态解析审计（Issue #4）",
+    roleEn: "Windows native bridge & form-sync report (Issue #2), ACP thought-level config audit (Issue #4)",
   },
 ] as const;
 

@@ -9,7 +9,7 @@ import {
   type SecuritySecondaryReview,
 } from "@chat-sop/harness-auth";
 import type { ProviderPluginId } from "@chat-sop/provider-plugins";
-import { runAgyCliTurn } from "./gemini-cli.js";
+import { resolveFastAgyModel, runAgyCliTurn } from "./gemini-cli.js";
 import { runExternalCliTurn } from "./external-cli.js";
 
 export interface SecurityReviewerLlmConfig {
@@ -39,14 +39,6 @@ const DESTRUCTIVE_WRITE_RE =
 
 const WRITE_OR_STATE_CHANGE_RE =
   /(?:>>?|tee\s|sed\s+-i|mv\s|cp\s|mkdir\s|touch\s|systemctl\s+(?:start|stop|restart|enable|disable)|service\s+\S+\s+(?:start|stop|restart)|docker\s+(?:run|rm|stop|compose\s+up|compose\s+down)|kill\s|pkill\s|killall\s|reboot|shutdown|poweroff)/i;
-
-function resolveFastReviewerAgyModel(model: string): string {
-  const m = (model || "gemini-helium-low").trim();
-  if (/(?:-(?:xhigh|high|medium))$/.test(m)) {
-    return m.replace(/(?:-(?:xhigh|high|medium))$/, "-low");
-  }
-  return m;
-}
 
 function buildPiModelForReviewer(llmConfig: SecurityReviewerLlmConfig): Model<any> {
   const isAnthropic = llmConfig.apiProtocol === "anthropic-messages";
@@ -381,7 +373,7 @@ async function runIsolatedReviewLlm(
 
   try {
     if (llmConfig.mode === "gemini-cli") {
-      const reviewModel = resolveFastReviewerAgyModel(llmConfig.model || "gemini-helium-low");
+      const reviewModel = resolveFastAgyModel(llmConfig.model || "gemini-helium-low");
       const ownerRoomId = roomId || undefined;
       const res = await runAgyCliTurn({
         model: reviewModel,

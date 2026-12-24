@@ -9,7 +9,7 @@ import {
   type SopKernel,
   type VirtualRoom,
 } from "@chat-sop/sop-kernel";
-import { runAgyCliTurn } from "./gemini-cli.js";
+import { resolveFastAgyModel, runAgyCliTurn } from "./gemini-cli.js";
 import { runExternalCliTurn } from "./external-cli.js";
 import type { ProviderPluginId } from "@chat-sop/provider-plugins";
 
@@ -103,19 +103,6 @@ function formatForLlmTranscript(raw: string, maxLen: number): string {
     .trim();
   if (normalized.length <= maxLen) return normalized;
   return `${normalized.slice(0, maxLen)}\n…(已截断)`;
-}
-
-/**
- * Maps high/medium reasoning-tier `agy` CLI models to their `-low` sibling for pure text
- * summarization (no tools needed), cutting latency from ~23s down to ~4-6s while staying
- * within the same model family.
- */
-function resolveFastSummaryAgyModel(model: string): string {
-  const m = (model || "gemini-helium-low").trim();
-  if (/(?:-(?:xhigh|high|medium))$/.test(m)) {
-    return m.replace(/(?:-(?:xhigh|high|medium))$/, "-low");
-  }
-  return m;
 }
 
 function createAbortError(): Error {
@@ -481,7 +468,7 @@ async function runLlmSynthesis(
   if (llmConfig.mode === "demo") return null;
 
   if (llmConfig.mode === "gemini-cli") {
-    const summaryModel = resolveFastSummaryAgyModel(llmConfig.model || "gemini-helium-low");
+    const summaryModel = resolveFastAgyModel(llmConfig.model || "gemini-helium-low");
     const res = await runAgyCliTurn({
       model: summaryModel,
       effort: "low",

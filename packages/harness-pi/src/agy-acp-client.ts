@@ -1026,6 +1026,120 @@ export interface AcpRunOutcome {
  * Streams live `agent_thought_chunk` thinking text, `tool_call`/`tool_call_update`,
  * and `agent_message_chunk` replies with ~18ms warm session startup and KV-cache resume.
  */
+export interface AcpConfigOptionEntry {
+  id?: string;
+  name?: string;
+  category?: string;
+  type?: string;
+  currentValue?: unknown;
+  options?: unknown[];
+}
+
+export interface AcpThoughtLevelResolution {
+  configId: string;
+  matchedFromOptions: boolean;
+  allowedValues?: string[];
+  currentValue?: string;
+}
+
+export function extractAcpConfigOptions(payload: unknown): AcpConfigOptionEntry[] {
+  if (!payload || typeof payload !== "object") return [];
+  const raw = (payload as { configOptions?: unknown }).configOptions;
+  return Array.isArray(raw) ? (raw as AcpConfigOptionEntry[]) : [];
+}
+
+function extractAllowedOptionValues(option: AcpConfigOptionEntry): string[] | undefined {
+  if (!Array.isArray(option.options)) return undefined;
+  const values: string[] = [];
+  for (const item of option.options) {
+    if (typeof item === "string" && item.trim()) {
+      values.push(item.trim());
+      continue;
+    }
+    if (item && typeof item === "object") {
+      const rec = item as { value?: unknown; options?: unknown };
+      if (typeof rec.value === "string" && rec.value.trim()) {
+        values.push(rec.value.trim());
+      } else if (Array.isArray(rec.options)) {
+        for (const sub of rec.options) {
+          if (typeof sub === "string" && sub.trim()) {
+            values.push(sub.trim());
+          } else if (
+            sub &&
+            typeof sub === "object" &&
+            typeof (sub as { value?: unknown }).value === "string"
+          ) {
+            const v = (sub as { value: string }).value.trim();
+            if (v) values.push(v);
+          }
+        }
+      }
+    }
+  }
+  return values.length > 0 ? Array.from(new Set(values)) : undefined;
+}
+
+export function resolveAcpThoughtLevelOption(
+  configOptions: AcpConfigOptionEntry[],
+): AcpThoughtLevelResolution {
+  const byCategory = configOptions.find(
+    (opt) =>
+      opt?.category === "thought_level" &&
+      typeof opt?.id === "string" &&
+      opt.id.trim().length > 0,
+  );
+  const byId =
+    byCategory ||
+    configOptions.find(
+      (opt) => typeof opt?.id === "string" && opt.id.trim() === "thought_level",
+    );
+  if (!byId || typeof byId.id !== "string" || !byId.id.trim()) {
+    return { configId: "thought_level", matchedFromOptions: false };
+  }
+  return {
+    configId: byId.id.trim(),
+    matchedFromOptions: true,
+    allowedValues: extractAllowedOptionValues(byId),
+    currentValue: typeof byId.currentValue === "string" ? byId.currentValue : undefined,
+  };
+}
+
+export function readAcpConfigOptionValue(payload: unknown, configId: string): string | undefined {
+  if (!payload || typeof payload !== "object") return undefined;
+  const rec = payload as {
+    currentValue?: unknown;
+    value?: unknown;
+    configOption?: { currentValue?: unknown; value?: unknown };
+  };
+  const opts = extractAcpConfigOptions(payload);
+  const matched =
+    opts.find((opt) => typeof opt?.id === "string" && opt.id.trim() === configId) ||
+    opts.find((opt) => opt?.category === "thought_level");
+  if (matched && typeof matched.currentValue === "string") {
+    return matched.currentValue;
+  }
+  if (typeof rec.currentValue === "string") return rec.currentValue;
+  if (typeof rec.value === "string") return rec.value;
+  if (rec.configOption) {
+    if (typeof rec.configOption.currentValue === "string") return rec.configOption.currentValue;
+    if (typeof rec.configOption.value === "string") return rec.configOption.value;
+  }
+  return undefined;
+}
+
+function attachConfigWarnings(
+  outcome: AcpRunOutcome,
+  warnings: string[],
+): AcpRunOutcome {
+  if (warnings.length > 0) {
+    outcome.result.configWarnings = [
+      ...(outcome.result.configWarnings || []),
+      ...warnings,
+    ];
+  }
+  return outcome;
+}
+
 export async function runAgyAcpTurn(
   bin: string,
   opts: AgyCliRunOptions,
@@ -1063,6 +1177,7 @@ export async function runAgyAcpTurn(
   let fullText = "";
   let ttftMs: number | null = null;
   let conversationId = opts.existingSessionId || "";
+  const configWarnings: string[] = [];
   let inputTokens = 0;
   let outputTokens = 0;
   let cacheReadTokens = 0;
@@ -1404,6 +1519,9 @@ export async function runAgyAcpTurn(
             headers: srv.headers || [],
           },
     );
+    let sessionConfigOptions: AcpConfigOptionEntry[] = [];
+    let initialModelId: string | undefined;
+    let initialModelValue: string | undefined;
     if (resumed && opts.existingSessionId) {
       try {
         const resRace = await racePromiseWithAbort(
@@ -1440,6 +1558,16 @@ export async function runAgyAcpTurn(
         }
         const res = resRace.value;
         conversationId = res?.sessionId || opts.existingSessionId;
+        sessionConfigOptions = extractAcpConfigOptions(res);
+        initialModelId =
+          typeof res?.models?.currentModelId === "string"
+            ? res.models.currentModelId
+            : undefined;
+        const modelOpt = sessionConfigOptions.find(
+          (o) => o?.category === "model" || o?.id === "model",
+        );
+        initialModelValue =
+          typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined;
       } catch (resumeErr) {
         // Return clean zero-output failure so ChatSopEngine triggers its lossless sliding-window retry
         return {
@@ -1495,10 +1623,21 @@ export async function runAgyAcpTurn(
       if (!conversationId) {
         throw new Error("ACP session/new 未返回 sessionId");
       }
+      sessionConfigOptions = extractAcpConfigOptions(created);
+      initialModelId =
+        typeof created?.models?.currentModelId === "string"
+          ? created.models.currentModelId
+          : undefined;
+      const modelOpt = sessionConfigOptions.find(
+        (o) => o?.category === "model" || o?.id === "model",
+      );
+      initialModelValue =
+        typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined;
     }
 
     // 2. Pin model & optional reasoning effort
     const targetModel = opts.model || "gemini-helium-high";
+    let modelSwitched = false;
     try {
       const modelRace = await racePromiseWithAbort(
         daemon.call(
@@ -1531,46 +1670,92 @@ export async function runAgyAcpTurn(
           },
         };
       }
+      const refreshedOptions = extractAcpConfigOptions(modelRace.value);
+      if (refreshedOptions.length > 0) {
+        sessionConfigOptions = refreshedOptions;
+        modelSwitched = false;
+      } else {
+        const stayedOnInitial =
+          (Boolean(initialModelId) && targetModel === initialModelId) ||
+          (!initialModelId &&
+            Boolean(initialModelValue) &&
+            targetModel === initialModelValue);
+        modelSwitched = !stayedOnInitial;
+      }
     } catch {
       // Best-effort: continue with session default if custom slug is not recognized
+      modelSwitched = false;
     }
 
     if (opts.effort) {
-      try {
-        const effortRace = await racePromiseWithAbort(
-          daemon.call(
-            "session/set_config_option",
-            {
-              sessionId: conversationId,
-              configId: "thought_level",
-              value: opts.effort,
-            },
-            10_000,
-          ),
-          opts.signal,
-          { graceMs: 0, onAbort: () => daemon.markTainted() },
+      const thoughtOption = resolveAcpThoughtLevelOption(sessionConfigOptions);
+      const recordConfigWarning = (msg: string) => {
+        configWarnings.push(msg);
+        console.warn(`[AgyAcp] ${msg}`);
+      };
+
+      // Note: `session/set_model` in real `agy acp` returns `{}` without refreshed `configOptions`,
+      // so only pre-validate against `allowedValues` when the options reflect the active model.
+      if (
+        !modelSwitched &&
+        thoughtOption.allowedValues &&
+        !thoughtOption.allowedValues.includes(opts.effort)
+      ) {
+        recordConfigWarning(
+          `跳过 session/set_config_option(${thoughtOption.configId}=${opts.effort})：模型 ${targetModel} 可选值为 [${thoughtOption.allowedValues.join(", ")}]`,
         );
-        if (!effortRace.settled) {
-          abortedByUser = true;
-          return {
-            result: {
-              ok: false,
-              aborted: true,
-              text: "",
-              sessionId: conversationId,
-              resumed,
-              ttftMs: null,
-              durationMs: Date.now() - startedAt,
-              inputTokens: 0,
-              outputTokens: 0,
-              cacheReadTokens: 0,
-              steps: finalizeSteps(false),
-              error: "用户已停止生成",
-            },
-          };
+      } else {
+        try {
+          const effortRace = await racePromiseWithAbort(
+            daemon.call(
+              "session/set_config_option",
+              {
+                sessionId: conversationId,
+                configId: thoughtOption.configId,
+                value: opts.effort,
+              },
+              10_000,
+            ),
+            opts.signal,
+            { graceMs: 0, onAbort: () => daemon.markTainted() },
+          );
+          if (!effortRace.settled) {
+            abortedByUser = true;
+            return {
+              result: {
+                ok: false,
+                aborted: true,
+                text: "",
+                sessionId: conversationId,
+                resumed,
+                ttftMs: null,
+                durationMs: Date.now() - startedAt,
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0,
+                steps: finalizeSteps(false),
+                error: "用户已停止生成",
+              },
+            };
+          }
+          const refreshedAfterSet = extractAcpConfigOptions(effortRace.value);
+          if (refreshedAfterSet.length > 0) {
+            sessionConfigOptions = refreshedAfterSet;
+          }
+          const appliedValue = readAcpConfigOptionValue(
+            effortRace.value,
+            thoughtOption.configId,
+          );
+          if (appliedValue !== undefined && appliedValue !== opts.effort) {
+            recordConfigWarning(
+              `ACP ${thoughtOption.configId} 回读不一致：请求 ${opts.effort}，实际 ${appliedValue}（模型 ${targetModel}）`,
+            );
+          }
+        } catch (effortErr) {
+          recordConfigWarning(
+            `ACP session/set_config_option(${thoughtOption.configId}=${opts.effort}) 失败（模型 ${targetModel}）：${(effortErr as Error).message}`,
+          );
         }
-      } catch {
-        // Ignore if model does not expose thought_level config option
       }
     }
 
@@ -2418,7 +2603,7 @@ export async function runAgyAcpTurn(
         (s) => s.kind === "tool" && s.state === "done",
       ).length;
       applyFallbackTokenEstimates(fullText.trim(), doneTools);
-      return {
+      return attachConfigWarnings({
         result: {
           ok: false,
           aborted: true,
@@ -2433,7 +2618,7 @@ export async function runAgyAcpTurn(
           steps: finalizeSteps(false),
           error: "用户已停止生成",
         },
-      };
+      }, configWarnings);
     }
 
     if (cancelResult.kind === "timeout" || timedOut) {
@@ -2460,7 +2645,7 @@ export async function runAgyAcpTurn(
             : reason === "tool_idle"
               ? `工具执行长时间无响应 (连续 ${secs}s 无子进程或进展)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`
               : `长任务达到单轮最长上限 (${Math.round(secs / 60)} 分钟 / ${secs}s)，已自动中止${completedTools > 0 ? `（已完成 ${completedTools} 次工具操作）` : ""}`;
-      return {
+      return attachConfigWarnings({
         result: {
           ok: false,
           timedOut: true,
@@ -2476,7 +2661,7 @@ export async function runAgyAcpTurn(
           steps: finalizeSteps(false),
           error: errMsg,
         },
-      };
+      }, configWarnings);
     }
 
     if (cancelResult.kind === "error") {
@@ -2578,7 +2763,7 @@ export async function runAgyAcpTurn(
     const isOk = !isCancelledStop && hasUsableReply && !hadMidTaskDrop;
     const finalSteps = finalizeSteps(isOk);
 
-    return {
+    return attachConfigWarnings({
       result: {
         ok: isOk,
         aborted: isUserCancelledStop || undefined,
@@ -2629,9 +2814,9 @@ export async function runAgyAcpTurn(
                       : `${lastDeniedReason}。如需放行，可在聊天审批卡点击允许，或点击输入框旁权限胶囊调整本对话授权规则。`
                   : "ACP 未返回文本内容",
       },
-    };
+    }, configWarnings);
   } catch (err) {
-    return {
+    return attachConfigWarnings({
       result: {
         ok: false,
         text: fullText.trim(),
@@ -2645,7 +2830,7 @@ export async function runAgyAcpTurn(
         steps: finalizeSteps(false),
         error: `agy ACP 执行失败: ${(err as Error).message}`,
       },
-    };
+    }, configWarnings);
   } finally {
     clearAllBypassGraceTimers();
     triggerWatchdogTimeout = null;
