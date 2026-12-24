@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🙌 Share an SOP Workflow (Show & Tell) / 晒 SOP 工作流
+    url: https://github.com/hooosberg/tedcub/discussions/categories/show-tell-sop-workflows
+    about: Share your plain-text SOP.md recipes, partner rosters, and daily setups.
+  - name: 🙏 Ask a Question (Q&A) / 安装与使用问答
+    url: https://github.com/hooosberg/tedcub/discussions/categories/q-a
+    about: macOS & Windows install help, CLI permission setup, and troubleshooting.
+  - name: 🔌 Plugins & Adapters / 插件与外部适配讨论
+    url: https://github.com/hooosberg/tedcub/discussions/categories/plugins-adapters
+    about: Discuss MCP tools, CLI/model adapters, and external extensions.

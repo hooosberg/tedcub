@@ -1,0 +1,67 @@
+name: Bug Report / 问题反馈
+description: Report a bug on macOS or Windows (install, CLI channel, permissions, UI, or memory).
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Windows 10/11 (x64)
+        - Linux / Source Dev
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Tedcub Version / 版本号
+      placeholder: "e.g. v0.1.47 (build 055)"
+    validations:
+      required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: AI Channel / 使用的模型通道
+      options:
+        - Claude Code CLI
+        - Codex CLI
+        - OpenCode CLI
+        - Antigravity (agy)
+        - Custom OpenAI-Compatible API
+        - Ollama (Offline)
+        - ZenGate / 9Router (Testing Free)
+        - Not model-specific / UI / Shell
+    validations:
+      required: true
+  - type: dropdown
+    id: permission
+    attributes:
+      label: Room Permission Tier / 当前房间权限档位
+      options:
+        - Read-Only (只读观察)
+        - Ask (审批执行)
+        - Full-Auto (全自动)
+        - N/A
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      placeholder: |
+        1. Open room with ...
+        2. Send prompt / click ...
+        3. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs Actual / 预期结果与实际表现
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots (Sanitized) / 脱敏日志或截图
+      description: Please remove any API keys, tokens, or personal home paths before pasting.

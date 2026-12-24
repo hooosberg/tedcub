@@ -1,0 +1,33 @@
+name: Core Primitive or Adapter Request / 内核能力与适配建议
+description: Propose a general desktop workbench capability, CLI/model adapter, or security/memory improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Note on Minimal Core:** Tedcub does not ship hard-coded vertical industry templates. If you want to share or request a domain workflow or `SOP.md` recipe, please post in [**GitHub Discussions → Show & Tell**](https://github.com/hooosberg/tedcub/discussions/categories/show-tell-sop-workflows) instead.
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area / 所属方向
+      options:
+        - External CLI / Model Adapter
+        - SOP.md Memory & Context Engine
+        - Security & Permissions
+        - macOS / Windows Native Shell
+        - UI / Multi-Agent Collaboration
+        - Plugins & MCP Integration
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve? / 想解决什么具体痛点？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Minimal Primitive / 建议的通用能力方案
+    validations:
+      required: true
