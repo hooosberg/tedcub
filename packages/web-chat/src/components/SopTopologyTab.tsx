@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -12,6 +12,7 @@ import {
   Maximize2,
   Minimize2,
   RefreshCw,
+  Search,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -25,6 +26,7 @@ import {
   type SopTopologyReport,
 } from "../api";
 import { useAppPreferences } from "../preferences";
+import { ProgressiveListFooter } from "./ProgressiveListFooter";
 
 export interface SopTopologyTabProps {
   active: boolean;
@@ -93,6 +95,14 @@ export function SopTopologyTab({
   const [showMounts, setShowMounts] = useState(false);
   const [onlyIssues, setOnlyIssues] = useState(false);
   const [fitToViewport, setFitToViewport] = useState(false);
+  const [nodeFilter, setNodeFilter] = useState("");
+  const deferredNodeFilter = useDeferredValue(nodeFilter);
+  const initialSharedLimit = isFullscreen ? 24 : 18;
+  const [sharedLimit, setSharedLimit] = useState<number>(initialSharedLimit);
+
+  useEffect(() => {
+    setSharedLimit(initialSharedLimit);
+  }, [initialSharedLimit, onlyIssues, deferredNodeFilter]);
 
   // Container-adaptive SVG width tracking via ResizeObserver
   const graphContainerRef = useRef<HTMLDivElement | null>(null);
@@ -248,6 +258,8 @@ export function SopTopologyTab({
       return {
         masters: [] as Array<SopTopologyNode & { x: number; y: number }>,
         shared: [] as Array<SopTopologyNode & { x: number; y: number }>,
+        totalSharedCount: 0,
+        hiddenSharedCount: 0,
         nodePos: new Map<string, { x: number; y: number; node: SopTopologyNode }>(),
         edges: [] as SopTopologyReport["edges"],
         svgWidth,
@@ -263,11 +275,17 @@ export function SopTopologyTab({
 
     const mastersRaw = report.nodes.filter((n) => n.kind === "master");
     const sharedRaw = report.nodes.filter((n) => n.kind !== "master");
+    const query = deferredNodeFilter.trim().toLowerCase();
 
-    const sharedFiltered = onlyIssues
+    const matchesQuery = (n: SopTopologyNode) =>
+      n.id.toLowerCase().includes(query) ||
+      (n.title || "").toLowerCase().includes(query) ||
+      n.relPath.toLowerCase().includes(query);
+
+    let sharedFiltered = onlyIssues
       ? sharedRaw.filter((n) => n.kind === "orphan" || n.kind === "missing" || n.fieldNotesBloated)
       : sharedRaw;
-    const mastersFiltered = onlyIssues
+    let mastersFiltered = onlyIssues
       ? mastersRaw.filter(
           (m) =>
             !m.exists ||
@@ -277,19 +295,54 @@ export function SopTopologyTab({
         )
       : mastersRaw;
 
+    if (query) {
+      const matchedMasterIds = new Set(mastersFiltered.filter(matchesQuery).map((m) => m.id));
+      const matchedSharedIds = new Set(sharedFiltered.filter(matchesQuery).map((s) => s.id));
+      const relatedMasterIds = new Set(matchedMasterIds);
+      const relatedSharedIds = new Set(matchedSharedIds);
+      for (const e of report.edges) {
+        if (matchedMasterIds.has(e.from)) relatedSharedIds.add(e.to);
+        if (matchedSharedIds.has(e.to)) relatedMasterIds.add(e.from);
+      }
+      mastersFiltered = mastersFiltered.filter((m) => relatedMasterIds.has(m.id));
+      sharedFiltered = sharedFiltered.filter((s) => relatedSharedIds.has(s.id));
+    }
+
+    const totalSharedCount = sharedFiltered.length;
+
+    // Progressive windowing for Shared nodes (keeps graph compact when hub grows to 80-200+ SOPs),
+    // while guaranteeing any currently selected node and its direct targets remain visible.
+    let sharedVisible = sharedFiltered;
+    if (!onlyIssues && !query && sharedFiltered.length > sharedLimit) {
+      const requiredIds = new Set<string>();
+      if (selectedNodeId) {
+        requiredIds.add(selectedNodeId);
+        for (const e of report.edges) {
+          if (e.from === selectedNodeId) requiredIds.add(e.to);
+          if (e.to === selectedNodeId) requiredIds.add(e.from);
+        }
+      }
+      const head = sharedFiltered.slice(0, sharedLimit);
+      const headIds = new Set(head.map((n) => n.id));
+      const extras = sharedFiltered.filter((n) => requiredIds.has(n.id) && !headIds.has(n.id));
+      sharedVisible = [...head, ...extras];
+    }
+
+    const hiddenSharedCount = Math.max(0, totalSharedCount - sharedVisible.length);
+
     const mastersBlockH =
       mastersFiltered.length > 0
         ? mastersFiltered.length * (nodeH + rowGap) - rowGap
         : nodeH;
     const sharedBlockH =
-      sharedFiltered.length > 0
-        ? sharedFiltered.length * (nodeH + rowGap) - rowGap
+      sharedVisible.length > 0
+        ? sharedVisible.length * (nodeH + rowGap) - rowGap
         : nodeH;
     const maxBlockH = Math.max(mastersBlockH, sharedBlockH, nodeH);
 
-    // Vertically center the shorter column so Bezier edges spread cleanly instead of bunching at top
-    const mastersStartY = padY + Math.round((maxBlockH - mastersBlockH) / 2);
-    const sharedStartY = padY + Math.round((maxBlockH - sharedBlockH) / 2);
+    // Top-align both columns directly under their column headers to eliminate large top-left blank voids
+    const mastersStartY = padY;
+    const sharedStartY = padY;
     const rightX = padX + nodeW + colGap;
 
     const masters = mastersFiltered.map((n, idx) => ({
@@ -297,7 +350,7 @@ export function SopTopologyTab({
       x: padX,
       y: mastersStartY + idx * (nodeH + rowGap),
     }));
-    const shared = sharedFiltered.map((n, idx) => ({
+    const shared = sharedVisible.map((n, idx) => ({
       ...n,
       x: rightX,
       y: sharedStartY + idx * (nodeH + rowGap),
@@ -316,6 +369,8 @@ export function SopTopologyTab({
     return {
       masters,
       shared,
+      totalSharedCount,
+      hiddenSharedCount,
       nodePos,
       edges: visibleEdges,
       svgWidth,
@@ -327,7 +382,7 @@ export function SopTopologyTab({
       fontSize,
       maxLabelChars,
     };
-  }, [report, onlyIssues, containerWidth, isFullscreen]);
+  }, [report, onlyIssues, deferredNodeFilter, sharedLimit, selectedNodeId, containerWidth, isFullscreen]);
 
   const focusNodeId = hoveredNodeId || selectedNodeId;
   const focusNeighbors = useMemo(() => {
@@ -601,6 +656,19 @@ export function SopTopologyTab({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
+              {(report.counts.masters + report.counts.shared) > 14 && (
+                <div className="flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50/80 px-2 py-1 focus-within:border-slate-400 focus-within:bg-white">
+                  <Search className="h-3 w-3 shrink-0 text-slate-400" />
+                  <input
+                    type="text"
+                    value={nodeFilter}
+                    onChange={(e) => setNodeFilter(e.target.value)}
+                    placeholder={isZh ? "筛选节点…" : "Filter nodes…"}
+                    className="w-28 bg-transparent text-[11px] text-slate-800 outline-none placeholder:text-slate-400 sm:w-36"
+                  />
+                </div>
+              )}
+
               <button
                 type="button"
                 onClick={() => setFitToViewport((v) => !v)}
@@ -695,8 +763,12 @@ export function SopTopologyTab({
                     fill={isDark ? "#94a3b8" : "#64748b"}
                   >
                     {isZh
-                      ? `共享底座 Shared (${graphLayout.shared.length})`
-                      : `Shared Units (${graphLayout.shared.length})`}
+                      ? graphLayout.hiddenSharedCount > 0
+                        ? `共享底座 Shared (${graphLayout.shared.length}/${graphLayout.totalSharedCount})`
+                        : `共享底座 Shared (${graphLayout.totalSharedCount})`
+                      : graphLayout.hiddenSharedCount > 0
+                        ? `Shared Units (${graphLayout.shared.length}/${graphLayout.totalSharedCount})`
+                        : `Shared Units (${graphLayout.totalSharedCount})`}
                   </text>
 
                   {/* Directed Bezier Edges */}
@@ -911,6 +983,23 @@ export function SopTopologyTab({
                 <div className="xl:sticky xl:top-4">{renderNodeDetailCard(selectedNode)}</div>
               )}
             </div>
+          )}
+
+          {/* Progressive Shared Nodes Footer (keeps graph compact as SOP Hub grows) */}
+          {!onlyIssues && !deferredNodeFilter.trim() && (graphLayout.hiddenSharedCount > 0 || sharedLimit > initialSharedLimit) && (
+            <ProgressiveListFooter
+              visibleCount={graphLayout.shared.length}
+              totalCount={graphLayout.totalSharedCount}
+              hiddenCount={graphLayout.hiddenSharedCount}
+              nextStepCount={Math.min(graphLayout.hiddenSharedCount, 20)}
+              isExpanded={sharedLimit > initialSharedLimit}
+              isZh={isZh}
+              onShowMore={() => setSharedLimit((prev) => prev + 20)}
+              onShowAll={() => setSharedLimit(Math.max(initialSharedLimit, graphLayout.totalSharedCount))}
+              onCollapse={() => setSharedLimit(initialSharedLimit)}
+              compact={!isFullscreen}
+              className="mt-3"
+            />
           )}
 
           {/* Selected Node Detail below graph in Embedded mode */}

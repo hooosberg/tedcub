@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useDeferredValue, useMemo, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
 import type {
   HealthInfo,
@@ -7,6 +7,8 @@ import type {
   TrailSign,
   VirtualRoom,
 } from "../api";
+import { useProgressiveList } from "../utils/progressive-list";
+import { ProgressiveListFooter } from "./ProgressiveListFooter";
 
 export interface MemoryRulesViewProps {
   room: VirtualRoom | null;
@@ -53,8 +55,9 @@ export function MemoryRulesView({
   const isFullscreen = variant === "fullscreen";
   const [sopFilter, setSopFilter] = useState("");
   const [trailFilter, setTrailFilter] = useState("");
+  const deferredSopFilter = useDeferredValue(sopFilter);
+  const deferredTrailFilter = useDeferredValue(trailFilter);
   const [signFilter, setSignFilter] = useState<TrailSign | "all">("all");
-  const [showAllSopNodes, setShowAllSopNodes] = useState(isFullscreen);
   const [rollingOver, setRollingOver] = useState(false);
 
   const activeSegment = room?.segments.find((s) => s.segmentId === room.activeSegmentId);
@@ -75,7 +78,7 @@ export function MemoryRulesView({
   }, [trails]);
 
   const filteredTrails = useMemo(() => {
-    const q = trailFilter.trim().toLowerCase();
+    const q = deferredTrailFilter.trim().toLowerCase();
     return trails.filter((t) => {
       if (signFilter !== "all" && t.sign !== signFilter) return false;
       if (!q) return true;
@@ -85,11 +88,11 @@ export function MemoryRulesView({
         (t.status || "").toLowerCase().includes(q)
       );
     });
-  }, [trails, signFilter, trailFilter]);
+  }, [trails, signFilter, deferredTrailFilter]);
 
   const filteredSopNodes = useMemo(() => {
     const nodes = hub?.nodes || [];
-    const q = sopFilter.trim().toLowerCase();
+    const q = deferredSopFilter.trim().toLowerCase();
     if (!q) return nodes;
     return nodes.filter(
       (n) =>
@@ -97,12 +100,19 @@ export function MemoryRulesView({
         (n.title || "").toLowerCase().includes(q) ||
         n.relPath.toLowerCase().includes(q),
     );
-  }, [hub?.nodes, sopFilter]);
+  }, [hub?.nodes, deferredSopFilter]);
 
-  const visibleSopNodes =
-    isFullscreen || sopFilter.trim() || showAllSopNodes
-      ? filteredSopNodes
-      : filteredSopNodes.slice(0, 8);
+  const progressiveTrails = useProgressiveList(filteredTrails, {
+    initialCount: isFullscreen ? 20 : 12,
+    step: 20,
+    resetKey: `${signFilter}|${deferredTrailFilter}|${variant}`,
+  });
+
+  const progressiveSopNodes = useProgressiveList(filteredSopNodes, {
+    initialCount: isFullscreen ? 20 : 10,
+    step: 20,
+    resetKey: `${deferredSopFilter}|${variant}`,
+  });
 
   const handleRolloverClick = async () => {
     setRollingOver(true);
@@ -274,10 +284,10 @@ export function MemoryRulesView({
             </div>
           ) : (
             <div className="space-y-2">
-              {filteredTrails.map((t, i) => (
+              {progressiveTrails.visibleItems.map((t, i) => (
                 <div
                   key={`${t.target}-${i}`}
-                  className="rounded-xl border border-slate-200/80 bg-slate-50/40 px-3 py-2.5"
+                  className="tedcub-cv-card rounded-xl border border-slate-200/80 bg-slate-50/40 px-3 py-2.5"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-1.5">
@@ -299,6 +309,18 @@ export function MemoryRulesView({
                   </div>
                 </div>
               ))}
+              <ProgressiveListFooter
+                visibleCount={progressiveTrails.visibleCount}
+                totalCount={progressiveTrails.totalCount}
+                hiddenCount={progressiveTrails.hiddenCount}
+                nextStepCount={progressiveTrails.nextStepCount}
+                isExpanded={progressiveTrails.isExpanded}
+                isZh={isZh}
+                onShowMore={progressiveTrails.showMore}
+                onShowAll={progressiveTrails.showAll}
+                onCollapse={progressiveTrails.collapse}
+                compact={!isFullscreen}
+              />
             </div>
           )}
         </section>
@@ -331,7 +353,7 @@ export function MemoryRulesView({
             </div>
           )}
 
-          {visibleSopNodes.length === 0 ? (
+          {progressiveSopNodes.visibleItems.length === 0 ? (
             <div className="rounded-xl border border-dashed border-slate-200 px-3 py-6 text-center text-slate-400">
               {hub?.connected
                 ? isZh
@@ -343,10 +365,10 @@ export function MemoryRulesView({
             </div>
           ) : (
             <div className="space-y-1.5">
-              {visibleSopNodes.map((n) => (
+              {progressiveSopNodes.visibleItems.map((n) => (
                 <div
                   key={`${n.id}-${n.relPath}`}
-                  className="rounded-xl border border-slate-200/80 bg-slate-50/40 px-3 py-2"
+                  className="tedcub-cv-card rounded-xl border border-slate-200/80 bg-slate-50/40 px-3 py-2"
                 >
                   <div className="break-all font-medium text-slate-800">{n.id}</div>
                   {n.title && (
@@ -359,21 +381,18 @@ export function MemoryRulesView({
                   </div>
                 </div>
               ))}
-              {!isFullscreen && !sopFilter.trim() && filteredSopNodes.length > 8 && (
-                <button
-                  type="button"
-                  onClick={() => setShowAllSopNodes((v) => !v)}
-                  className="w-full rounded-xl border border-slate-200/80 bg-slate-50/70 py-1.5 text-[11.5px] font-medium text-slate-600 transition hover:bg-slate-100"
-                >
-                  {showAllSopNodes
-                    ? isZh
-                      ? "收起列表"
-                      : "Show less"
-                    : isZh
-                      ? `展开全部 ${filteredSopNodes.length} 个 SOP 节点`
-                      : `Show all ${filteredSopNodes.length} nodes`}
-                </button>
-              )}
+              <ProgressiveListFooter
+                visibleCount={progressiveSopNodes.visibleCount}
+                totalCount={progressiveSopNodes.totalCount}
+                hiddenCount={progressiveSopNodes.hiddenCount}
+                nextStepCount={progressiveSopNodes.nextStepCount}
+                isExpanded={progressiveSopNodes.isExpanded}
+                isZh={isZh}
+                onShowMore={progressiveSopNodes.showMore}
+                onShowAll={progressiveSopNodes.showAll}
+                onCollapse={progressiveSopNodes.collapse}
+                compact={!isFullscreen}
+              />
             </div>
           )}
         </section>

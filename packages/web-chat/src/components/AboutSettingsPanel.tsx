@@ -12,6 +12,7 @@ import {
   Hand,
   Heart,
   Loader2,
+  MessageSquare,
   RefreshCw,
   ScrollText,
 } from "lucide-react";
@@ -21,8 +22,8 @@ import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bri
 import { triggerDevReload } from "../utils/dev-reload";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.47";
-const APP_FALLBACK_BUILD = "055";
+const APP_FALLBACK_VERSION = "0.1.48";
+const APP_FALLBACK_BUILD = "056";
 
 const CONTRIBUTORS = [
   "xin",
@@ -56,7 +57,9 @@ const COMPANION_APPS = [
 ] as const;
 
 const ABOUT_LINKS = {
-  website: "https://hooosberg.com/?utm_source=tedcub&utm_medium=about",
+  website: "https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=about",
+  discussions: "https://github.com/hooosberg/tedcub/discussions",
+  sopProtocol: "https://github.com/hooosberg/SOP.md",
   privacy: "https://hooosberg.com/privacy?utm_source=tedcub&utm_medium=about",
   terms: "https://hooosberg.com/terms?utm_source=tedcub&utm_medium=about",
   github: "https://github.com/hooosberg/tedcub",
@@ -268,9 +271,11 @@ export function AboutSettingsPanel({
 
   const externalRows = [
     { label: t("about.link.website"), href: ABOUT_LINKS.website, icon: Globe },
+    { label: t("about.link.discussions"), href: ABOUT_LINKS.discussions, icon: MessageSquare },
+    { label: t("about.link.github"), href: ABOUT_LINKS.github, icon: Code2 },
+    { label: t("about.link.sopProtocol"), href: ABOUT_LINKS.sopProtocol, icon: Compass },
     { label: t("about.link.privacy"), href: ABOUT_LINKS.privacy, icon: Hand },
     { label: t("about.link.terms"), href: ABOUT_LINKS.terms, icon: FileText },
-    { label: t("about.link.github"), href: ABOUT_LINKS.github, icon: Code2 },
   ];
 
   const metaParts = [
@@ -521,7 +526,7 @@ export function AboutSettingsPanel({
                 target="_blank"
                 rel="noreferrer"
                 className={`flex items-center justify-between px-4 py-2.5 text-[12.5px] text-slate-700 transition hover:bg-slate-50 ${
-                  idx < 2 ? "sm:border-b sm:border-slate-100" : ""
+                  idx < externalRows.length - 2 ? "sm:border-b sm:border-slate-100" : ""
                 } ${idx % 2 === 0 ? "sm:border-r sm:border-slate-100" : ""}`}
               >
                 <span className="flex items-center gap-2.5">

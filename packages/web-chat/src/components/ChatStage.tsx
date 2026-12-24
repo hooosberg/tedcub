@@ -809,7 +809,11 @@ const ChatMessageList = React.memo(function ChatMessageList({
 
             <div
               data-message-id={msg.id}
-              className={`group/msg flex w-full min-w-0 gap-2.5 rounded-2xl transition-colors duration-300 ${
+              className={`${
+                !isLatestMessage && !isTempMsg && highlightedMessageId !== msg.id && idx < messages.length - 6
+                  ? "tedcub-cv-msg "
+                  : ""
+              }group/msg flex w-full min-w-0 gap-2.5 rounded-2xl transition-colors duration-300 ${
                 isUser ? "flex-row-reverse" : "flex-row"
               } ${
                 highlightedMessageId === msg.id

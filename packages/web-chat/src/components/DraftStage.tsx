@@ -213,7 +213,16 @@ export function DraftStage({
               }}
             />
             <div className="mt-3 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 text-[11px] text-slate-400">
-              <span>{language === "en" ? "Companion Mac tools:" : "同工作室 Mac 搭档："}</span>
+              <span>{language === "en" ? "Community & ecosystem:" : "社区与生态："}</span>
+              <a
+                href="https://github.com/hooosberg/tedcub/discussions"
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
+              >
+                {language === "en" ? "Workflow Discussions" : "工作流社区 (Discussions)"}
+              </a>
+              <span aria-hidden="true">·</span>
               <a
                 href={
                   language === "en"
@@ -224,7 +233,7 @@ export function DraftStage({
                 rel="noreferrer"
                 className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
               >
-                {language === "en" ? "NeedleVox (Offline Voice)" : "轻声说 NeedleVox（离线语音）"}
+                {language === "en" ? "NeedleVox (macOS Voice)" : "轻声说 NeedleVox（macOS）"}
               </a>
               <span aria-hidden="true">·</span>
               <a
@@ -237,7 +246,7 @@ export function DraftStage({
                 rel="noreferrer"
                 className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
               >
-                {language === "en" ? "LeanTake (4.6 MB Recorder)" : "恰录 LeanTake（极简录屏）"}
+                {language === "en" ? "LeanTake (macOS Recorder)" : "恰录 LeanTake（macOS）"}
               </a>
             </div>
           </div>

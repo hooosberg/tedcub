@@ -38,11 +38,11 @@ const ZH_CN = {
 
   // DraftStage
   "draft.subtitle":
-    "发一句话、拖入文件或 @ 提及——聊着聊着长出你的专属搭档，拉进群就像老板带团队",
+    "说说你在忙什么，或直接把项目和规则发给我——聊着聊着长出你的专属本地搭档",
   "draft.starter1": "帮我打开 Chrome 查资料并整理成结论",
   "draft.starter2": "帮我操作电脑桌面上的应用完成任务",
   "draft.starter3": "帮我规划并拆解一个复杂项目",
-  "draft.placeholder": "发一句话开始新对话，或输入 @ 提及已有搭档…",
+  "draft.placeholder": "说说你要做的事、拖入项目/规则文件，或输入 @ 提及已有搭档…",
 
   // ChatStage
   "chat.openInfo": "聊天详情",
@@ -148,7 +148,7 @@ const ZH_CN = {
   "general.sound.selectedTag": "已选",
 
   // About Settings Panel
-  "about.tagline": "本地优先的 AI 搭档与 SOP 协同工作台",
+  "about.tagline": "SOP over model · 本地优先多搭档桌面工作台",
   "about.versionPrefix": "版本",
   "about.sopCoreLabel": "SOP",
   "about.platformLabel": "运行环境",
@@ -156,14 +156,15 @@ const ZH_CN = {
   "about.section.links": "链接与许可",
   "about.section.companionApps": "相关产品",
   "about.link.website": "官方网站",
+  "about.link.discussions": "社区讨论 (Discussions)",
+  "about.link.sopProtocol": "SOP.md 开放协议",
   "about.link.privacy": "隐私政策",
   "about.link.terms": "服务条款",
   "about.link.github": "GitHub",
   "about.link.thirdParty": "第三方开源许可说明",
   "about.thirdParty.intro":
-    "Tedcub 使用了以下优秀开源项目（后续正式版将自动生成完整 LICENSE 清单）：",
-  "about.draftNotice":
-    "当前为关于页基础框架与初版文案，正式发版前将进一步完善详细文档、更新日志与合规条款链接。",
+    "Tedcub 使用了以下优秀开源项目（完整许可见 THIRD_PARTY_NOTICES.md）：",
+  "about.draftNotice": "",
   "about.copyright": "© 2026 Hooosberg · Tedcub",
 
   // Rail & Contacts
@@ -274,11 +275,11 @@ const EN: Record<I18nKey, string> = {
 
   // DraftStage
   "draft.subtitle":
-    "Send a message, drop a file, or @ mention a partner — build your dedicated SOP crew as you chat.",
+    "Tell me what you're working on, or drop a project/rule file — your local SOP partners grow as you chat.",
   "draft.starter1": "Open Chrome to research a topic and summarize findings",
   "draft.starter2": "Help me automate a task in a native desktop app",
   "draft.starter3": "Plan and break down a multi-step project",
-  "draft.placeholder": "Send a message to start a chat, or type @ to mention a partner…",
+  "draft.placeholder": "Describe what you're working on, drop files, or type @ to mention a partner…",
 
   // ChatStage
   "chat.openInfo": "Chat details",
@@ -384,7 +385,7 @@ const EN: Record<I18nKey, string> = {
   "general.sound.selectedTag": "Active",
 
   // About Settings Panel
-  "about.tagline": "Local-first AI partners & SOP workbench.",
+  "about.tagline": "SOP over model · Local-first multi-agent desktop workbench.",
   "about.versionPrefix": "Version",
   "about.sopCoreLabel": "SOP",
   "about.platformLabel": "Runtime",
@@ -392,6 +393,8 @@ const EN: Record<I18nKey, string> = {
   "about.section.links": "Links & Licenses",
   "about.section.companionApps": "Related Products",
   "about.link.website": "Official Website",
+  "about.link.discussions": "Community Discussions",
+  "about.link.sopProtocol": "SOP.md Protocol",
   "about.link.privacy": "Privacy Policy",
   "about.link.terms": "Terms of Service",
   "about.link.github": "GitHub",

@@ -1261,12 +1261,11 @@ export default function App() {
   }, []);
 
   const refreshAll = useCallback(async () => {
-    const [h, r, t, hubRes, trRes] = await Promise.all([
+    const [h, r, t, hubRes] = await Promise.all([
       api.health(),
       api.listRooms(),
       api.listTrails(),
       api.getHub(),
-      api.listTraces(),
     ]);
     setHealth(h);
     setLiveTrafficLight(h.trafficLight);
@@ -1274,7 +1273,6 @@ export default function App() {
     reconcileFreshRoomList(r.rooms);
     setPersonas(r.personas);
     setTrails(t.trails);
-    setTraces(trRes.traces);
     return { rooms: r.rooms, personas: r.personas };
   }, []);
 
@@ -8091,7 +8089,7 @@ export default function App() {
           setTrails(nextTrails);
         }}
         onSynced={() => {
-          // SopInspectorDrawer renders quiet inline feedback directly inside SettingsWindow
+          // SystemDashboardPanel renders quiet inline feedback directly inside SettingsWindow
         }}
         onLoadTabData={handleLoadSettingsTabData}
         onOpenSopMemoryFullscreen={(tab) => {

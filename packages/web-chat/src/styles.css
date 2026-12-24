@@ -2081,6 +2081,20 @@ html[data-theme="dark"] .tedcub-composer-overlay-input::selection {
   color: transparent;
 }
 
+/* Progressive offscreen layout/paint skipping for long feeds & card lists */
+.tedcub-cv-msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+.tedcub-cv-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
+}
+.tedcub-cv-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+
 /* Global typography scaling for arbitrary px utilities (driven by --tc-font-scale) */
 @layer utilities {
   .text-\[9px\] {
