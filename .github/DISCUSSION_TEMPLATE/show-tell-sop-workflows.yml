@@ -1,0 +1,47 @@
+title: "[Workflow] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Share a real `SOP.md` workflow, partner roster, or `trails.log` pitfall setup — English or Chinese welcome, 5 short fields is plenty!
+        分享你的真实 `SOP.md` 工作流、搭档分工或 `trails.log` 避坑配置，中英文皆可，不用写长文。
+  - type: input
+    id: who
+    attributes:
+      label: Who this is for / 适合谁
+      placeholder: "e.g. Solo developer switching between Claude Code and Codex across multi-day repos"
+    validations:
+      required: true
+  - type: input
+    id: stack
+    attributes:
+      label: OS & AI Channel / 运行环境与模型通道
+      placeholder: "e.g. macOS or Windows · Claude Code / Codex / OpenCode / Antigravity / Ollama"
+    validations:
+      required: true
+  - type: dropdown
+    id: permissions
+    attributes:
+      label: Permission & Capability Disclosure / 权限与能力披露
+      description: Helps other users judge safety at a glance.
+      options:
+        - Plain-text SOP only (zero code execution / 纯文本零代码)
+        - Read-Only tools / files (仅只读文件或检索)
+        - Terminal / file writes (需终端或文件写入，建议 Ask 审批)
+        - Browser / desktop automation (需 AgentLimb 浏览器或桌面控制)
+    validations:
+      required: true
+  - type: textarea
+    id: sop
+    attributes:
+      label: Core SOP, Prompt, or trails.log Snippet / 核心规则、搭档分工或避坑片段
+      description: Please remove API keys, tokens, or personal paths before posting.
+      placeholder: |
+        Paste your plain-text SOP snippet, partner setup, or trails.log lines here...
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: Real Outcome or Screenshot / 实际效果、踩坑记录或截图（可选）
+      placeholder: "What improved? Feel free to drop a screenshot or token-savings result."
