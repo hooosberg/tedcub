@@ -14,7 +14,6 @@ import {
   normalizeDirPath,
   type HarnessAuthManager,
   type HarnessAuthPolicy,
-  type TaskLeaseGrant,
   type ToolCapability,
 } from "@chat-sop/harness-auth";
 
@@ -25,8 +24,6 @@ export interface EffectiveRoomAuthSnapshot {
   focusedDirs: string[];
   inheritedFromGroupId?: string;
   sessionGrants: string[];
-  /** Live in-memory room-scoped Task Lease (never persisted to disk/SQLite). */
-  taskLease?: TaskLeaseGrant | null;
 }
 
 export interface RoomAuthPatchInput {
@@ -39,10 +36,6 @@ export interface RoomAuthPatchInput {
   clearSessionGrants?: boolean;
   /** Remove a single remembered grant (e.g. `room_read:<roomId>`). */
   removeSessionGrant?: string;
-  /** Manually grant an in-memory room-scoped Task Lease ("本段任务临时通行"). */
-  grantTaskLease?: boolean | { idleTtlMs?: number; maxDurationMs?: number; scopeLabel?: string };
-  /** Immediately revoke the active in-memory Task Lease for this room. */
-  revokeTaskLease?: boolean;
   reset?: boolean;
 }
 
@@ -263,7 +256,6 @@ export function updateRoomAuthState(
     });
     const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
     const liveGrants = authManager.listSessionGrants(updated.id);
-    const taskLease = authManager.getTaskLease(updated.id);
     return {
       room: updated,
       snapshot: {
@@ -271,16 +263,22 @@ export function updateRoomAuthState(
         ...(liveGrants.length > 0
           ? { sessionGrants: Array.from(new Set([...snapshot.sessionGrants, ...liveGrants])) }
           : {}),
-        taskLease,
       },
     };
   }
 
   const parentGroup = room.parentGroupId ? kernel.getRoom(room.parentGroupId) : null;
   const base = room.authState ?? parentGroup?.authState;
-  const presetChanged = Boolean(patch.preset && patch.preset !== (base?.preset || defaultPolicy.preset));
+  const prevPreset: RoomAuthPreset = base?.preset || defaultPolicy.preset;
+  const presetChanged = Boolean(patch.preset && patch.preset !== prevPreset);
 
-  const nextPreset: RoomAuthPreset = patch.preset || base?.preset || defaultPolicy.preset;
+  const nextPreset: RoomAuthPreset = patch.preset || prevPreset;
+  const PRESET_RANK: Record<RoomAuthPreset, number> = {
+    readonly: 0,
+    workspace: 1,
+    "full-auto": 2,
+  };
+  const presetDowngraded = presetChanged && PRESET_RANK[nextPreset] < PRESET_RANK[prevPreset];
   const keptOrchestrate = base?.capabilities?.orchestrate;
   let nextCapabilities: Partial<Record<RoomAuthCapability, RoomAuthAction>> | undefined =
     presetChanged
@@ -321,20 +319,25 @@ export function updateRoomAuthState(
   let nextGrants = patch.clearSessionGrants
     ? []
     : [...(base?.sessionGrants || [])];
+  if (presetDowngraded) {
+    // SECURITY: Downgrading a room's preset (e.g. full-auto -> workspace, workspace -> readonly)
+    // MUST immediately revoke tool/dir/host session grants so prior grants cannot silently bypass
+    // the stricter mode, while preserving orthogonal cross-room `@mention` read grants (`room_read:*`).
+    nextGrants = nextGrants.filter((g) => g.trim().toLowerCase().startsWith("room_read:"));
+    for (const liveKey of authManager.listSessionGrants(roomId)) {
+      if (!liveKey.trim().toLowerCase().startsWith("room_read:")) {
+        authManager.revokeSessionGrant(roomId, liveKey);
+      }
+    }
+    // Cancel any in-flight pending approval created under the looser preset to prevent TOCTOU races.
+    authManager.cancelPendingForRoom(roomId);
+  }
   if (patch.removeSessionGrant) {
     nextGrants = nextGrants.filter((g) => g !== patch.removeSessionGrant);
     authManager.revokeSessionGrant(roomId, patch.removeSessionGrant);
   }
   if (patch.clearSessionGrants) {
     authManager.clearSessionGrants(roomId);
-  }
-  if (patch.revokeTaskLease) {
-    authManager.revokeTaskLease(roomId);
-  } else if (patch.grantTaskLease) {
-    authManager.grantTaskLease(
-      roomId,
-      typeof patch.grantTaskLease === "object" ? patch.grantTaskLease : undefined,
-    );
   }
 
   const nextState: RoomAuthState = {
@@ -352,7 +355,6 @@ export function updateRoomAuthState(
   const updated = kernel.updateRoom(roomId, { authState: nextState });
   const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
   const liveGrants = authManager.listSessionGrants(updated.id);
-  const taskLease = authManager.getTaskLease(updated.id);
   return {
     room: updated,
     snapshot: {
@@ -360,7 +362,6 @@ export function updateRoomAuthState(
       ...(liveGrants.length > 0
         ? { sessionGrants: Array.from(new Set([...snapshot.sessionGrants, ...liveGrants])) }
         : {}),
-      taskLease,
     },
   };
 }

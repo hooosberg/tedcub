@@ -89,8 +89,8 @@ function readAppVersionMeta(): {
   build: string;
   displayVersion: string;
 } {
-  let version = "0.1.46";
-  let build = "054";
+  let version = "0.1.47";
+  let build = "055";
   try {
     const rawText = fs
       .readFileSync(path.join(prototypeRoot, "package.json"), "utf8")
@@ -2298,13 +2298,6 @@ app.get("/api/rooms/turn-events", (c) => {
             enqueue(() =>
               stream.writeSSE({
                 event: "permission_resolved",
-                data: JSON.stringify(ev),
-              }),
-            );
-          } else if (ev.type === "task_lease_changed") {
-            enqueue(() =>
-              stream.writeSSE({
-                event: "task_lease_changed",
                 data: JSON.stringify(ev),
               }),
             );
@@ -4931,7 +4924,7 @@ app.post("/api/auth/pending/:requestId/resolve", async (c) => {
   const requestId = c.req.param("requestId");
   const body = await c.req.json();
   const decision = String(body?.decision || "deny") as ApprovalDecision;
-  if (!["allow_once", "allow_session", "allow_task_lease", "allow_always", "deny"].includes(decision)) {
+  if (!["allow_once", "allow_session", "allow_always", "deny"].includes(decision)) {
     return c.json({ error: "Invalid approval decision" }, 400);
   }
   const targetRoomId = engine.authManager

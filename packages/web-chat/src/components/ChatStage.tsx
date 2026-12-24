@@ -45,7 +45,6 @@ import {
   type Persona,
   type RoomGoal,
   type SopHubSnapshot,
-  type TaskLeaseGrant,
   type VirtualRoom,
 } from "../api";
 import {
@@ -67,7 +66,6 @@ import {
   type InteractivePromptSubmitDetail,
 } from "./InteractivePromptTray";
 import { TaskPlanTray, type LiveTaskPlanState } from "./TaskPlanTray";
-import { TaskLeaseBanner } from "./TaskLeaseBanner";
 import {
   extractArtifactsFromMessage,
   isLikelyLocalFilePath,
@@ -157,8 +155,6 @@ interface ChatStageProps {
   ) => void | Promise<void>;
   onDismissInteractivePrompt?: () => void;
   pendingApprovals?: PendingApprovalRequest[];
-  activeTaskLease?: TaskLeaseGrant | null;
-  onRevokeTaskLease?: () => Promise<void> | void;
   streamingPersona?: Persona | null;
   streamingBadgeText?: string | null;
   streamingStartedAt?: number | null;
@@ -1113,8 +1109,6 @@ export function ChatStage({
   onSubmitInteractivePrompt,
   onDismissInteractivePrompt,
   pendingApprovals = [],
-  activeTaskLease = null,
-  onRevokeTaskLease,
   streamingPersona,
   streamingBadgeText = null,
   streamingStartedAt = null,
@@ -2690,23 +2684,13 @@ export function ChatStage({
         </div>
       )}
 
-      {/* Message Stream + Top Floating Task Lease Pill */}
+      {/* Message Stream */}
       <div className="relative flex min-h-0 w-full flex-1 flex-col">
-        {activeTaskLease && onRevokeTaskLease && (
-          <TaskLeaseBanner
-            roomId={room.id}
-            lease={activeTaskLease}
-            language={language}
-            onRevoke={onRevokeTaskLease}
-          />
-        )}
         <section
           ref={scrollContainerRef}
           onScroll={handleScroll}
           style={{ overflowAnchor: "none" }}
-          className={`w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pb-12 sm:px-6 lg:px-8 ${
-            activeTaskLease && onRevokeTaskLease ? "pt-12" : "pt-5"
-          }`}
+          className="w-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto px-3 pt-5 pb-12 sm:px-6 lg:px-8"
         >
         <div
           ref={scrollContentRef}

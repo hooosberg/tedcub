@@ -53,7 +53,9 @@
 | **SOP 中枢神经系统（快记忆 × 慢 SOP 闭环）** | 左侧主导航轨直达独立全屏 **SOP 中枢神经系统**，原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`）并提供三段渐进视图：**「神经回路」**实时互动科普（同屏呈现 `hot-context` 工作记忆、`trails.log` 痛觉护栏与 SOP `Field Notes` 沉淀热度）、**「记忆与规则」**与容器自适应 **「SOP 图谱」**；内置类自动保存的 `<10ms` **零 Token 周期慢整理预检**（全绿静默跳过、仅发现孤岛/断链/超限教训时提醒或派给绑定搭档）。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.46）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.47）</strong></summary>
+
+- **v0.1.47 — 外接 CLI 权限双透传、纯净三档安全模型收敛、Windows/macOS 纵深命令防火墙、降档防 TOCTOU 收权与极简贡献者墙**：闭环 GitHub Issue #5（感谢 **@Beton99** 详细复现与排查）并完成 macOS / Windows 双端独立沙盒全量安全红队加固（`SEC-20261225-01/02/03`）：① **三家外接 CLI 权限新/旧会话双透传**（`packages/harness-pi/src/external-cli.ts`、`gemini-cli.ts`、`engine.ts`）：将房间有效权限（`readonly` / `workspace` / `full-auto`）透传至 `codex-cli`（新会话与 `exec resume` 均传顶层 `-a never -s <read-only|workspace-write|danger-full-access>`、补齐 `resume` 缺失的 `--skip-git-repo-check` 与 `--add-dir`，并结构化提取 `turn.failed` / `approval request failed` 报错）、`claude-cli`（`--permission-mode` + `--disallowedTools` + `--add-dir`）与 `opencode-cli`（`--auto`）；② **架构减法回归纯净三档**（`harness-auth`、`room-auth.ts`、`web-chat`）：全栈移除与「全自动」语义重叠的「临时通行（`taskLease`）」（服务端拒收旧 `allow_task` 返回 400），回归清晰三档（只读观察 / 审批执行 / 全自动），且四道核心安全红线与毁灭性硬拒在「全自动」下永久生效；③ **降档强收敛与跨平台纵深防火墙**（`room-auth.ts`、`harness-auth/src/policy.ts`）：降档时立即清空非 `room_read:` 会话放行（保留 `@` 跨房读授权）并中止在途审批卡杜绝 TOCTOU 竞态；新增 **Windows 原生破坏性命令防火墙**（保留 Windows 反斜杠路径、硬拦截 `rmdir /s`/`rd /s`/`del /s`/`Remove-Item -Recurse` 删系统/用户/工作区根、强确认 `format`/`diskpart`/`Clear-Disk`/`reg delete`/`powershell -EncodedCommand`）与 **macOS / POSIX 混淆绕过加固**（递归解包 `osascript -e 'do shell script'` 与 `base64 -d | sh`、拦截 Finder/Notes 破坏性 AppleScript、`security` 钥匙串读取与扩展凭据目录、`curl | bash`、`xargs rm`、`chmod -R 000 ~`、`perl/php unlink`、`crontab -r` 与空重定向清空，且 10/10 常见良性命令 0 误报），`npm run test:security-redteam` 扩容至 **215/215** 并在真实 macOS 与 Win10 双端验真全绿；④ **「关于」页极简贡献者墙与模型清理**（`AboutSettingsPanel.tsx`、`registry.ts`）：将「关于 → 贡献者」重构为极简无外链紧凑名牌流（`xin`、`Mason`、`Beton`），同步移除已下线的 `gemini-pro-orchestrator-argon`。
 
 - **v0.1.46 — ACP 推理挡位动态 `configId` 解析、回读告警、Orchestrator 快档映射与社区贡献者致谢**：闭环 GitHub Issue #4（感谢 **@korrachung** 排查审计）：① **动态 `configOptions` 解析与非静默诊断**（`packages/harness-pi/src/agy-acp-client.ts`、`gemini-cli.ts`）：在 `session/new` 与 `session/resume` 中提取 `configOptions` 并优先按 `category === "thought_level"` 解析真实 `id`（未声明时回退 `"thought_level"`，兼容 `id: "effort"` 等其他 ACP 实现）；兼容 `session/set_model` 返回 `{}` 不回吐新选项的实盘行为，仅在确认选项对应当前活跃模型时前置拦截越界档位；移除空 `catch {}`，将前置跳过、RPC 拒绝与 `currentValue` 回读不一致统一输出 `console.warn` 与可选 `result.configWarnings`（新增 `npm run test:acp-effort`，7/7 全绿）；② **统一快档模型映射并补齐 Orchestrator**（`gemini-cli.ts`、`summary.ts`、`security-reviewer.ts`）：抽离共享 `resolveFastAgyModel()` 并补充 `gemini-pro-orchestrator-neon → gemini-4-neon-low`、`gemini-pro-orchestrator → gemini-4-carbon-low`，修复摘要与安全审查因 `agy acp` 拒收 `low` 而静默退回默认高推理档慢跑的问题；③ **「关于」页新增 GitHub 贡献者**（`AboutSettingsPanel.tsx`）：追加 Mason（`@korrachung`），致谢 Issue #2 与 Issue #4 贡献。
 
@@ -368,10 +370,12 @@ npm run package:windows:zip
       </td>
     </tr>
   </table>
-- **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431) 贡献的原生 Windows 10/11 WebView2 桌面端壳层与跨平台适配（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）。
+- **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431)（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）、[**Mason (@korrachung)**](https://github.com/korrachung)（[Issue #2](https://github.com/hooosberg/tedcub/issues/2)、[Issue #4](https://github.com/hooosberg/tedcub/issues/4)）与 [**Beton (@Beton99)**](https://github.com/Beton99)（[Issue #5](https://github.com/hooosberg/tedcub/issues/5)）。
   <p>
     <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>
     <a href="https://github.com/q5146242431"><img src="https://github.com/q5146242431.png?size=64" width="44" height="44" alt="xin (@q5146242431)" /></a>
+    <a href="https://github.com/korrachung"><img src="https://github.com/korrachung.png?size=64" width="44" height="44" alt="Mason (@korrachung)" /></a>
+    <a href="https://github.com/Beton99"><img src="https://github.com/Beton99.png?size=64" width="44" height="44" alt="Beton (@Beton99)" /></a>
   </p>
 - **开源协议**：本项目采用 [MIT 协议](./LICENSE) 开源。
 - **鸣谢清单**：完整第三方开源组件与许可证请查阅 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)（包含 Pi Agent Core、SOP.md、DiceBear Pixel Art 像素头像、Hono、React、Radix UI、Tailwind CSS、Lucide 等）。

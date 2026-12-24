@@ -12,7 +12,6 @@ import {
   Sparkles,
   Trash2,
   X,
-  Zap,
 } from "lucide-react";
 import type {
   AuthAuditEntry,
@@ -199,7 +198,6 @@ export function RoomAuthModal({
   const explicitDirs = authState?.allowedDirectories || [];
   const focusedDirs = snapshot?.focusedDirs || [];
   const sessionGrants = snapshot?.sessionGrants || [];
-  const taskLease = snapshot?.taskLease || null;
 
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -531,66 +529,7 @@ export function RoomAuthModal({
                   </div>
                 </section>
 
-                {/* 5. In-Memory Task Lease (Current Task Temporary Pass) */}
-                <section
-                  className={
-                    taskLease
-                      ? "rounded-xl border border-amber-200/90 bg-amber-50/70 p-3.5"
-                      : "rounded-xl border border-slate-200 bg-slate-50/70 p-3.5"
-                  }
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 font-semibold text-slate-800">
-                        <Zap
-                          className={`h-3.5 w-3.5 ${
-                            taskLease ? "text-amber-600" : "text-slate-500"
-                          }`}
-                        />
-                        <span>
-                          {isZh
-                            ? "本段任务临时通行证（仅内存）"
-                            : "Current-Task Temporary Pass (Memory-Only)"}
-                        </span>
-                        {taskLease && (
-                          <span className="rounded-md bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-800 ring-1 ring-amber-200/80">
-                            {isZh ? "生效中" : "Active"}
-                          </span>
-                        )}
-                      </div>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-slate-500">
-                        {taskLease
-                          ? isZh
-                            ? "当前任务期间常规删除、远程运维与跨目录免反复确认；内核删盘禁区、磁盘格式化与密钥凭据仍强制拦截；任务结束闲置 15 分钟或重启自动收回。"
-                            : "Routine deletions, remote ops, and outside folders auto-allow during this task; core redlines, disk formatting, and credentials remain blocked/prompted. Auto-expires after 15m idle or restart."
-                          : isZh
-                            ? "执行多步连续工作（如远程打包/批量构建）时可临时开启，避免同类弹窗刷屏；绝不放行内核禁区、磁盘格式化与密钥凭据。"
-                            : "Enable temporarily during multi-step tasks (e.g. remote builds) to avoid approval fatigue without weakening core redlines or secret protection."}
-                      </p>
-                    </div>
-                    {taskLease ? (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void applyPatch({ revokeTaskLease: true })}
-                        className="shrink-0 rounded-lg border border-rose-200 bg-white px-2.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50"
-                      >
-                        {isZh ? "立即收回" : "Revoke Now"}
-                      </button>
-                    ) : (
-                      <button
-                        type="button"
-                        disabled={saving}
-                        onClick={() => void applyPatch({ grantTaskLease: true })}
-                        className="shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50"
-                      >
-                        {isZh ? "开启本段任务通行" : "Enable for This Task"}
-                      </button>
-                    )}
-                  </div>
-                </section>
-
-                {/* 6. Persisted In-Chat Session Grants */}
+                {/* 5. Persisted In-Chat Session Grants */}
                 {sessionGrants.length > 0 && (
                   <section className="rounded-xl border border-slate-200 p-3">
                     <div className="mb-2 flex items-center justify-between">

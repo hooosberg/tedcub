@@ -18,7 +18,6 @@ export const AGY_PLUGIN_PRESET_MODELS = [
   "gemini-4-carbon-low",
   "gemini-pro-orchestrator",
   "gemini-pro-orchestrator-neon",
-  "gemini-pro-orchestrator-argon",
   "claude-opus-5-5-high",
   "claude-opus-5-5-medium",
   "claude-opus-5-5-low",

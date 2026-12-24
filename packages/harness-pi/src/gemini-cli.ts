@@ -9,8 +9,11 @@ import type {
   TaskPlanStep,
 } from "@chat-sop/sop-kernel";
 import type {
+  ApprovalPolicy,
   AuthorizationResult,
   PermissionOptionMeta,
+  PermissionProfilePreset,
+  SandboxMode,
 } from "@chat-sop/harness-auth";
 import { AGY_PLUGIN_PRESET_MODELS } from "@chat-sop/provider-plugins";
 import {
@@ -94,6 +97,13 @@ export interface AgyPermissionPrompt {
   onPending?: () => void;
 }
 
+export interface ExternalCliAuthPolicy {
+  preset: PermissionProfilePreset;
+  sandboxMode: SandboxMode;
+  approvalPolicy: ApprovalPolicy;
+  allowedDirectories?: string[];
+}
+
 export interface AgyCliRunOptions {
   model: string;
   prompt: string;
@@ -105,6 +115,8 @@ export interface AgyCliRunOptions {
   accountId?: string;
   existingSessionId?: string;
   cwd?: string;
+  /** Effective room authorization policy mapped to external non-interactive CLI sandbox/approval flags. */
+  authPolicy?: ExternalCliAuthPolicy;
   /** Optional HTTP MCP servers appended into ACP session/new and session/resume (merges with host MCPs). */
   mcpServers?: AcpMcpServerConfig[];
   effort?: "low" | "medium" | "high" | "xhigh" | "max";

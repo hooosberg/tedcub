@@ -111,17 +111,6 @@ export interface PermissionCheckInput {
   userIntent?: string;
 }
 
-export interface TaskLeaseGrant {
-  roomId: string;
-  grantedAt: string;
-  lastActiveAt: string;
-  expiresAt: string;
-  idleTtlMs: number;
-  maxDurationMs: number;
-  activeTurnCount: number;
-  scopeLabel?: string;
-}
-
 export interface PendingApprovalRequest {
   requestId: string;
   roomId?: string;
@@ -142,13 +131,6 @@ export interface PendingApprovalRequest {
   rememberable?: boolean;
   /** When true, allow_session stays strictly in-memory for the current process (never persisted to SQLite/disk) and allow_always is forbidden. */
   ephemeralSessionGrant?: boolean;
-  /**
-   * When true, the user may grant an in-memory, room-scoped Task Lease ("本段任务临时通行")
-   * that auto-approves routine non-core gates for the current task (with idle auto-expiry &
-   * one-click revocation) while STILL hard-blocking catastrophic core redlines and prompting
-   * one-shot on irreversible disk formatting / block writes / secret credentials.
-   */
-  taskLeaseEligible?: boolean;
   /** Normalized remote host/IP when this confirmation targets an external machine over SSH/SCP/Expect (never local host). */
   remoteHost?: string;
   /** Structured secondary risk assessment produced before presenting the approval card (advisory only). */
@@ -158,7 +140,6 @@ export interface PendingApprovalRequest {
 export type ApprovalDecision =
   | "allow_once"
   | "allow_session"
-  | "allow_task_lease"
   | "allow_always"
   | "deny";
 
@@ -167,10 +148,8 @@ export interface AuthorizationResult {
   decision:
     | "allow_policy"
     | "allow_session_grant"
-    | "allow_task_lease_grant"
     | "allow_once"
     | "allow_session"
-    | "allow_task_lease"
     | "allow_always"
     | "deny_policy"
     | "deny_user"

@@ -835,13 +835,22 @@ export class ChatSopEngine {
     const snap = resolveEffectiveRoomAuth(this.kernel, this.authManager.getPolicy(), roomId);
     if (!snap) return null;
     const liveGrants = this.authManager.listSessionGrants(roomId);
-    const taskLease = this.authManager.getTaskLease(roomId);
     return {
       ...snap,
       ...(liveGrants.length > 0
         ? { sessionGrants: Array.from(new Set([...snap.sessionGrants, ...liveGrants])) }
         : {}),
-      taskLease,
+    };
+  }
+
+  private resolveExternalCliAuthPolicy(roomId: string) {
+    const snap = this.getRoomAuthSnapshot(roomId);
+    const policy = snap?.effectivePolicy ?? this.authManager.getPolicy();
+    return {
+      preset: policy.preset,
+      sandboxMode: policy.sandboxMode,
+      approvalPolicy: policy.approvalPolicy,
+      allowedDirectories: policy.allowedDirectories,
     };
   }
 
@@ -3325,7 +3334,6 @@ export class ChatSopEngine {
     }
     const controller = new AbortController();
     this.activeControllers.set(key, controller);
-    this.authManager.markRoomTurnActive(key);
 
     const guardReg = processGuard.register({
       roomId: key,
@@ -3355,7 +3363,6 @@ export class ChatSopEngine {
     const release = () => {
       if (released) return;
       released = true;
-      this.authManager.markRoomTurnIdle(key);
       guardReg.unregister();
       if (externalSignal) {
         externalSignal.removeEventListener("abort", onExternalAbort);
@@ -4803,6 +4810,7 @@ export class ChatSopEngine {
                 roomId,
                 existingSessionId: sessionIdOverride,
                 cwd: resolvedTurnCwd,
+                authPolicy: this.resolveExternalCliAuthPolicy(roomId),
                 locale: turnLocale,
                 signal: turnSignal,
                 midTurnRolloverTokens: effectiveMidTurnLimit,
@@ -7605,7 +7613,10 @@ export class ChatSopEngine {
             let cliRes =
               reviewCliMode === "gemini-cli"
                 ? await runAgyCliTurn(reviewOpts)
-                : await runExternalCliTurn(reviewCliMode, reviewOpts);
+                : await runExternalCliTurn(reviewCliMode, {
+                    ...reviewOpts,
+                    authPolicy: this.resolveExternalCliAuthPolicy(ctx.room.id),
+                  });
             if (
               !cliRes.ok &&
               cliRes.sopGuardBlocked &&
@@ -7626,7 +7637,10 @@ export class ChatSopEngine {
               const nextRes =
                 reviewCliMode === "gemini-cli"
                   ? await runAgyCliTurn(continueOpts)
-                  : await runExternalCliTurn(reviewCliMode, continueOpts);
+                  : await runExternalCliTurn(reviewCliMode, {
+                      ...continueOpts,
+                      authPolicy: this.resolveExternalCliAuthPolicy(ctx.room.id),
+                    });
               cliRes = {
                 ...nextRes,
                 inputTokens: cliRes.inputTokens + nextRes.inputTokens,

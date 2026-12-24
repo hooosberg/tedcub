@@ -153,7 +153,6 @@ function getAvailableModelsForMode(
       "gemini-4-carbon-low",
       "gemini-pro-orchestrator",
       "gemini-pro-orchestrator-neon",
-      "gemini-pro-orchestrator-argon",
       "claude-opus-5-5-high",
       "claude-opus-5-5-medium",
       "claude-opus-5-5-low",
@@ -876,6 +875,11 @@ export function ChatComposer({
     : draftAuthPreset || defaultAuthPreset;
   const currentAuthMeta =
     AUTH_PRESET_OPTIONS.find((item) => item.id === currentAuthPreset) || AUTH_PRESET_OPTIONS[0];
+  const effectiveEngineMode = roomPreferredLlm?.mode || health?.llm?.mode || "";
+  const isExternalPipeCli =
+    effectiveEngineMode === "codex-cli" ||
+    effectiveEngineMode === "claude-cli" ||
+    effectiveEngineMode === "opencode-cli";
   const roomCustomRuleCount = currentRoomId
     ? Object.keys(roomAuthState?.capabilities || {}).length +
       (roomAuthState?.allowedDirectories?.length || 0) +
@@ -2038,7 +2042,7 @@ export function ChatComposer({
               </Popover.Root>
             )}
 
-            {/* Inline 3-Level Permission Preset Switcher */}
+            {/* Clean 3-Tier Permission Switcher */}
             {health?.auth && onSelectAuthPreset && (
               <Popover.Root open={authPickerOpen} onOpenChange={setAuthPickerOpen}>
                 <Popover.Trigger asChild>
@@ -2077,7 +2081,7 @@ export function ChatComposer({
                     side="top"
                     align="start"
                     sideOffset={8}
-                    className="z-50 w-72 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
+                    className="z-50 w-76 rounded-2xl border border-slate-200/90 bg-white p-1.5 text-xs text-slate-700 shadow-2xl"
                   >
                     <div className="mb-1 flex items-center justify-between border-b border-slate-100 px-2.5 py-1.5">
                       <span className="font-medium text-slate-600">
@@ -2152,7 +2156,15 @@ export function ChatComposer({
                       })}
                     </div>
 
-                    {currentRoomId && (
+                    {isExternalPipeCli && (
+                      <div className="mx-1.5 mt-1.5 rounded-lg bg-slate-50 px-2 py-1 text-[10px] leading-snug text-slate-500">
+                        {isZh
+                          ? "当前外部 CLI 走原生沙盒映射（只读 / 工作区可写 / 全权限），不支持中间态弹窗；切档即同步生效。"
+                          : "External CLI maps tiers to native sandbox modes (no mid-turn prompts); switching syncs immediately."}
+                      </div>
+                    )}
+
+                    {currentRoomId && !isExternalPipeCli && (
                       <div className="mx-1.5 mt-1 rounded-lg bg-slate-50 px-2 py-1 text-[10px] text-slate-500">
                         {roomCustomRuleCount > 0
                           ? isZh

@@ -19,7 +19,6 @@ import {
   type PermissionProfilePreset,
   type Persona,
   type RoomGoal,
-  type TaskLeaseGrant,
   type RewindFilePreviewItem,
   type ScheduledTask,
   type ScheduledTaskMode,
@@ -443,7 +442,6 @@ export default function App() {
   );
   const [pendingApprovals, setPendingApprovals] = useState<PendingApprovalRequest[]>([]);
   const [globalPendingApprovals, setGlobalPendingApprovals] = useState<PendingApprovalRequest[]>([]);
-  const [taskLeasesByRoom, setTaskLeasesByRoom] = useState<Record<string, TaskLeaseGrant | null>>({});
   const [streamingPersona, setStreamingPersona] = useState<Persona | null>(null);
   const [streamingStartedAt, setStreamingStartedAt] = useState<number | null>(null);
   const [draftNotices, setDraftNotices] = useState<string[]>([]);
@@ -2081,9 +2079,6 @@ export default function App() {
         setGlobalPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
         setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
       },
-      onTaskLeaseChanged: ({ roomId, lease }) => {
-        setTaskLeasesByRoom((prev) => ({ ...prev, [roomId]: lease }));
-      },
       onTrafficLightUpdated: (snapshot) => {
         setLiveTrafficLight(snapshot);
       },
@@ -2319,12 +2314,6 @@ export default function App() {
         if (res.room) {
           upsertFreshRoom(res.room);
         }
-        if (res.roomAuth?.roomId) {
-          setTaskLeasesByRoom((prev) => ({
-            ...prev,
-            [res.roomAuth!.roomId]: res.roomAuth!.taskLease ?? null,
-          }));
-        }
         setPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
         setGlobalPendingApprovals((prev) => prev.filter((p) => p.requestId !== requestId));
         setLiveSquadFlowsByGroup((prev) => {
@@ -2351,38 +2340,6 @@ export default function App() {
     },
     [refreshSopStatus, appendSystemNotice],
   );
-
-  // Hydrate in-memory Task Lease status when switching rooms so page refresh preserves the indicator bar.
-  useEffect(() => {
-    if (!activeRoomId || draftMode) return;
-    let cancelled = false;
-    void api
-      .getRoomAuth(activeRoomId)
-      .then((res) => {
-        if (cancelled) return;
-        setTaskLeasesByRoom((prev) => ({
-          ...prev,
-          [activeRoomId]: res.snapshot?.taskLease ?? null,
-        }));
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [activeRoomId, draftMode]);
-
-  const handleRevokeTaskLease = useCallback(async () => {
-    if (!activeRoomId) return;
-    try {
-      const res = await api.updateRoomAuth(activeRoomId, { revokeTaskLease: true });
-      setTaskLeasesByRoom((prev) => ({
-        ...prev,
-        [activeRoomId]: res.snapshot?.taskLease ?? null,
-      }));
-    } catch (err) {
-      appendSystemNotice(`收回临时通行证失败：${(err as Error).message}`);
-    }
-  }, [activeRoomId, appendSystemNotice]);
 
   // Persist the exact current workspace view (main stage, active room/segment or draft,
   // Settings window & tabs/sub-tabs, overlays, and right pane workspace) so refreshing always
@@ -7776,8 +7733,6 @@ export default function App() {
                       pushUnique(activeSquadLiveFlow?.pendingApprovals);
                       return merged;
                     })()}
-                    activeTaskLease={taskLeasesByRoom[selectedRoom.id] ?? null}
-                    onRevokeTaskLease={handleRevokeTaskLease}
                     streamingPersona={
                       activeSquadLiveFlow ? activeSquadLiveFlow.speaker : streamingPersona
                     }

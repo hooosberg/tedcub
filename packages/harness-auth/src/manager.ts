@@ -18,12 +18,8 @@ import type {
   PermissionProfilePreset,
   SecondarySecurityReviewerFn,
   SecuritySecondaryReview,
-  TaskLeaseGrant,
   ToolCapability,
 } from "./types.js";
-
-export const DEFAULT_TASK_LEASE_IDLE_TTL_MS = 15 * 60 * 1000;
-export const DEFAULT_TASK_LEASE_MAX_DURATION_MS = 2 * 60 * 60 * 1000;
 
 export interface RoomAuthResolution {
   policy: HarnessAuthPolicy;
@@ -58,11 +54,6 @@ export type AuthEvent =
       allowed: boolean;
       decision: AuthorizationResult["decision"];
       reason: string;
-    }
-  | {
-      type: "task_lease_changed";
-      roomId: string;
-      lease: TaskLeaseGrant | null;
     };
 
 export type AuthEventListener = (ev: AuthEvent) => void;
@@ -95,8 +86,6 @@ export class HarnessAuthManager {
   private readonly readOnlyAllowedDirectories: string[];
   private policy: HarnessAuthPolicy;
   private readonly sessionGrants = new Map<string, Set<string>>();
-  private readonly taskLeases = new Map<string, TaskLeaseGrant>();
-  private readonly activeRoomTurns = new Map<string, number>();
   private readonly pending = new Map<string, PendingEntry>();
   private readonly auditLog: AuthAuditEntry[] = [];
   private readonly listeners = new Set<AuthEventListener>();
@@ -285,141 +274,9 @@ export class HarnessAuthManager {
   clearSessionGrants(roomId?: string): void {
     if (roomId) {
       this.sessionGrants.delete(roomId);
-      this.revokeTaskLease(roomId);
     } else {
       this.sessionGrants.clear();
-      for (const rid of Array.from(this.taskLeases.keys())) {
-        this.revokeTaskLease(rid);
-      }
     }
-  }
-
-  /**
-   * Grants an in-memory, room-scoped Task Lease ("本段任务临时通行证").
-   * Never persisted to disk/SQLite; auto-expires after idle TTL (default 15m) or hard cap (2h),
-   * stays alive across long in-flight turns, and NEVER bypasses core hard-deny rules, disk
-   * formatting/block-write commands, or credential/secret files.
-   */
-  grantTaskLease(
-    roomId: string,
-    options?: {
-      idleTtlMs?: number;
-      maxDurationMs?: number;
-      scopeLabel?: string;
-    },
-  ): TaskLeaseGrant {
-    const roomKey = roomId || "__global__";
-    const nowMs = Date.now();
-    const idleTtlMs = Math.max(
-      1_000,
-      options?.idleTtlMs ?? DEFAULT_TASK_LEASE_IDLE_TTL_MS,
-    );
-    const maxDurationMs = Math.max(
-      idleTtlMs,
-      options?.maxDurationMs ?? DEFAULT_TASK_LEASE_MAX_DURATION_MS,
-    );
-    const activeTurnCount = this.activeRoomTurns.get(roomKey) || 0;
-    const lease: TaskLeaseGrant = {
-      roomId: roomKey,
-      grantedAt: new Date(nowMs).toISOString(),
-      lastActiveAt: new Date(nowMs).toISOString(),
-      expiresAt: new Date(Math.min(nowMs + idleTtlMs, nowMs + maxDurationMs)).toISOString(),
-      idleTtlMs,
-      maxDurationMs,
-      activeTurnCount,
-      scopeLabel: options?.scopeLabel?.trim() || "本段任务临时通行",
-    };
-    this.taskLeases.set(roomKey, lease);
-    this.emit({ type: "task_lease_changed", roomId: roomKey, lease: { ...lease } });
-    return { ...lease };
-  }
-
-  /** Returns the active in-memory Task Lease for a room, auto-revoking if expired. */
-  getTaskLease(roomId: string): TaskLeaseGrant | null {
-    const roomKey = roomId || "__global__";
-    const lease = this.taskLeases.get(roomKey);
-    if (!lease) return null;
-
-    const nowMs = Date.now();
-    const grantedAtMs = Date.parse(lease.grantedAt);
-    const expiresAtMs = Date.parse(lease.expiresAt);
-    const activeTurnCount = this.activeRoomTurns.get(roomKey) || 0;
-    lease.activeTurnCount = activeTurnCount;
-
-    const exceededHardCap =
-      Number.isFinite(grantedAtMs) && nowMs >= grantedAtMs + lease.maxDurationMs;
-    const exceededIdleTtl =
-      activeTurnCount <= 0 && Number.isFinite(expiresAtMs) && nowMs >= expiresAtMs;
-
-    if (exceededHardCap || exceededIdleTtl) {
-      this.taskLeases.delete(roomKey);
-      this.emit({ type: "task_lease_changed", roomId: roomKey, lease: null });
-      return null;
-    }
-    return { ...lease };
-  }
-
-  /** Immediately revokes an active in-memory Task Lease for a room. */
-  revokeTaskLease(roomId: string): boolean {
-    const roomKey = roomId || "__global__";
-    const existed = this.taskLeases.delete(roomKey);
-    if (existed) {
-      this.emit({ type: "task_lease_changed", roomId: roomKey, lease: null });
-    }
-    return existed;
-  }
-
-  /** Marks a room turn as actively running so its Task Lease never expires mid-task. */
-  markRoomTurnActive(roomId: string): void {
-    if (!roomId) return;
-    const next = (this.activeRoomTurns.get(roomId) || 0) + 1;
-    this.activeRoomTurns.set(roomId, next);
-    const lease = this.taskLeases.get(roomId);
-    if (lease) {
-      lease.activeTurnCount = next;
-      lease.lastActiveAt = new Date().toISOString();
-    }
-  }
-
-  /** Marks a room turn as idle and resets the idle countdown window (bounded by hard cap). */
-  markRoomTurnIdle(roomId: string): void {
-    if (!roomId) return;
-    const cur = this.activeRoomTurns.get(roomId) || 0;
-    const next = Math.max(0, cur - 1);
-    if (next === 0) {
-      this.activeRoomTurns.delete(roomId);
-    } else {
-      this.activeRoomTurns.set(roomId, next);
-    }
-    const lease = this.taskLeases.get(roomId);
-    if (lease) {
-      lease.activeTurnCount = next;
-      const nowMs = Date.now();
-      const grantedAtMs = Date.parse(lease.grantedAt);
-      const hardCapMs = Number.isFinite(grantedAtMs)
-        ? grantedAtMs + lease.maxDurationMs
-        : nowMs + lease.idleTtlMs;
-      if (nowMs >= hardCapMs) {
-        this.taskLeases.delete(roomId);
-        this.emit({ type: "task_lease_changed", roomId, lease: null });
-        return;
-      }
-      lease.lastActiveAt = new Date(nowMs).toISOString();
-      lease.expiresAt = new Date(Math.min(nowMs + lease.idleTtlMs, hardCapMs)).toISOString();
-      this.emit({ type: "task_lease_changed", roomId, lease: { ...lease } });
-    }
-  }
-
-  private touchTaskLease(roomKey: string): void {
-    const lease = this.taskLeases.get(roomKey);
-    if (!lease) return;
-    const nowMs = Date.now();
-    const grantedAtMs = Date.parse(lease.grantedAt);
-    const hardCapMs = Number.isFinite(grantedAtMs)
-      ? grantedAtMs + lease.maxDurationMs
-      : nowMs + lease.idleTtlMs;
-    lease.lastActiveAt = new Date(nowMs).toISOString();
-    lease.expiresAt = new Date(Math.min(nowMs + lease.idleTtlMs, hardCapMs)).toISOString();
   }
 
   /** Lists live in-memory session grants (including ephemeral remote_host:* and sensitive_path:* leases) for a room. */
@@ -463,7 +320,6 @@ export class HarnessAuthManager {
     }
     if (options?.clearSessionGrants) {
       this.sessionGrants.delete(roomId);
-      this.revokeTaskLease(roomId);
     }
     return cancelled;
   }
@@ -499,11 +355,7 @@ export class HarnessAuthManager {
     const entry = this.pending.get(requestId);
     if (!entry) return false;
     let decision: ApprovalDecision = decisionIn;
-    if (decision === "allow_task_lease") {
-      if (entry.request.taskLeaseEligible !== true) {
-        decision = "allow_once";
-      }
-    } else if (entry.request.rememberable === false && decision !== "deny") {
+    if (entry.request.rememberable === false && decision !== "deny") {
       decision = "allow_once";
     } else if (entry.request.ephemeralSessionGrant === true && decision === "allow_always") {
       decision = "allow_session";
@@ -514,10 +366,7 @@ export class HarnessAuthManager {
 
     const roomId = entry.request.roomId;
     const roomKey = roomId || "__global__";
-    if (decision === "allow_task_lease") {
-      // Strictly in-memory room-scoped Task Lease (never persisted to SQLite/disk)
-      this.grantTaskLease(roomKey);
-    } else if (decision === "allow_session") {
+    if (decision === "allow_session") {
       let set = this.sessionGrants.get(roomKey);
       if (!set) {
         set = new Set<string>();
@@ -671,13 +520,11 @@ export class HarnessAuthManager {
         grants.add(g);
       }
     }
-    const activeTaskLease = Boolean(this.getTaskLease(roomKey));
     return evaluatePolicy(
       effectivePolicy,
       input,
       grants,
       this.readOnlyAllowedDirectories,
-      { activeTaskLease },
     );
   }
 
@@ -701,26 +548,19 @@ export class HarnessAuthManager {
         grants.add(g);
       }
     }
-    const activeTaskLease = Boolean(this.getTaskLease(roomKey));
     const evaluated = evaluatePolicy(
       effectivePolicy,
       input,
       grants,
       this.readOnlyAllowedDirectories,
-      { activeTaskLease },
     );
 
     if (evaluated.action === "allow") {
-      if (evaluated.taskLeaseUsed) {
-        this.touchTaskLease(roomKey);
-      }
       const res: AuthorizationResult = {
         allowed: true,
-        decision: evaluated.taskLeaseUsed
-          ? "allow_task_lease_grant"
-          : grants?.has(evaluated.grantKey)
-            ? "allow_session_grant"
-            : "allow_policy",
+        decision: grants?.has(evaluated.grantKey)
+          ? "allow_session_grant"
+          : "allow_policy",
         reason: evaluated.reason,
         capability: evaluated.capability,
       };
@@ -760,9 +600,6 @@ export class HarnessAuthManager {
       ...(evaluated.rememberable !== undefined ? { rememberable: evaluated.rememberable } : {}),
       ...(evaluated.ephemeralSessionGrant
         ? { ephemeralSessionGrant: evaluated.ephemeralSessionGrant }
-        : {}),
-      ...(evaluated.taskLeaseEligible !== undefined
-        ? { taskLeaseEligible: evaluated.taskLeaseEligible }
         : {}),
       ...(evaluated.remoteHost ? { remoteHost: evaluated.remoteHost } : {}),
     };
@@ -823,7 +660,6 @@ export class HarnessAuthManager {
     if (
       userOutcome === "allow_once" ||
       userOutcome === "allow_session" ||
-      userOutcome === "allow_task_lease" ||
       userOutcome === "allow_always"
     ) {
       const reasonMap: Record<ApprovalDecision, string> = {
@@ -833,8 +669,6 @@ export class HarnessAuthManager {
           : request.ephemeralSessionGrant
             ? `用户已批准本聊天临时放行敏感规则（${request.matchedRule || "受保护路径"}，仅内存生效、重启自动回收）`
             : "用户已批准本会话同类操作放行",
-        allow_task_lease:
-          "用户已开启本段任务临时通行证（常规门禁免重复确认；核心禁区、磁盘格式化与密钥仍强拦；闲置或重启自动回收）",
         allow_always: "用户已设为持久放行策略",
         deny: "用户拒绝了本次操作",
       };
@@ -844,9 +678,7 @@ export class HarnessAuthManager {
         reason: reasonMap[userOutcome],
         capability: evaluated.capability,
         requestId,
-        ...(request.ephemeralSessionGrant || userOutcome === "allow_task_lease"
-          ? { ephemeralSessionGrant: true }
-          : {}),
+        ...(request.ephemeralSessionGrant ? { ephemeralSessionGrant: true } : {}),
       };
     } else if (userOutcome === "timeout") {
       result = {

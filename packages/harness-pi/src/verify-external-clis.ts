@@ -5,6 +5,7 @@ import path from "node:path";
 import { SopKernel } from "@chat-sop/sop-kernel";
 import { AGY_PLUGIN_PRESET_MODELS, BUILTIN_PROVIDER_PLUGINS } from "@chat-sop/provider-plugins";
 import {
+  buildCliInvocation,
   ChatSopEngine,
   detectInstalledExternalClis,
   parseAgyModelsOutput,
@@ -43,14 +44,19 @@ process.stdin.on("end", () => {
 `,
   );
 
-  // 2. Mock Codex CLI (`codex exec --json` / `codex exec resume <sid> --json`)
+  // 2. Mock Codex CLI (`codex -a <approval> -s <sandbox> exec --json` / `... exec resume <sid> --json`)
   const mockCodex = writeMockScript(
     tmpDir,
     "mock-codex.mjs",
     `
 const args = process.argv.slice(2);
-const isResume = args[0] === "exec" && args[1] === "resume";
-const sid = isResume ? args[2] : "codex_thread_002";
+const execIdx = args.indexOf("exec");
+const isResume = execIdx >= 0 && args[execIdx + 1] === "resume";
+const sid = isResume ? args[execIdx + 2] : "codex_thread_002";
+const sandboxIdx = args.indexOf("-s");
+const approvalIdx = args.indexOf("-a");
+const sandbox = sandboxIdx >= 0 ? args[sandboxIdx + 1] : "unset";
+const approval = approvalIdx >= 0 ? args[approvalIdx + 1] : "unset";
 let stdin = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (c) => (stdin += c));
@@ -59,7 +65,7 @@ process.stdin.on("end", () => {
   out({ type: "thread.started", thread_id: sid });
   out({ type: "item.started", item: { id: "cmd_1", type: "command_execution", command: "ls -la" } });
   out({ type: "item.completed", item: { id: "cmd_1", type: "command_execution", command: "ls -la", status: "completed", exit_code: 0 } });
-  const reply = isResume ? "Codex resumed ok" : "Codex fresh ok";
+  const reply = (isResume ? "Codex resumed ok" : "Codex fresh ok") + " [" + sandbox + "/" + approval + "]";
   out({ type: "item.completed", item: { id: "msg_1", type: "agent_message", text: reply } });
   out({ type: "turn.completed", usage: { input_tokens: 210, output_tokens: 60, cached_input_tokens: 100 } });
 });
@@ -114,20 +120,87 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
       prompt: "ping codex",
       // Passing a claude session id must be ignored cleanly (no cross-CLI session collision)
       existingSessionId: c1.sessionId,
+      authPolicy: { preset: "full-auto", sandboxMode: "full-access", approvalPolicy: "never" },
     });
     assert.equal(x1.ok, true, `codex fresh failed: ${x1.error}`);
     assert.equal(x1.resumed, false);
     assert.equal(x1.sessionId, "codex:codex_thread_002");
     assert.equal(x1.steps.length, 1);
+    assert.equal(x1.text, "Codex fresh ok [danger-full-access/never]");
 
     const x2 = await runExternalCliTurn("codex-cli", {
       model: "gpt-5.3-codex",
       prompt: "resume codex",
       existingSessionId: x1.sessionId,
+      authPolicy: { preset: "full-auto", sandboxMode: "full-access", approvalPolicy: "never" },
     });
     assert.equal(x2.ok, true);
     assert.equal(x2.resumed, true);
-    assert.equal(x2.text, "Codex resumed ok");
+    assert.equal(x2.text, "Codex resumed ok [danger-full-access/never]");
+
+    // A2. Unit checks on buildCliInvocation across all 3 CLIs x 4 unified tiers (fresh + resume)
+    const extraDir = path.join(tmpDir, "extra-ws");
+    fs.mkdirSync(extraDir, { recursive: true });
+    const codexRo = buildCliInvocation("codex-cli", {
+      prompt: "hi",
+      authPolicy: { preset: "readonly", sandboxMode: "read-only", approvalPolicy: "on-request" },
+    });
+    assert.deepEqual(codexRo.args.slice(0, 4), ["-a", "never", "-s", "read-only"]);
+    const codexWs = buildCliInvocation("codex-cli", {
+      prompt: "hi",
+      cwd: tmpDir,
+      authPolicy: {
+        preset: "workspace",
+        sandboxMode: "workspace-write",
+        approvalPolicy: "auto-safe",
+        allowedDirectories: [extraDir],
+      },
+    });
+    assert.deepEqual(codexWs.args.slice(0, 4), ["-a", "never", "-s", "workspace-write"]);
+    assert.ok(codexWs.args.includes("--add-dir") && codexWs.args.includes(extraDir));
+    const codexResumeFull = buildCliInvocation("codex-cli", {
+      prompt: "hi",
+      rawSessionId: "tid_9",
+      authPolicy: {
+        preset: "full-auto",
+        sandboxMode: "full-access",
+        approvalPolicy: "never",
+      },
+    });
+    assert.deepEqual(codexResumeFull.args.slice(0, 9), [
+      "-a",
+      "never",
+      "-s",
+      "danger-full-access",
+      "exec",
+      "resume",
+      "tid_9",
+      "--json",
+      "--skip-git-repo-check",
+    ]);
+
+    const claudeRo = buildCliInvocation("claude-cli", {
+      prompt: "hi",
+      authPolicy: { preset: "readonly", sandboxMode: "read-only", approvalPolicy: "on-request" },
+    });
+    assert.ok(claudeRo.args.includes("--permission-mode") && claudeRo.args.includes("plan"));
+    assert.ok(claudeRo.args.includes("--disallowedTools"));
+    const claudeFull = buildCliInvocation("claude-cli", {
+      prompt: "hi",
+      authPolicy: { preset: "full-auto", sandboxMode: "full-access", approvalPolicy: "never" },
+    });
+    assert.ok(claudeFull.args.includes("bypassPermissions"));
+
+    const ocFull = buildCliInvocation("opencode-cli", {
+      prompt: "hi",
+      authPolicy: { preset: "full-auto", sandboxMode: "full-access", approvalPolicy: "never" },
+    });
+    assert.ok(ocFull.args.includes("--auto"));
+    const ocRo = buildCliInvocation("opencode-cli", {
+      prompt: "hi",
+      authPolicy: { preset: "readonly", sandboxMode: "read-only", approvalPolicy: "on-request" },
+    });
+    assert.equal(ocRo.args.includes("--auto"), false);
 
     const o1 = await runExternalCliTurn("opencode-cli", { model: "default", prompt: "ping opencode" });
     assert.equal(o1.ok, true, `opencode fresh failed: ${o1.error}`);
@@ -158,10 +231,27 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
     assert.equal(seg.cliSessionId, "claude:claude_sess_001");
 
     // Switch provider mid-segment to codex-cli -> must seamlessly start fresh codex thread without crash
+    // and propagate room auth preset (Issue #5 regression: group/room full-auto + resume + 3-tier switch)
     await engine.updateLlmConfig({ mode: "codex-cli", model: "gpt-5.3-codex" });
+    engine.updateRoomAuth(room.id, { preset: "full-auto" });
     const t2 = await engine.sendMessage(room.id, "now codex takes over");
-    assert.equal(t2.assistantMessage.content, "Codex fresh ok");
+    assert.equal(t2.assistantMessage.content, "Codex fresh ok [danger-full-access/never]");
     assert.equal(kernel.getActiveSegmentMeta(room.id).cliSessionId, "codex:codex_thread_002");
+
+    // Resumed turn in full-auto must preserve danger-full-access/never
+    const t3 = await engine.sendMessage(room.id, "follow up in full-auto");
+    assert.equal(t3.assistantMessage.content, "Codex resumed ok [danger-full-access/never]");
+
+    // Switching mid-thread across readonly / workspace / full-auto syncs sandbox immediately
+    engine.updateRoomAuth(room.id, { preset: "readonly" });
+    const t4 = await engine.sendMessage(room.id, "check readonly");
+    assert.equal(t4.assistantMessage.content, "Codex resumed ok [read-only/never]");
+    engine.updateRoomAuth(room.id, { preset: "workspace" });
+    const t5 = await engine.sendMessage(room.id, "check workspace");
+    assert.equal(t5.assistantMessage.content, "Codex resumed ok [workspace-write/never]");
+    engine.updateRoomAuth(room.id, { preset: "full-auto" });
+    const t6 = await engine.sendMessage(room.id, "check full-auto again");
+    assert.equal(t6.assistantMessage.content, "Codex resumed ok [danger-full-access/never]");
 
     // C. Live CLI detector check & Gemini Helium preset/default contract
     const detected = detectInstalledExternalClis();
