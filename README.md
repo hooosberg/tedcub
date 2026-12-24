@@ -1,12 +1,14 @@
 <div align="center">
   <img src="./docs/assets/tedcub-icon.png" alt="Tedcub App Icon" width="112" height="112" />
   <h1>Tedcub</h1>
-  <p><strong>Built-in Free Model Aggregators + Bring-Your-Own-AI, Local-First Desktop Chat OS — Flagship Reference App of <a href="https://github.com/hooosberg/SOP.md">SOP.md</a></strong></p>
+  <p><strong>SOP over model: Local-First Multi-Agent Desktop Chat OS for macOS &amp; Windows</strong></p>
+  <p>Connect your own Claude Code, Codex, OpenCode, Antigravity, Ollama, or any API with plain-text <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> memory on your own disk. Cut long-task tokens by 48%–57% via 88.4% KV-cache reuse, or test-drive in 10 seconds with built-in testing-only free models.</p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-Download%20ZIP-2563eb?logo=windows&logoColor=white" alt="Download Windows x64 ZIP" /></a>
-    <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Powered%20by-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
+    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/Community-Discussions-7c3aed?logo=github&logoColor=white" alt="GitHub Discussions" /></a>
+    <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Protocol-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
     <a href="./paper/SOP_Tedcub_Technical_Report_EN.md"><img src="https://img.shields.io/badge/Technical%20Report-v3.1%20(EN%20%7C%20%E4%B8%AD%E6%96%87)-0f766e" alt="Technical Report v3.1" /></a>
     <a href="https://doi.org/10.5281/zenodo.25184179"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25184179.svg" alt="Zenodo Report DOI" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
@@ -15,13 +17,14 @@
   <p>
     <strong>English</strong> ·
     <a href="./README.zh-CN.md">简体中文</a> ·
-    <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">Technical Report (v3.1)</a> (<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">Web Edition</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">中文报告</a>) ·
+    <a href="https://github.com/hooosberg/tedcub/discussions">Community Discussions</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
+    <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">Technical Report (v3.1)</a> (<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">Web Edition</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">中文报告</a>) ·
     <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
-    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B (Local Model)</a> ·
-    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot (Embodied)</a> ·
-    <a href="./THIRD_PARTY_NOTICES.md">Open-Source Notices</a>
+    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a> ·
+    <a href="./THIRD_PARTY_NOTICES.md">Notices</a>
   </p>
 </div>
 
@@ -33,7 +36,12 @@
   </picture>
 </p>
 
-> **Built on [SOP.md](https://github.com/hooosberg/SOP.md)** — While **[SOP.md](https://github.com/hooosberg/SOP.md)** defines the open plain-text workflow contract, bounded time-decaying routing memory (`trails.log`), and resumable execution checkpoints (`run.yaml`), **Tedcub** is its real-world desktop reference implementation: turning multi-agent SOP orchestration, built-in free model fallback routing, segmented memory, and per-room permission gates into an everyday chat workbench.
+> **`SOP over model` (Minimal Core × Open Ecosystem)**
+> Models, subscriptions, and CLIs change every year. Your plain-text rules, workflows, and pitfall memory ([SOP.md](https://github.com/hooosberg/SOP.md) + local SQLite) stay on your own disk and move freely across Claude Code, Codex, OpenCode, Antigravity, custom APIs, and offline Ollama.
+>
+> **Why Tedcub stays minimal:** Tedcub hides terminal, MCP, and sandbox complexity behind a familiar desktop chat app for both **macOS and Windows**, without hard-coding vertical industry templates into the app. Domain workflows, SOP recipes, and adapters live outside the core in **[GitHub Discussions](https://github.com/hooosberg/tedcub/discussions)**.
+>
+> **No paid AI subscription yet?** Built-in testing-only free gateways (**ZenGate** / **9Router**) let you try Tedcub in 10 seconds before plugging in your own CLI, API, or local Ollama.
 
 ---
 
@@ -41,15 +49,13 @@
 
 | Module / Capability | What Tedcub Delivers |
 | :--- | :--- |
-| **Built-in Free Model Aggregators & Auto-Failover** | Works out of the box even with **no paid AI subscription**. Integrates a 2-tier zero-cost online aggregator chain (**9Router → ZenGate**) with curated free models ranked by reasoning quality, automatic online failover, managed resident cleanup, and a rigid **minimum-1-active-AI** guard. |
-| **4-Category Modular Per-Room AI Routing** | Cleanly splits models into **Free Fallback** (`9Router` / `ZenGate`), **External CLIs** (`Antigravity agy` 20-model lineup incl. `xhigh`, `Claude Code`, `Codex`, `OpenCode` with pre-enable health gates), **Custom API** (OpenAI-compatible), and **Offline Local AI** (lazy pure-CLI `Ollama` strictly separated from online fallback). Each room switches **Module + Model** independently and runs concurrently. |
-| **1-Click Auto-Bootstrap & Single-Page Controls** | Launch with a single **"Auto-Configure & Launch"** button that scans installed local CLIs, wires the **9Router → ZenGate** free fallback chain with live terminal logs, and checks optional offline Ollama — managed cleanly in a single-page **Models & Context** panel. |
-| **Multi-Agent Group Pipelines & Task Mindmap** | Spin up pixel-avatar AI teammates in a group chat, track real-time execution states on the **Task Mindmap**, run independent steps in **DAG parallel waves** (`dependsOn`), pause or steer mid-flight, and resume cleanly without restarting from scratch. |
-| **Token Optimization & API Market-Value Usage** | Dedicated **Token Optimization** view in the primary rail with **model-aware rollover sweet spots** (auto-matching Claude / Codex / Gemini / local models), live savings gauge vs official clients, daily billable curves, and **Usage & Value** breakdown converting even free/local models into official API equivalent market value. |
-| **LAN Mobile Companion & AC Sleep Guard** | Opt-in **LAN Mobile Access** (default off) lets iPhone/mobile Safari join via **QR scan + 6-digit passcode** as a full-screen PWA on the same Wi-Fi or Tailscale — paired with **DarkWake-safe Mac Auto-Sleep** (`ac-only` / `always` / `off`) and adaptive **System / EN / 中文** language switching. |
-| **Token-Saving Memory & Zero-Waste Cross-Chat** | **60k/90k EOQ U-curve rollover** + byte-frozen system prefix (**87%–88.4% cross-turn KV-cache recovery**, **-86% uncached input**) + **`<5 ms` deterministic handoff batons** (20/20 bilingual hard-anchor recall) + **3-tier lazy tool schemas** (**-83.5% chat schema overhead**). A high-confidence topic guard prevents casual chat bloat while **on-demand cross-chat recall** and **`@partner` / `@group`** pull in neighboring progress instantly. |
-| **Per-Room Security, Scheduler & Sleep Guard** | Tightened fresh-install baseline (**Read-Only** by default) with a 3-tier permission switcher right next to the composer; SQLite-persistent **dual-mode scheduler** (0-token `notify` vs auto-`execute` + CC0 chimes); per-room top-right **Prevent Sleep** toggle (`caffeinate -i` on macOS / `SetThreadExecutionState` on Windows, with auto-reset); plus on-demand plugins like **iOS Simulator** (macOS only, zero idle process on tab close). |
-| **SOP Central Nervous System (Fast Memory × Slow SOP)** | Dedicated left-rail **SOP Central Nervous System** workspace natively embedding **[SOP.md](https://github.com/hooosberg/SOP.md)** (`sop-md`) with 3 progressive views: an interactive **Neural Loop** live explainer (combining live `hot-context` working memory, `trails.log` pain reflex, and SOP `Field Notes` distillation), **Memory & Rules**, and a container-adaptive **SOP Graph** backed by a `<10 ms` **zero-token periodic slow-consolidation** audit (auto-skipping silently when healthy, dispatching your bound partner only on orphans, broken refs, or bloated `Field Notes`). |
+| **Bring-Your-Own-AI 4-Category Per-Room Routing** | Plug in what you already own: **External CLIs** (`Claude Code`, `Codex`, `OpenCode`, `Antigravity agy` with 0-token dynamic model discovery), **Custom API** (any OpenAI-compatible endpoint), and **Offline Local AI** (lazy pure-CLI `Ollama`). Every chat room runs its own **Channel + Model** independently with zero silent cross-channel redirects. |
+| **SOP Central Nervous System (`SOP.md` Plain-Text Memory)** | Dedicated left-rail **SOP Central Nervous System** natively embedding **[SOP.md](https://github.com/hooosberg/SOP.md)** with 3 views: interactive **Neural Loop** (live `hot-context` working memory, `trails.log` pain reflex, and SOP `Field Notes`), **Memory & Rules**, and an adaptive **SOP Graph** backed by `<10 ms` zero-token periodic topology checks. |
+| **Multi-Agent Group Pipelines & Task Mindmap** | Spin up pixel-avatar AI teammates dynamically from a plain prompt (zero built-in vertical templates), track live states on the **Task Mindmap**, run independent steps in **DAG parallel waves** (`dependsOn`), pause or steer mid-flight, and resume cleanly without starting over. |
+| **88.4% KV Cache & Token Optimization (-48%–57% Tokens)** | **60k/90k EOQ U-curve rollover** + byte-frozen system prefix (**87%–88.4% cross-turn KV-cache hit**, **-86% uncached input**) + **`<5 ms` deterministic handoff batons** (20/20 bilingual recall) + **3-tier lazy tool schemas** (**-83.5%** chat overhead). Dedicated **Token Optimization** & **Usage & Value** views track live savings vs official clients and convert all runs into API equivalent value. |
+| **Pure 3-Tier Security, 215-Vector Firewall & Scheduler** | Fresh installs start **Read-Only**. Switch per room between **Read-Only / Ask / Full-Auto** beside the composer, propagate permission presets to `codex-cli` / `claude-cli` / `opencode-cli`, and guard both macOS and Windows with a **215/215 red-team command firewall** (core red lines stay locked even in Full-Auto). Includes a SQLite dual-mode scheduler (0-token `notify` vs `execute`), per-room **Prevent Sleep**, and on-demand plugins. |
+| **LAN Mobile Companion & AC Sleep Guard** | Opt-in **LAN Mobile Access** (default off) pairs iPhone/mobile Safari via **QR scan + 6-digit code** as a full-screen PWA over local Wi-Fi, Tailscale, or custom tunnel, paired with DarkWake-safe Mac AC auto-sleep and automatic **System / EN / 中文** switching. |
+| **10-Second Tryout & 1-Click Auto-Setup (Optional Free Pool)** | Click **Auto-Configure & Launch** to scan installed local CLIs or install built-in **testing-only** free gateways (**ZenGate** / **9Router**) with live logs so anyone can try Tedcub right away without an API key (for daily production work, use your own CLI, API, or offline Ollama). |
 
 <details>
 <summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.47)</strong></summary>
@@ -177,19 +183,19 @@
 
 ## 10-Second Quick Start (macOS & Windows)
 
-1. **Prerequisite**: **Node.js 22+** (macOS: Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`; Windows: official installer / `winget` / `nvm-windows` / `volta`, plus built-in **Microsoft Edge WebView2 Runtime** on Windows 10/11). Works immediately with built-in free model aggregators — or bring any AI CLI/API you already have (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, OpenAI-compatible API, or offline `Ollama CLI`).
-2. **Install / Launch**:
+1. **Prerequisite**: **Node.js 22+** (macOS: Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`; Windows: official installer / `winget` / `nvm-windows` / `volta`, plus built-in **Microsoft Edge WebView2 Runtime** on Windows 10/11). Plug in any AI CLI/API you already own (`Claude Code`, `Codex`, `OpenCode`, `Antigravity`, OpenAI-compatible API, or offline `Ollama CLI`), or try right away with built-in testing-only free gateways.
+2. **Download & Launch (1:1 macOS & Windows Parity)**:
    - **macOS (Apple Silicon & Intel)**:
      ```bash
      brew install --cask hooosberg/tap/tedcub
      ```
-     Or download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg), open the silver **Tedcub** installer disk, and drag **Tedcub** into **Applications**.
-   - **Windows 10/11 (x64)**: Download [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip), extract it, and double-click **`Tedcub.exe`** (or clone this repo and run `npm install && npm run desktop:windows` to compile from source via built-in .NET `csc.exe` & WebView2 — zero Electron bloat). See [shells/windows/README.md](./shells/windows/README.md) for details.
-3. **1-Click Auto-Bootstrap**: Launch Tedcub (one-click **EN / 中文** switching) and click **Auto-Configure & Launch**. Tedcub automatically:
-   - Detects signed-in local CLIs (`agy` / `claude` / `codex` / `opencode`) with **zero extra API keys**,
-   - Wires the 2-tier free online aggregator fallback (**9Router → ZenGate**) so you can start chatting free right away,
-   - Optionally detects local **Ollama CLI** for pure offline/air-gapped rooms without polluting online fallback.
-4. **Per-Room Switching & Maintenance**: Switch **Module + Model** and **Read-Only / Ask / Auto** permission tier directly beside the chat composer anytime, or open single-page **Settings → Models & Context** to toggle modules, add custom APIs, or copy one-click AI maintenance prompts.
+     Or download [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg) (Apple notarized), open the silver installer disk, and drag **Tedcub** into **Applications**.
+   - **Windows 10/11 (x64)**: Download [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip), extract it, and double-click **`Tedcub.exe`** (lightweight native WebView2 shell, zero Electron bloat; or build from source via `npm install && npm run desktop:windows`). See [shells/windows/README.md](./shells/windows/README.md).
+3. **1-Click Auto-Setup**: Launch Tedcub (switch **EN / 中文** anytime) and click **Auto-Configure & Launch**. Tedcub automatically:
+   - Detects your signed-in local CLIs (`claude` / `codex` / `opencode` / `agy`) with **zero extra API keys**,
+   - Detects optional local **Ollama CLI** for pure offline rooms,
+   - Optionally sets up built-in testing-only free gateways (**ZenGate** / **9Router**) so you can test-drive immediately even without a paid subscription.
+4. **Per-Room Control**: Switch **Channel + Model** and **Read-Only / Ask / Full-Auto** beside the chat composer anytime, or open **Settings → Models & Channels** to add custom APIs or connect external MCP tools.
 
 ---
 
@@ -335,6 +341,17 @@ npm run build:windows:app
 npm run desktop:windows
 npm run package:windows:zip
 ```
+
+---
+
+## Community & Open Ecosystem
+
+Tedcub keeps its core minimal and puts community workflows outside the app. Join **[GitHub Discussions](https://github.com/hooosberg/tedcub/discussions)** to share setups, ask questions, or shape core primitives:
+
+- **📣 [Announcements](https://github.com/hooosberg/tedcub/discussions/categories/announcements)** — Release notes, roadmap milestones, and official updates.
+- **🙌 [Show & Tell (SOP Workflows)](https://github.com/hooosberg/tedcub/discussions/categories/show-tell-sop-workflows)** — Share your plain-text `SOP.md` recipes, multi-partner setups, and real daily workflows.
+- **🔌 [Plugins & Adapters](https://github.com/hooosberg/tedcub/discussions/categories/plugins-adapters)** — MCP servers, CLI/model adapters, external extensions, and core primitive proposals.
+- **🙏 [Q&A](https://github.com/hooosberg/tedcub/discussions/categories/q-a)** — macOS & Windows install help, CLI permission configs, and troubleshooting.
 
 ---
 

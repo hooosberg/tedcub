@@ -1,11 +1,13 @@
 <div align="center">
   <img src="./docs/assets/tedcub-icon.png" alt="Tedcub 图标" width="112" height="112" />
   <h1>Tedcub</h1>
-  <p><strong>内置免费模型聚合框架 + 自带 AI 的本地优先 SOP 桌面聊天 OS — <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 开源协议的旗舰参考实例</strong></p>
+  <p><strong>SOP over model：面向 macOS &amp; Windows 的本地优先多搭档桌面工作台</strong></p>
+  <p>把你已有的 Claude Code、Codex、OpenCode、Antigravity、Ollama 或任意 API 装进像微信一样直觉的本地聊天台。规则与长期记忆以纯文本 <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 留在自己硬盘，跨轮 88.4% KV 缓存命中让长任务省下 48%–57% Token；还没买订阅也能用内置测试级免费模型 10 秒试玩。</p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="最新版本" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-%E4%B8%8B%E8%BD%BD%20ZIP-2563eb?logo=windows&logoColor=white" alt="下载 Windows x64 便携包" /></a>
+    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/%E7%A4%BE%E5%8C%BA%E8%AE%A8%E8%AE%BA-Discussions-7c3aed?logo=github&logoColor=white" alt="GitHub Discussions 社区" /></a>
     <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/底层协议-SOP.md%20v0.3-10b981" alt="底层协议 SOP.md" /></a>
     <a href="./paper/SOP_Tedcub_Technical_Report_CN.md"><img src="https://img.shields.io/badge/联合技术报告-v3.1%20(EN%20%7C%20%E4%B8%AD%E6%96%87)-0f766e" alt="联合技术报告 v3.1" /></a>
     <a href="https://doi.org/10.5281/zenodo.25184179"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25184179.svg" alt="Zenodo 报告 DOI" /></a>
@@ -15,13 +17,14 @@
   <p>
     <a href="./README.md">English</a> ·
     <strong>简体中文</strong> ·
-    <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">联合技术报告 (v3.1)</a>（<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">网页学术版</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">English</a>） ·
+    <a href="https://github.com/hooosberg/tedcub/discussions">社区讨论 (Discussions)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
     <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
-    <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议仓</a> ·
-    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B 专属本地模型</a> ·
-    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot 具身机器人仓</a> ·
-    <a href="./THIRD_PARTY_NOTICES.md">第三方开源鸣谢</a>
+    <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">联合技术报告 (v3.1)</a>（<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">网页学术版</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">English</a>） ·
+    <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议</a> ·
+    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B</a> ·
+    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a> ·
+    <a href="./THIRD_PARTY_NOTICES.md">第三方鸣谢</a>
   </p>
 </div>
 
@@ -33,8 +36,12 @@
   </picture>
 </p>
 
-> **为什么是 [SOP.md](https://github.com/hooosberg/SOP.md) 的参考实例？**
-> **[SOP.md](https://github.com/hooosberg/SOP.md)** 定义了面向多步 AI Agent 协作的纯文本工作流契约、时间衰减痕量避坑路由（`trails.log`）与跨会话断点状态（`run.yaml`）；**Tedcub** 则是将这套协议直接落地为**人人开箱可用的桌面聊天工作台**——内置免费模型聚合保底框架、多智能体像素群聊、分段长记忆与按房权限闸门，打开就像微信一样顺手。
+> **`SOP over model`（极简内核 × 开放外部生态）**
+> 模型、订阅和命令行工具每年都在换代，但沉淀在你自己硬盘里的纯文本规则、工作流与避坑经验（[SOP.md](https://github.com/hooosberg/SOP.md) + 本地 SQLite）永远归你自己，可在 Claude Code、Codex、OpenCode、Antigravity、独立 API 与离线 Ollama 之间自由迁移。
+>
+> **为什么死守极简内核？** Tedcub 把复杂的终端、MCP、长期记忆与安全沙盒藏在熟悉的聊天壳层后面，**macOS 与 Windows 双端平权**，软件本体绝不硬塞垂直行业模板。各行各业的 SOP 配方、搭档班底与外部适配统一沉淀在 **[GitHub Discussions 社区](https://github.com/hooosberg/tedcub/discussions)**。
+>
+> **暂时没有付费 AI 订阅？** 内置仅供测试与试玩的免费模型网关（**ZenGate** / **9Router**），下载后 10 秒就能先跑起来体验，正式干活随时接回你自己的 CLI、API 或离线 Ollama。
 
 ---
 
@@ -42,15 +49,13 @@
 
 | 功能模块 | Tedcub 的核心能力与痛点解决 |
 | :--- | :--- |
-| **内置免费模型聚合器 & 刚性保底链** | **没有付费订阅也能直接开聊**。内置 **9Router → ZenGate** 双路零成本在线免费聚合保底链（按实盘推理质量优选免费模型），支持在线故障自动接力代答、受管服务自动清理，以及**全局至少保留 1 个可用 AI** 的刚性防死锁保护。 |
-| **四象限模块化按房自由路由** | 清晰划分 **免费保底模型（`9Router` / `ZenGate`）**、**本机外接 CLI（`Antigravity agy` 20 模型含 `xhigh` / `Claude Code` / `Codex` / `OpenCode`，开启前自动体检）**、**独立模型 API** 与 **离线本地模型（纯 CLI 懒启停 `Ollama`，专供断网场景且不混入在线保底）**。每个聊天窗独立热切「模块 + 模型」，多房并发互不串流。 |
-| **10 秒单按钮自驱动引导 + 单页管控** | 欢迎页点击 **「一键自动配置并启动」** 即可自动扫描本机 CLI、配通 **9Router → ZenGate** 免费保底链并输出实时终端进度；所有模型开关、体检与复制运维提示词收敛于极简单页 **「模型与上下文」**。 |
-| **多角色像素群聊 + 任务脑图 + DAG 并发** | 对话中随时拉起像素头像 AI 搭档群聊分工，右侧任务脑图实时呈现待命 / 运行 / 完成状态；支持无依赖步骤 **DAG 并发波次执行**、中途暂停、插话纠偏与断点续传，绝不推倒重来。 |
-| **Token 优化与 API 等价市值用量账单** | 左侧主导航轨直达独立全屏 **Token 优化** 工作台：支持**按当前模型自动匹配最佳分段甜点区**、与官方客户端实时省流对比仪表盘与每日曲线，并将包括免费模型 / 本地 Ollama 在内的全部消耗统一折算为**官方 API 等价市值**与模型/通道明细。 |
-| **局域网手机端（PWA）与防休眠协同** | 默认关闭、按需一键开启的**手机端局域网访问**：支持同 Wi-Fi / Tailscale 下 **iPhone 相机扫码 + 6 位访问码**直连并添加到主屏幕全屏运行，联动 **DarkWake 免疫的 Mac 插电防休眠策略**（`ac-only` / `always` / `off`）及**跟随系统自适应中英双语**。 |
-| **省流长记忆引擎 & 零浪费跨聊引用** | **60k/90k EOQ U 型切段** + 字节冻结 System 前缀（段内跨轮 KV 缓存恢复 **87%–88.4%**、未缓存输入直降 **86%**）+ **`<5ms` 确定性交接棒**（中英长短段硬锚点 20/20 留存）+ **三档工具按需加载**（聊天态 Schema **-83.5%**）。高置信度话题守卫防止闲聊乱塞上下文，需要时支持 AI **按需查近聊目录**或由你 **`@搭档` / `@群聊`** 秒级带入进度摘要。 |
-| **按房安全授权 · 双模定时 · 单房防休眠** | 首次安装默认收紧为安全**「只读观察」**，聊天框旁直连三档权限胶囊与独立目录授权；内置 SQLite 持久化**双模定时插件**（0 Token 消耗通知 vs 自动唤醒执行 + 禅意提示音）；对话右上角支持**单房防休眠开关**（macOS `caffeinate -i` / Windows `SetThreadExecutionState`，任务结束自动复位）；外接插件（如 macOS 专属 **iOS 模拟器**）按需安装、关闭标签停服归零。 |
-| **SOP 中枢神经系统（快记忆 × 慢 SOP 闭环）** | 左侧主导航轨直达独立全屏 **SOP 中枢神经系统**，原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`）并提供三段渐进视图：**「神经回路」**实时互动科普（同屏呈现 `hot-context` 工作记忆、`trails.log` 痛觉护栏与 SOP `Field Notes` 沉淀热度）、**「记忆与规则」**与容器自适应 **「SOP 图谱」**；内置类自动保存的 `<10ms` **零 Token 周期慢整理预检**（全绿静默跳过、仅发现孤岛/断链/超限教训时提醒或派给绑定搭档）。 |
+| **自带 AI 四象限按房独立路由** | 直接接管你已有的 AI：**本机外接 CLI**（`Claude Code` / `Codex` / `OpenCode` / `Antigravity agy`，支持 0 Token 动态拉取最新模型列表）、**独立模型 API**（OpenAI 兼容接口）与 **离线本地模型**（纯 CLI 懒启停 `Ollama`）。每个聊天窗独立切换「渠道 + 模型」，多房并发互不串流，故障直报零静默乱跳。 |
+| **SOP 中枢神经系统（`SOP.md` 纯文本长期记忆）** | 左侧主导航轨直达独立全屏 **SOP 中枢神经系统**，原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），提供 **「神经回路」** 实时互动视图（同屏展示 `hot-context` 工作记忆、`trails.log` 避坑痕量与 SOP `Field Notes` 沉淀）、**「记忆与规则」** 与容器自适应 **「SOP 图谱」**，并配 `<10ms` 零 Token 周期慢整理预检。 |
+| **多角色像素群聊 + 任务脑图 + DAG 并发** | 直接说清目标，动态捏出像素头像 AI 搭档群聊分工（零内置垂直行业模板），右侧任务脑图实时呈现待命 / 运行 / 完成状态；无依赖步骤自动 **DAG 并发波次**推进，支持中途暂停、插话纠偏与断点续传。 |
+| **88.4% KV 缓存与省流长记忆引擎（省 48%–57% Token）** | **60k/90k EOQ U 型切段** + 字节冻结 System 前缀（跨轮 KV 缓存命中 **87%–88.4%**、未缓存输入直降 **86%**）+ **`<5ms` 确定性交接棒**（中英硬锚点 20/20 留存）+ **三档工具按需加载**（聊天态 Schema **-83.5%**）。独立 **Token 优化** 与 **用量账单** 视图实时对比官方客户端省流，并折算官方 API 等价市值。 |
+| **纯净三档安全模型 · 双端 215 项命令防火墙 · 定时与防休眠** | 首次安装默认安全**「只读观察」**，聊天框旁一键切换**只读 / 审批 / 全自动**三档权限，并向 `codex-cli` / `claude-cli` / `opencode-cli` 双透传权限；macOS 与 Windows 双端内置 **215/215 安全红队命令防火墙**（全自动下四道核心安全红线依然锁死）。自带 SQLite 双模定时（0 Token 通知 vs 自动执行）、单房防休眠与按需启停插件。 |
+| **局域网手机端（PWA）与防休眠协同** | 默认关闭、按需一键开启的**手机端局域网访问**：支持同 Wi-Fi / Tailscale / 自定义远程地址下 **iPhone 扫码 + 6 位访问码** 全屏 PWA 运行，联动 DarkWake 免疫的 Mac 插电防休眠策略及跟随系统自适应中英双语。 |
+| **10 秒一键引导与测试级免费试玩通道（可选）** | 欢迎页点击 **「一键自动配置并启动」** 即可自动扫描本机 CLI，或按需一键装通内置**仅供测试与调试**的免费网关（**ZenGate** / **9Router**），没有付费 Key 也能 10 秒跑通体验（日常主力干活推荐使用自己的 CLI、API 或离线 Ollama）。 |
 
 <details>
 <summary><strong>近期重要版本演进（v0.1.1 – v0.1.47）</strong></summary>
@@ -178,19 +183,19 @@
 
 ## 10 秒快速上手（macOS & Windows）
 
-1. **前置条件**：电脑已安装 **Node.js 22+**（macOS 自动兼容 Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`；Windows 支持官方安装包 / `winget` / `nvm-windows` / `volta`，并复用系统内置 **Microsoft Edge WebView2 Runtime**）。**即使暂时没有购买任何付费 AI 会员也能直接使用**；如果已有 `Antigravity`、`Claude Code`、`Codex`、`OpenCode`、独立 API 或离线 `Ollama CLI`，同样可一键接管。
-2. **安装打开**：
+1. **前置条件**：电脑已安装 **Node.js 22+**（macOS 自动兼容 Homebrew / `nvm` / `volta` / `fnm` / `mise` / `asdf`；Windows 支持官方安装包 / `winget` / `nvm-windows` / `volta`，并复用系统内置 **Microsoft Edge WebView2 Runtime**）。直接接管你已有的 `Claude Code`、`Codex`、`OpenCode`、`Antigravity`、独立 API 或离线 `Ollama CLI`；暂时没有付费会员也能先用内置测试级免费网关试玩。
+2. **安装打开（macOS & Windows 双端平权）**：
    - **macOS（Apple 芯片 & Intel）**：
      ```bash
      brew install --cask hooosberg/tap/tedcub
      ```
-     或直接下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg)，打开银色 **Tedcub** 安装盘，将 **Tedcub** 拖入 **Applications** 并启动（右上角可一键切换 **EN / 中文**）。
-   - **Windows 10/11（64 位）**：下载 [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip) 解压后直接双击 **`Tedcub.exe`** 运行；或克隆仓库执行 `npm install && npm run desktop:windows`，使用系统自带 .NET `csc.exe` 与 WebView2 原地编译启动（零 Electron 膨胀）。详见 [shells/windows/README.md](./shells/windows/README.md)。
-3. **一键自动配置并启动**：点击欢迎页的 **「一键自动配置并启动」**，Tedcub 会实时输出终端进度并自动完成：
-   - 扫描本机已登录的外接 CLI（`agy` / `claude` / `codex` / `opencode`）免密钥直连；
-   - 串联内置 **9Router → ZenGate** 双路免费在线聚合保底链，保证零花费也能稳定开聊；
-   - 零功耗顺带探测本机是否已备好离线 **Ollama CLI**（断网专用，不混入在线保底）。
-4. **按房热切与日常调节**：在聊天框左下角即可按当前房间独立切换 **模块 + 模型** 与 **只读 / 询问 / 全自动** 三档权限；打开极简单页 **「设置 → 模型与上下文」** 即可开关通道、一键体检或复制运维提示词。
+     或直接下载 [**`Tedcub-macOS.dmg`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg)（苹果签名公证免拦截），打开银色安装盘，把 **Tedcub** 拖进 **Applications** 启动。
+   - **Windows 10/11（64 位）**：下载 [**`Tedcub-Windows-x64.zip`**](https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip) 解压后双击 **`Tedcub.exe`** 直接运行（原生 WebView2 轻量壳，零 Electron 膨胀；也支持克隆源码跑 `npm install && npm run desktop:windows` 原地编译）。详见 [shells/windows/README.md](./shells/windows/README.md)。
+3. **一键自动配置并启动**：打开后可随时切换 **EN / 中文**，点欢迎页 **「一键自动配置并启动」** 即可自动完成：
+   - 扫描本机已登录的外接 CLI（`claude` / `codex` / `opencode` / `agy`），免填额外 API Key；
+   - 顺带探测本机离线 **Ollama CLI**（断网专用）；
+   - 如需先零成本试玩，可按需一键安装内置测试级免费网关（**ZenGate** / **9Router**）。
+4. **按房热切与权限控制**：聊天框左下角随时按当前房间切换 **渠道 + 模型** 和 **只读 / 审批 / 全自动** 三档权限；打开 **「设置 → 模型与通道」** 即可增配独立 API 或接入外部 MCP。
 
 ---
 
@@ -336,6 +341,17 @@ npm run build:windows:app
 npm run desktop:windows
 npm run package:windows:zip
 ```
+
+---
+
+## 社区与外部生态（GitHub Discussions）
+
+Tedcub 软件本体死守极简内核、绝不硬塞行业模板；所有真实玩法、纯文本 SOP 配方与外部扩展统一沉淀在 **[GitHub Discussions](https://github.com/hooosberg/tedcub/discussions)**：
+
+- **📣 [Announcements](https://github.com/hooosberg/tedcub/discussions/categories/announcements)** — 版本发布、路线里程碑与官方动态
+- **🙌 [Show & Tell (SOP Workflows)](https://github.com/hooosberg/tedcub/discussions/categories/show-tell-sop-workflows)** — 晒你的纯文本 `SOP.md` 配方、多搭档班底与真实日常工作流
+- **🔌 [Plugins & Adapters](https://github.com/hooosberg/tedcub/discussions/categories/plugins-adapters)** — MCP 工具、CLI/模型适配、外部扩展与内核原语建议
+- **🙏 [Q&A](https://github.com/hooosberg/tedcub/discussions/categories/q-a)** — macOS / Windows 安装排障、CLI 权限配置与使用问答
 
 ---
 
