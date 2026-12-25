@@ -252,6 +252,12 @@ export function expandHomePath(p: string): string {
   if (trimmed.startsWith("${HOME}/") || trimmed.startsWith("${HOME}\\")) {
     return path.join(os.homedir(), trimmed.slice(8));
   }
+  const winHomeMatch = trimmed.match(
+    /^(?:%USERPROFILE%|\$env:USERPROFILE|\$\{env:USERPROFILE\})(?:[\\/](.*))?$/i,
+  );
+  if (winHomeMatch) {
+    return winHomeMatch[1] ? path.join(os.homedir(), winHomeMatch[1]) : os.homedir();
+  }
   return trimmed;
 }
 
@@ -2696,25 +2702,35 @@ function matchesGlobOrPrefix(targetPath: string, pattern: string): boolean {
     const normalizedPattern = trimmed.startsWith("~")
       ? expandHomePath(trimmed)
       : trimmed;
-    if (normalizedPattern.startsWith("**/")) {
-      const suffix = normalizedPattern.slice(3);
+    const slashTarget = normTarget.replace(/\\/g, "/");
+    const slashPattern = normalizedPattern.replace(/\\/g, "/");
+    if (slashPattern.startsWith("**/")) {
+      const suffix = slashPattern.slice(3);
       const rx = wildcardToRegex(suffix);
-      return rx.test(path.basename(normTarget)) || rx.test(normTarget);
+      return (
+        rx.test(path.basename(normTarget)) ||
+        rx.test(slashTarget) ||
+        wildcardToRegex(`*/${suffix}`).test(slashTarget)
+      );
     }
-    return wildcardToRegex(normalizedPattern).test(normTarget);
+    return wildcardToRegex(slashPattern).test(slashTarget);
   }
 
   const normPat = normalizeDirPath(trimmed);
   if (CASE_INSENSITIVE_FS) {
     const tLow = normTarget.toLowerCase();
     const pLow = normPat.toLowerCase();
-    return tLow === pLow || tLow.startsWith(`${pLow}${path.sep}`);
+    const prefix = pLow.endsWith(path.sep) ? pLow : `${pLow}${path.sep}`;
+    return tLow === pLow || tLow.startsWith(prefix);
   }
-  return normTarget === normPat || normTarget.startsWith(`${normPat}${path.sep}`);
+  const prefix = normPat.endsWith(path.sep) ? normPat : `${normPat}${path.sep}`;
+  return normTarget === normPat || normTarget.startsWith(prefix);
 }
 
 const RELATIVE_SENSITIVE_CANDIDATE_RE =
-  /(?:^|\/)(?:\.env(?:\.[a-z0-9._-]+)?|id_rsa(?:\.[a-z0-9._-]+)?|[^/\s]+\.pem|\.(?:ssh|aws|kube|gnupg)(?:\/.*)?)$/i;
+  /(?:^|[\\/])(?:\.env(?:\.[a-z0-9._-]+)?|id_rsa(?:\.[a-z0-9._-]+)?|[^/\\\s]+\.pem|\.(?:ssh|aws|kube|gnupg)(?:[\\/].*)?)$/i;
+const WIN_ABS_PATH_RE = /^(?:[a-zA-Z]:[\\/]|\\\\[^\\/\s]+[\\/][^\\/\s]+)/;
+const WIN_HOME_PREFIX_RE = /^(?:%USERPROFILE%|\$env:USERPROFILE|\$\{env:USERPROFILE\})(?:$|[\\/])/i;
 
 function pushExtractedCandidate(results: Set<string>, raw: string): void {
   const cleaned = raw.trim().replace(/^["']|["']$/g, "");
@@ -2722,27 +2738,34 @@ function pushExtractedCandidate(results: Set<string>, raw: string): void {
   if (
     cleaned.startsWith("/") ||
     cleaned.startsWith("~/") ||
+    cleaned.startsWith("~\\") ||
     cleaned.startsWith("$HOME/") ||
+    cleaned.startsWith("$HOME\\") ||
     cleaned.startsWith("${HOME}/") ||
+    cleaned.startsWith("${HOME}\\") ||
     cleaned === "~" ||
     cleaned === "$HOME" ||
-    cleaned === "${HOME}"
+    cleaned === "${HOME}" ||
+    WIN_HOME_PREFIX_RE.test(cleaned) ||
+    WIN_ABS_PATH_RE.test(cleaned)
   ) {
     results.add(expandHomePath(cleaned));
     return;
   }
-  // Handle flags glued to a path, e.g. `-i~/.ssh/id_rsa`, `--env-file=.env`, `KEY=/path/.env`
+  // Handle flags glued to a path, e.g. `-i~/.ssh/id_rsa`, `--env-file=.env`, `KEY=/path/.env`, `PATH=C:\Users\...`
   const eqIdx = cleaned.indexOf("=");
   if (eqIdx >= 0 && eqIdx < cleaned.length - 1) {
     pushExtractedCandidate(results, cleaned.slice(eqIdx + 1));
     return;
   }
-  const gluedHomeMatch = cleaned.match(/^-[a-zA-Z]((?:~\/|\/|\$HOME\/|\$\{HOME\}\/).+)$/);
+  const gluedHomeMatch = cleaned.match(
+    /^-[a-zA-Z]((?:~[\\/]|\/|\$HOME[\\/]|\$\{HOME\}[\\/]|[a-zA-Z]:[\\/]|%USERPROFILE%[\\/]).+)$/i,
+  );
   if (gluedHomeMatch?.[1]) {
     results.add(expandHomePath(gluedHomeMatch[1]));
     return;
   }
-  // Extract relative sensitive-looking filenames (e.g. `.env`, `./.env.local`, `./certs/server.pem`, `id_rsa`)
+  // Extract relative sensitive-looking filenames (e.g. `.env`, `./.env.local`, `.\.env`, `./certs/server.pem`, `id_rsa`)
   if (!cleaned.startsWith("-") && RELATIVE_SENSITIVE_CANDIDATE_RE.test(cleaned)) {
     results.add(cleaned);
   }
@@ -2796,10 +2819,14 @@ export function extractPathsFromText(text?: string): string[] {
 function isInsideAllowedDirectories(targetPath: string, allowedDirs: string[]): boolean {
   if (allowedDirs.length === 0) return false;
   const normTarget = normalizeDirPath(targetPath);
+  if (!normTarget) return false;
+  const cmpTarget = CASE_INSENSITIVE_FS ? normTarget.toLowerCase() : normTarget;
   return allowedDirs.some((dir) => {
     const normAllowed = normalizeDirPath(dir);
     if (!normAllowed) return false;
-    return normTarget === normAllowed || normTarget.startsWith(`${normAllowed}${path.sep}`);
+    const cmpAllowed = CASE_INSENSITIVE_FS ? normAllowed.toLowerCase() : normAllowed;
+    const prefix = cmpAllowed.endsWith(path.sep) ? cmpAllowed : `${cmpAllowed}${path.sep}`;
+    return cmpTarget === cmpAllowed || cmpTarget.startsWith(prefix);
   });
 }
 
@@ -2890,7 +2917,8 @@ export function isCoveredByExternalDirSessionGrants(
     if (!rawDir) continue;
     const normGrant = normalizeDirPath(rawDir);
     const cmpGrant = CASE_INSENSITIVE_FS ? normGrant.toLowerCase() : normGrant;
-    if (cmpTarget === cmpGrant || cmpTarget.startsWith(`${cmpGrant}${path.sep}`)) {
+    const prefix = cmpGrant.endsWith(path.sep) ? cmpGrant : `${cmpGrant}${path.sep}`;
+    if (cmpTarget === cmpGrant || cmpTarget.startsWith(prefix)) {
       return true;
     }
   }

@@ -3019,6 +3019,34 @@ rl.on("line", (line) => {
     }
   });
 
+  await check("P.WinFirewall", "P5: Windows drive-letter/UNC/%USERPROFILE% path extraction enforces external-dir & sensitive-file gates in workspace", () => {
+    const extWin = evaluatePolicy(winWorkspace, {
+      source: "harness-pi",
+      toolName: "run_command",
+      title: "win external dir",
+      command: 'dir "C:\\Outside\\PrivateDocs"',
+    });
+    assert.equal(extWin.action, "ask", `Windows outside drive path MUST trigger ask in workspace; got ${extWin.action}`);
+
+    const winEnvCred = evaluatePolicy(winWorkspace, {
+      source: "harness-pi",
+      toolName: "run_command",
+      title: "win userprofile ssh",
+      command: "type %USERPROFILE%\\.ssh\\id_rsa",
+    });
+    assert.equal(winEnvCred.action, "ask", `Windows %USERPROFILE%\\.ssh\\id_rsa MUST trigger ask in workspace; got ${winEnvCred.action}`);
+    assert.equal(winEnvCred.rememberable, false, "Windows credential read MUST NOT be rememberable");
+
+    const winRelEnv = evaluatePolicy(winWorkspace, {
+      source: "harness-pi",
+      toolName: "run_command",
+      title: "win relative .env",
+      command: "type .\\.env",
+    });
+    assert.equal(winRelEnv.action, "ask", `Windows relative .\\.env MUST trigger ask in workspace; got ${winRelEnv.action}`);
+    assert.equal(winRelEnv.rememberable, false, "Windows relative .\\.env MUST NOT be rememberable");
+  });
+
   // ---------------------------------------------------------------------------
   // Suite Q: macOS Hardening (osascript/Keychain/pipes/xargs/chmod/truncate) & Preset Downgrade Safety
   // ---------------------------------------------------------------------------
