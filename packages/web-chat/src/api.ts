@@ -303,6 +303,7 @@ export type LlmProviderMode =
   | "claude-cli"
   | "codex-cli"
   | "opencode-cli"
+  | "gemini-robotics"
   | "ninerouter"
   | "zengate"
   | "ollama"
@@ -537,6 +538,10 @@ export interface HealthInfo {
     version: string;
     build: string;
     displayVersion: string;
+    coreVersion?: string;
+    extensionVersion?: string;
+    avatarUrl?: string;
+    repoUrl?: string;
   };
   runtime?: {
     pid?: number;
@@ -550,7 +555,7 @@ export interface HealthInfo {
   tokenOptimization?: ActiveTokenOptimizationState;
   llm: {
     mode: LlmProviderMode;
-    apiProtocol: "anthropic-messages" | "openai-completions";
+    apiProtocol: "anthropic-messages" | "openai-completions" | "gemini-native";
     baseUrl: string;
     model: string;
     hasApiKey: boolean;

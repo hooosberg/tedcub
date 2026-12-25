@@ -22,8 +22,8 @@ import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bri
 import { triggerDevReload } from "../utils/dev-reload";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.48";
-const APP_FALLBACK_BUILD = "056";
+const APP_FALLBACK_VERSION = "0.1.49";
+const APP_FALLBACK_BUILD = "057";
 
 const CONTRIBUTORS = [
   "xin",
@@ -269,10 +269,13 @@ export function AboutSettingsPanel({
     }
   };
 
+  const brandName = health?.app?.name || "Tedcub";
+  const brandAvatarUrl = health?.app?.avatarUrl;
+  const brandRepoUrl = health?.app?.repoUrl || ABOUT_LINKS.github;
   const externalRows = [
     { label: t("about.link.website"), href: ABOUT_LINKS.website, icon: Globe },
     { label: t("about.link.discussions"), href: ABOUT_LINKS.discussions, icon: MessageSquare },
-    { label: t("about.link.github"), href: ABOUT_LINKS.github, icon: Code2 },
+    { label: t("about.link.github"), href: brandRepoUrl, icon: Code2 },
     { label: t("about.link.sopProtocol"), href: ABOUT_LINKS.sopProtocol, icon: Compass },
     { label: t("about.link.privacy"), href: ABOUT_LINKS.privacy, icon: Hand },
     { label: t("about.link.terms"), href: ABOUT_LINKS.terms, icon: FileText },
@@ -293,13 +296,13 @@ export function AboutSettingsPanel({
         <div className="flex flex-col items-center justify-between gap-4 text-center sm:flex-row sm:text-left">
           <div className="flex min-w-0 flex-col items-center gap-3.5 sm:flex-row sm:items-center">
             <div className="shrink-0 overflow-hidden rounded-xl shadow-sm ring-1 ring-slate-900/10">
-              <TedcubLogo className="h-12 w-12" title="Tedcub" />
+              <TedcubLogo className="h-12 w-12" title={brandName} src={brandAvatarUrl} />
             </div>
 
             <div className="min-w-0">
               <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
                 <h3 className="text-[17px] font-bold tracking-tight text-slate-900">
-                  Tedcub
+                  {brandName}
                 </h3>
                 <span className="rounded-full border border-slate-200/80 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-slate-600">
                   {versionText}

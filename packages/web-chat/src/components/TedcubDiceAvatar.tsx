@@ -3,6 +3,8 @@ import { TedcubLogo } from "./TedcubLogo";
 
 interface TedcubDiceAvatarProps {
   language?: string;
+  brandName?: string;
+  avatarUrl?: string;
 }
 
 type DiceValue = 1 | 2 | 3 | 4 | 5 | 6;
@@ -115,6 +117,8 @@ const NORMALIZE_AFTER_RETURN_MS = 520;
 
 export const TedcubDiceAvatar = React.memo(function TedcubDiceAvatar({
   language = "zh",
+  brandName = "Tedcub",
+  avatarUrl,
 }: TedcubDiceAvatarProps) {
   const [dieValue, setDieValue] = useState<DiceValue>(6);
   const [shaking, setShaking] = useState(false);
@@ -208,13 +212,14 @@ export const TedcubDiceAvatar = React.memo(function TedcubDiceAvatar({
     }, SHAKE_MS);
   }, [clearTimers, schedule, scheduleAutoReturn, shaking]);
 
+  const displayBrand = brandName || "Tedcub";
   const tooltip = showingDie
     ? language === "en"
-      ? `Tedcub rolled ${dieValue} · Click to roll again`
+      ? `${displayBrand} rolled ${dieValue} · Click to roll again`
       : `掷出了 ${dieValue} 点 · 点击再摇一次`
     : language === "en"
-      ? "Tedcub · Click to roll a die"
-      : "Tedcub · 点我摇个骰子";
+      ? `${displayBrand} · Click to roll a die`
+      : `${displayBrand} · 点我摇个骰子`;
 
   return (
     <button
@@ -238,7 +243,7 @@ export const TedcubDiceAvatar = React.memo(function TedcubDiceAvatar({
           style={{ transform: `rotateY(${rotationDeg}deg)` }}
         >
           <span className="tedcub-dice-face tedcub-dice-face--front">
-            <TedcubLogo className="h-9 w-9 rounded-[9px]" title="" />
+            <TedcubLogo className="h-9 w-9 rounded-[9px]" title="" src={avatarUrl} />
           </span>
           <span className="tedcub-dice-face tedcub-dice-face--back">
             <DiceFaceSvg value={dieValue} />

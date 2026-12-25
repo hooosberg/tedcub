@@ -51,7 +51,7 @@ const MODULE_GROUPS: Array<{
     key: "custom",
     titleZh: "独立 API 渠道",
     titleEn: "Custom API Channel",
-    ids: ["openai-compatible"],
+    ids: ["openai-compatible", "gemini-robotics"],
   },
   {
     key: "offline",

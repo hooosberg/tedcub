@@ -14,7 +14,7 @@ import { runExternalCliTurn } from "./external-cli.js";
 
 export interface SecurityReviewerLlmConfig {
   mode: ProviderPluginId;
-  apiProtocol: "openai-completions" | "anthropic-messages";
+  apiProtocol: "openai-completions" | "anthropic-messages" | "gemini-native";
   baseUrl: string;
   apiKey: string;
   model: string;

@@ -97,6 +97,7 @@ import type {
   PendingDispatchReport,
   PendingSupervisorHandoffNotice,
   Persona,
+  QueuedWorkspaceDispatch,
   RewindMode,
   RewindPreviewResult,
   RewindResult,
@@ -2123,6 +2124,13 @@ export class SopKernel {
       }
     }
 
+    if (room.pendingDispatches?.length || room.pendingDispatchReport) {
+      room.pendingDispatches = undefined;
+      room.pendingDispatchReport = undefined;
+      room.updatedAt = now;
+      this.storage.saveRoom(room);
+    }
+
     const deleted = this.storage.deleteRoom(roomId);
     if (deleted) {
       this.storage.deleteInflightTurn(roomId);
@@ -2208,6 +2216,8 @@ export class SopKernel {
     room.userInitiatedDirect = false;
     room.pinned = false;
     room.pinnedAt = undefined;
+    room.pendingDispatches = undefined;
+    room.pendingDispatchReport = undefined;
     room.lastMessagePreview = undefined;
     room.latestTopicSummary = room.personas[0]?.role || "";
     room.runState = {
@@ -2269,6 +2279,13 @@ export class SopKernel {
           this.storage.saveRoom(r);
         }
       }
+    }
+
+    if (directRoom.pendingDispatches?.length || directRoom.pendingDispatchReport) {
+      directRoom.pendingDispatches = undefined;
+      directRoom.pendingDispatchReport = undefined;
+      directRoom.updatedAt = now;
+      this.storage.saveRoom(directRoom);
     }
 
     this.storage.deleteRoom(directRoom.id);
@@ -2522,8 +2539,10 @@ export class SopKernel {
       authState?: RoomAuthState | null;
       supervisorRoomId?: string | null;
       supervisorAssignedAt?: string | null;
+      supervisorHandoffAt?: string | null;
       pendingDispatchReport?: PendingDispatchReport | null;
       pendingHandoffNotice?: PendingSupervisorHandoffNotice | null;
+      pendingDispatches?: QueuedWorkspaceDispatch[] | null;
     },
   ): VirtualRoom {
     const room = this.requireRoom(roomId);
@@ -2616,6 +2635,7 @@ export class SopKernel {
       if (patch.archived) {
         room.pinned = false;
         room.pinnedAt = undefined;
+        room.pendingDispatches = undefined;
         this.purgeScheduledTasksForRoom(roomId);
       }
     }
@@ -2635,6 +2655,12 @@ export class SopKernel {
           ? undefined
           : patch.supervisorAssignedAt.trim() || undefined;
     }
+    if (patch.supervisorHandoffAt !== undefined) {
+      room.supervisorHandoffAt =
+        patch.supervisorHandoffAt === null
+          ? undefined
+          : patch.supervisorHandoffAt.trim() || undefined;
+    }
     if (patch.pendingDispatchReport !== undefined) {
       room.pendingDispatchReport =
         patch.pendingDispatchReport === null
@@ -2646,6 +2672,12 @@ export class SopKernel {
         patch.pendingHandoffNotice === null
           ? undefined
           : structuredClone(patch.pendingHandoffNotice);
+    }
+    if (patch.pendingDispatches !== undefined) {
+      room.pendingDispatches =
+        patch.pendingDispatches === null || patch.pendingDispatches.length === 0
+          ? undefined
+          : structuredClone(patch.pendingDispatches);
     }
     room.updatedAt = now;
     this.storage.saveRoom(room);

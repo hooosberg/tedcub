@@ -34,22 +34,22 @@ const PRESET_CARDS: Array<{
     id: "readonly",
     titleEn: "Read-Only",
     titleZh: "只读观察",
-    descEn: "Read & analyze only; blocks edits, asks before commands.",
-    descZh: "允许读取与分析，禁止修改文件，终端与扩展工具需确认。",
+    descEn: "Read & analyze only; blocks edits, asks before commands, hard-blocks disk wipes.",
+    descZh: "允许读取与分析，禁止修改文件，执行命令与高危操作需确认，删盘硬拦截。",
   },
   {
     id: "workspace",
     titleEn: "Ask to Act",
     titleZh: "审批执行",
-    descEn: "Safe reads auto-allow; edits & commands ask for confirmation.",
-    descZh: "读取与安全查询放行，改文件、跑命令或跨目录时弹窗确认。",
+    descEn: "Routine edits/commands support session grants; non-temp deletions, credentials, high-risk commands & remote ops always prompt.",
+    descZh: "常规读写支持会话放行；删除业务文件、敏感凭据、高危命令与远程高危运维强制弹窗确认（含 AI 风险解读）。",
   },
   {
     id: "full-auto",
     titleEn: "Full Auto",
     titleZh: "全自动",
-    descEn: "Auto-runs safe actions; prompts on non-temp deletions, sensitive paths & high-risk commands.",
-    descZh: "日常读写与临时清理免弹窗自动执行；普通删除、敏感路径与高危命令弹窗二次确认，核心根目录删盘硬拦截。",
+    descEn: "True unattended zero-prompt execution; only physical disk formatting/raw writes & catastrophic OS/workspace root wipes are hard-blocked.",
+    descZh: "全程零弹窗无人值守（适合离开电脑长期自动运行）；仅物理删盘/格式化及毁灭系统/工作区根目录操作直接硬拦截。",
   },
 ];
 

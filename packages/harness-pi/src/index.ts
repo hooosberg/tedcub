@@ -13,6 +13,8 @@ export * from "./zengate.js";
 export * from "./ollama.js";
 export * from "./service-lifecycle.js";
 export * from "./ios-simulator-plugin.js";
+export * from "./studio-extension.js";
+export * from "./gemini-robotics.js";
 export * from "./core-capabilities.js";
 export * from "./auto-bootstrap.js";
 export * from "./platform/index.js";

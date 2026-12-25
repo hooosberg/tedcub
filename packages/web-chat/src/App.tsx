@@ -142,6 +142,8 @@ import {
   IOS_SIMULATOR_TAB_ID,
   IosSimulatorTab,
 } from "./plugins/ios-simulator";
+import { STUDIO_UI_EXTENSIONS } from "./extensions/registry";
+import type { StudioUiExtensionStatusSnapshot } from "./extensions/types";
 import {
   DEFAULT_FONT_SCALE,
   formatChatBodyFontPx,
@@ -596,6 +598,10 @@ export default function App() {
   const [schedulerFocusTaskId, setSchedulerFocusTaskId] = useState<string | null>(null);
   const [schedulerFocusTaskSeq, setSchedulerFocusTaskSeq] = useState(0);
   const [iosSimStatus, setIosSimStatus] = useState<IosSimulatorPluginStatus | null>(null);
+  const [studioExtStatuses, setStudioExtStatuses] = useState<
+    Record<string, StudioUiExtensionStatusSnapshot>
+  >({});
+  const studioExtAutoOpenedRef = useRef<Set<string>>(new Set());
 
   // Layout Management (Resizable middle & right widths + 3-column Right Pane expand)
   const initialLayoutRef = useRef<PersistedLayout | null>(null);
@@ -2038,7 +2044,9 @@ export default function App() {
       onPluginOpenPane: (ev) => {
         if (ev.pluginId === IOS_SIMULATOR_PLUGIN_ID) {
           latestUiActionsRef.current.handleOpenIosSimulator?.();
+          return;
         }
+        latestUiActionsRef.current.handleOpenStudioExtensionTab?.(ev.pluginId);
       },
       onRoomUpdated: (updatedRoom) => {
         latestUiActionsRef.current.applyExternalRoomUpdated(updatedRoom);
@@ -5750,6 +5758,77 @@ export default function App() {
     [uiPlugins.scheduler, rooms, selectedRoom, language],
   );
 
+  const handleOpenStudioExtensionTab = useCallback(
+    (pluginId: string) => {
+      for (const ext of STUDIO_UI_EXTENSIONS) {
+        if (!ext.rightPanePluginIds?.includes(pluginId)) continue;
+        const tab = ext.createRightPaneTab?.(pluginId, language);
+        if (!tab) continue;
+        setRightPaneTabs((prev) => {
+          const idx = prev.findIndex((t) => t.id === tab.id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = { ...copy[idx], title: tab.title, subtitle: tab.subtitle };
+            return copy;
+          }
+          return [...prev, tab];
+        });
+        setActiveRightTabId(tab.id);
+        setRightPaneRevealSeq((n) => n + 1);
+        setRightPaneOpen(true);
+        return true;
+      }
+      return false;
+    },
+    [language],
+  );
+
+  // Sync browser/shell document title with optional downstream studio brand manifest
+  useEffect(() => {
+    const brandName = health?.app?.name;
+    if (brandName && typeof document !== "undefined") {
+      document.title = brandName;
+    }
+  }, [health?.app?.name]);
+
+  // Poll opt-in downstream studio UI extensions (zero-cost no-op in mainline Tedcub)
+  useEffect(() => {
+    if (STUDIO_UI_EXTENSIONS.length === 0) return;
+    let cancelled = false;
+    const pollExtensions = async () => {
+      for (const ext of STUDIO_UI_EXTENSIONS) {
+        if (!ext.fetchStatus) continue;
+        try {
+          const snap = await ext.fetchStatus(language);
+          if (cancelled || !snap) continue;
+          setStudioExtStatuses((prev) => ({ ...prev, [ext.id]: snap }));
+          if (snap.enabled && snap.autoOpenTabs?.length && !studioExtAutoOpenedRef.current.has(ext.id)) {
+            studioExtAutoOpenedRef.current.add(ext.id);
+            setRightPaneTabs((prev) => {
+              const next = [...prev];
+              for (const tab of snap.autoOpenTabs || []) {
+                if (!next.some((t) => t.id === tab.id)) {
+                  next.push(tab);
+                }
+              }
+              return next;
+            });
+          }
+        } catch {
+          // ignore offline extension status errors
+        }
+      }
+    };
+    void pollExtensions();
+    const timer = window.setInterval(() => {
+      void pollExtensions();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [language]);
+
   const handleOpenIosSimulator = useCallback(() => {
     const tab = createIosSimulatorTab(language);
     setRightPaneTabs((prev) => {
@@ -6518,6 +6597,12 @@ export default function App() {
           : undefined,
       });
     }
+    for (const ext of STUDIO_UI_EXTENSIONS) {
+      const snap = studioExtStatuses[ext.id];
+      if (snap?.enabled && snap.quickPanels?.length) {
+        items.push(...snap.quickPanels);
+      }
+    }
     return items;
   }, [
     selectedRoom,
@@ -6528,6 +6613,7 @@ export default function App() {
     language,
     scheduleIndicator,
     iosSimStatus,
+    studioExtStatuses,
   ]);
 
   const handleToggleArtifactDrawer = useCallback(() => {
@@ -7104,6 +7190,7 @@ export default function App() {
     handleOpenSquadBoard,
     handleOpenScheduler,
     handleOpenIosSimulator,
+    handleOpenStudioExtensionTab,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
     applyExternalRoomUpdated,
@@ -7123,6 +7210,7 @@ export default function App() {
     handleOpenSquadBoard,
     handleOpenScheduler,
     handleOpenIosSimulator,
+    handleOpenStudioExtensionTab,
     handleToggleSchedulerFromRail,
     openSettingsWindow,
     applyExternalRoomUpdated,
@@ -7249,6 +7337,8 @@ export default function App() {
       cur.handleOpenScheduler();
     } else if (pluginId === IOS_SIMULATOR_PLUGIN_ID) {
       cur.handleOpenIosSimulator();
+    } else {
+      cur.handleOpenStudioExtensionTab(pluginId);
     }
   }, []);
 
@@ -7374,6 +7464,10 @@ export default function App() {
             schedulerEnabled={uiPlugins.scheduler}
             schedulerActive={isPreviewOpen && isSchedulerOpen}
             scheduleIndicator={scheduleIndicator}
+            extensionRailBadges={Object.assign(
+              {},
+              ...Object.values(studioExtStatuses).map((s) => s.railBadges || {}),
+            )}
             health={health}
             appUpdateState={appUpdateState}
             devReloading={devReloading}
@@ -7516,6 +7610,25 @@ export default function App() {
                 />
               </div>
             )}
+            {STUDIO_UI_EXTENSIONS.map((ext) => {
+              const ownsRail = (ext.railItems || []).some((item) => item.id === activeRail);
+              if (!ownsRail || !ext.renderRailStage) return null;
+              return (
+                <div
+                  key={`${ext.id}:${activeRail}`}
+                  className="absolute inset-0 z-30 flex flex-col overflow-hidden bg-white"
+                >
+                  {ext.renderRailStage({
+                    railId: activeRail,
+                    language,
+                    health,
+                    onToggleMobileSidebar: () => setMobileSidebarOpen(true),
+                    onOpenPluginTab: (pluginId) => handleOpenRightPluginTabStable(pluginId),
+                    onSwitchToChats: () => setActiveRail("chats"),
+                  })}
+                </div>
+              );
+            })}
             {/* Layer 1: Left Column (pure GPU translate3d, 0 internal reflow) */}
             {hasDesktopLeft && (
               <div
@@ -7924,6 +8037,23 @@ export default function App() {
                             onStatusChange={handleIosSimulatorStatusChange}
                           />
                         );
+                      }
+                      for (const ext of STUDIO_UI_EXTENSIONS) {
+                        if (tab.pluginId && ext.rightPanePluginIds?.includes(tab.pluginId) && ext.renderRightPaneTab) {
+                          return ext.renderRightPaneTab({
+                            tab,
+                            language,
+                            isVisible:
+                              isPreviewOpen &&
+                              activeRightTabId === tab.id &&
+                              !rightPaneBodyHibernated,
+                            health,
+                            onRefreshAll: async () => {
+                              await refreshAll();
+                            },
+                            onOpenPluginTab: (pluginId) => handleOpenRightPluginTabStable(pluginId),
+                          });
+                        }
                       }
                       return null;
                     }}

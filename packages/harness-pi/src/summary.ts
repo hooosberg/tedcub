@@ -11,6 +11,11 @@ import {
 } from "@chat-sop/sop-kernel";
 import { resolveFastAgyModel, runAgyCliTurn } from "./gemini-cli.js";
 import { runExternalCliTurn } from "./external-cli.js";
+import {
+  createGeminiRoboticsStreamFn,
+  normalizeGeminiBaseUrl,
+  resolveGeminiApiKey,
+} from "./gemini-robotics.js";
 import type { ProviderPluginId } from "@chat-sop/provider-plugins";
 
 export type SummaryScope = "room_only" | "group_with_members";
@@ -57,7 +62,7 @@ export interface GenerateSummaryOptions {
 
 export interface SummaryLlmContext {
   mode: ProviderPluginId;
-  apiProtocol: "anthropic-messages" | "openai-completions";
+  apiProtocol: "anthropic-messages" | "openai-completions" | "gemini-native";
   baseUrl: string;
   apiKey: string;
   model: string;
@@ -125,6 +130,20 @@ function loadChronologicalMessages(
 }
 
 function buildPiModelForSummary(config: SummaryLlmContext): Model<any> {
+  if (config.apiProtocol === "gemini-native" || config.mode === "gemini-robotics") {
+    return {
+      id: config.model || "gemini-robotics-er-2-preview",
+      name: config.model || "gemini-robotics-er-2-preview",
+      api: "openai-completions",
+      provider: "google",
+      baseUrl: normalizeGeminiBaseUrl(config.baseUrl),
+      reasoning: true,
+      input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 131072,
+      maxTokens: 2048,
+    };
+  }
   if (config.apiProtocol === "anthropic-messages") {
     return {
       id: config.model || "scaledown/toolcall:free",
@@ -507,13 +526,22 @@ async function runLlmSynthesis(
     return null;
   }
 
+  const isGeminiNative =
+    llmConfig.mode === "gemini-robotics" || llmConfig.apiProtocol === "gemini-native";
+  const resolvedApiKey = isGeminiNative
+    ? resolveGeminiApiKey(llmConfig.apiKey)
+    : llmConfig.apiKey;
+  const resolvedBaseUrl = isGeminiNative
+    ? normalizeGeminiBaseUrl(llmConfig.baseUrl)
+    : llmConfig.baseUrl;
   const useLive =
-    (llmConfig.mode === "ninerouter" ||
+    (llmConfig.mode === "gemini-robotics" ||
+      llmConfig.mode === "ninerouter" ||
       llmConfig.mode === "zengate" ||
       llmConfig.mode === "ollama" ||
       llmConfig.mode === "openai-compatible") &&
-    Boolean(llmConfig.baseUrl) &&
-    Boolean(llmConfig.apiKey);
+    Boolean(resolvedBaseUrl) &&
+    Boolean(resolvedApiKey);
   if (!useLive) return null;
 
   const model = buildPiModelForSummary(llmConfig);
@@ -527,7 +555,17 @@ async function runLlmSynthesis(
       tools: [],
       messages: [],
     },
-    getApiKey: () => llmConfig.apiKey,
+    getApiKey: () => resolvedApiKey,
+    ...(isGeminiNative
+      ? {
+          streamFn: createGeminiRoboticsStreamFn({
+            apiKey: resolvedApiKey,
+            baseUrl: resolvedBaseUrl,
+            thinkingMode: "minimal",
+            explicitCache: false,
+          }),
+        }
+      : {}),
   });
 
   const timeoutController = new AbortController();

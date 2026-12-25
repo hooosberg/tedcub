@@ -29,6 +29,6 @@ We aim to acknowledge reports within **48 hours** and ship critical security pat
 
 ## Security Architecture Highlights
 
-- **Read-Only by Default**: Fresh installs and new rooms start in `Read-Only` mode; elevated permissions are scoped per room.
-- **215-Vector Cross-Platform Command Firewall**: Destructive commands, shell obfuscation, and sensitive credential paths (`.env`, SSH keys, Keychains) are blocked or hard-gated across macOS and Windows even under `Full-Auto`, continuously locked by `npm run test:security-redteam`.
+- **Read-Only by Default & Clear 3-Tier Boundaries**: Fresh installs and new rooms start in `Read-Only` mode; `Ask` (`workspace`) enforces human-in-the-loop confirmation (with read-only advisory AI review) for non-temp deletions, dynamic delete scripts, credential paths (`.env`, SSH keys, Keychains), privilege escalation, shell obfuscation, and remote host ops; `Full-Auto` enables zero-prompt unattended execution while still enforcing 0ms hard-deny deadlines on physical disk formatting / raw block device overwrites and system / user / workspace root destruction across all modes.
+- **232-Vector Cross-Platform Command Firewall & State-Machine Guard**: Bidirectional tier transitions (instant 0ms unblock on upgrade, immediate session-grant revocation + pending-prompt cancellation on downgrade to prevent TOCTOU), plus macOS & Windows command/script unwrapping are continuously locked by `npm run test:security-redteam`.
 - **Zero-PII Public Export**: Every public export runs automated sanitization and secret/path auditing before reaching GitHub.

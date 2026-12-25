@@ -998,6 +998,8 @@ export class LocalSopStorage {
     existing.archivedAt = undefined;
     existing.clearedAt = undefined;
     existing.clearedTs = undefined;
+    existing.pendingDispatches = undefined;
+    existing.pendingDispatchReport = undefined;
     if (existing.kind === "direct") {
       existing.userInitiatedDirect = true;
     }

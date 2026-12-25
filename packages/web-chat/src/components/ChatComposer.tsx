@@ -222,8 +222,8 @@ const AUTH_PRESET_OPTIONS: Array<{
     titleEn: "Ask to Act",
     badgeZh: "平衡",
     badgeEn: "Balanced",
-    descZh: "读取与安全查询自动放行，修改文件与执行命令前弹窗确认",
-    descEn: "Safe reads auto-allow; edits & commands prompt for approval",
+    descZh: "常规改写与命令支持会话放行；删除业务文件、敏感凭据、高危命令与远程高危运维逐次二次确认",
+    descEn: "Routine edits/commands support session grants; non-temp deletes, credentials & high-risk actions prompt",
   },
   {
     id: "full-auto",
@@ -233,8 +233,8 @@ const AUTH_PRESET_OPTIONS: Array<{
     titleEn: "Full Auto",
     badgeZh: "免打扰",
     badgeEn: "Hands-Free",
-    descZh: "非高危操作免弹窗执行，敏感路径与高危命令弹窗二次确认，删盘仍硬拦截",
-    descEn: "Auto-runs safe actions; prompts on sensitive paths & high-risk commands",
+    descZh: "全程零弹窗无人值守执行，仅核心物理删盘/格式化及毁灭系统/工作区根路径直接硬拦截",
+    descEn: "Unattended zero-prompt execution; hard-blocks only physical disk wipes & catastrophic root deletions",
   },
 ];
 

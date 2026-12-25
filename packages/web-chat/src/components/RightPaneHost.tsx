@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlarmClock,
+  Bot,
   Clock,
+  Cpu,
   FileCode2,
   FileImage,
   FileText,
@@ -14,11 +16,13 @@ import {
   PanelRight,
   Plus,
   Puzzle,
+  Radar,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
   X,
 } from "lucide-react";
+import { STUDIO_UI_EXTENSIONS } from "../extensions/registry";
 import type { RightPaneRecentItem, RightPaneTab } from "../plugins/right-pane-tabs";
 import type { RoomMediaItem } from "../plugins/artifact-extractor";
 import { useAppPreferences } from "../preferences";
@@ -50,6 +54,15 @@ function inferIcon(targetPath?: string, pluginId?: string) {
   }
   if (pluginId === "ios-simulator") {
     return <Smartphone className="h-3.5 w-3.5 shrink-0 text-sky-600" />;
+  }
+  if (pluginId) {
+    for (const ext of STUDIO_UI_EXTENSIONS) {
+      const iconName = ext.getRightPaneIcon?.(pluginId);
+      if (iconName === "bot") return <Bot className="h-3.5 w-3.5 shrink-0 text-emerald-600" />;
+      if (iconName === "radar") return <Radar className="h-3.5 w-3.5 shrink-0 text-sky-600" />;
+      if (iconName === "cpu") return <Cpu className="h-3.5 w-3.5 shrink-0 text-violet-600" />;
+      if (iconName === "puzzle") return <Puzzle className="h-3.5 w-3.5 shrink-0 text-indigo-500" />;
+    }
   }
   if (pluginId && pluginId !== "artifact-preview") {
     return <Puzzle className="h-3.5 w-3.5 shrink-0 text-indigo-500" />;

@@ -1,5 +1,10 @@
 import type { ProviderPluginDescriptor, ProviderPluginId } from "./types.js";
 
+export const GEMINI_ROBOTICS_PRESET_MODELS = [
+  "gemini-robotics-er-2-preview",
+  "gemini-2.5-flash",
+];
+
 export const AGY_PLUGIN_PRESET_MODELS = [
   "gemini-helium-xhigh",
   "gemini-helium-high",
@@ -191,6 +196,30 @@ export const BUILTIN_PROVIDER_PLUGINS: ProviderPluginDescriptor[] = [
     loginCommand: "opencode auth login",
     setupHint: "Install OpenCode CLI and configure at least one model provider before enabling.",
     setupHintZh: "请先安装 OpenCode CLI 并配置好模型提供方后再开启。",
+  },
+  {
+    id: "gemini-robotics",
+    name: "Google Gemini Robotics-ER (Native Direct API)",
+    nameZh: "Google Gemini Robotics-ER (原生直连 API)",
+    shortName: "Gemini Robotics-ER",
+    shortNameZh: "Gemini Robotics-ER",
+    kind: "model-api",
+    description:
+      "Direct native Google Gemini API v1beta adapter for Gemini Robotics-ER & multimodal models with dynamic thinking_level, Context Caching, and 2D spatial pointing alignment.",
+    descriptionZh:
+      "直连 Google Gemini API v1beta，原生支持 Gemini Robotics-ER 具身推理模型：内置动态 thinking_level 分级思考、Context Caching 前缀缓存与 2D 空间指向对齐。",
+    defaultModel: "gemini-robotics-er-2-preview",
+    presetModels: GEMINI_ROBOTICS_PRESET_MODELS,
+    capabilities: {
+      streamingThought: true,
+      permissionBridge: true,
+      ownsHarnessTools: true,
+      supportsCustomBaseUrl: true,
+      supportsApiKey: true,
+      usageSemantics: "per-step",
+    },
+    setupHint: "Set GEMINI_API_KEY env var or paste your Google AI Studio API Key in settings.",
+    setupHintZh: "设置环境变量 GEMINI_API_KEY 或在设置中填入 Google AI Studio API Key 即可一键直连。",
   },
   {
     id: "openai-compatible",

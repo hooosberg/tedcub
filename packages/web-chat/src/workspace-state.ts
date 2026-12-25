@@ -14,6 +14,7 @@
 
 import type { SettingsTabId } from "./components/SettingsWindow";
 import type { RightPaneTab } from "./plugins/right-pane-tabs";
+import { getStudioExtensionRailIds } from "./extensions/registry";
 
 export const WORKSPACE_STATE_STORAGE_KEY = "tedcub_workspace_state_v1";
 export const LEGACY_LAST_ROOM_STORAGE_KEY = "chat_sop_last_active_room_id";
@@ -31,7 +32,12 @@ const VALID_SETTINGS_TABS: ReadonlySet<SettingsTabId> = new Set<SettingsTabId>([
   "about",
 ]);
 
-export type RailSectionId = "chats" | "contacts" | "token-opt" | "sop-memory";
+export type RailSectionId =
+  | "chats"
+  | "contacts"
+  | "token-opt"
+  | "sop-memory"
+  | (string & {});
 
 export type SopMemoryTabId = "loop" | "memory" | "topology";
 
@@ -214,6 +220,7 @@ function parseWorkspaceState(raw: string | null): PersistedWorkspaceState | null
         : tabs[0]?.id ?? null;
     const rightOpen = Boolean(rawRightPane.open);
 
+    const extensionRailIds = getStudioExtensionRailIds();
     const rail: RailSectionId =
       parsed.rail === "contacts"
         ? "contacts"
@@ -221,7 +228,9 @@ function parseWorkspaceState(raw: string | null): PersistedWorkspaceState | null
           ? "token-opt"
           : parsed.rail === "sop-memory"
             ? "sop-memory"
-            : "chats";
+            : typeof parsed.rail === "string" && extensionRailIds.includes(parsed.rail)
+              ? parsed.rail
+              : "chats";
     const sopMemoryTab: SopMemoryTabId | undefined =
       parsed.sopMemoryTab === "loop" ||
       parsed.sopMemoryTab === "memory" ||

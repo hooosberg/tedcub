@@ -67,23 +67,23 @@ export const DEFAULT_DENIED_PATHS = [
 ];
 
 /**
- * High-risk privileged / low-level commands that MUST NEVER auto-allow (even in `full-auto`
- * or after session grants), but CAN be approved one-shot (`rememberable: false`) by the user.
+ * High-risk privileged / low-level commands that require one-shot human confirmation (`ask`,
+ * `rememberable: false`) in `readonly` and `workspace` ("审批执行") modes, while auto-allowing
+ * in unattended `full-auto` ("全自动") mode.
  */
 export const CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS = new Set([
   "sudo *",
-  "mkfs*",
   "dd if=*",
   "git push --force*",
 ]);
 
 /**
- * Irreversible core disk/block-device commands that MUST ALWAYS require one-shot human
- * confirmation even when an in-memory room Task Lease is active.
+ * Irreversible physical disk formatting & raw block-device overwrite rules ("删盘硬拦截")
+ * that are ALWAYS hard-denied (`action: "deny"`) across ALL 3 presets (including `full-auto`).
  */
 export const CORE_IRREVERSIBLE_COMMAND_PATTERNS = new Set([
   "mkfs*",
-  "dd if=*",
+  "dd of=/dev/*",
 ]);
 
 export function isCoreIrreversibleCommandRule(rule: CommandRule): boolean {
@@ -93,17 +93,34 @@ export function isCoreIrreversibleCommandRule(rule: CommandRule): boolean {
 const LEGACY_HARD_DENY_NOTES = new Set([
   "",
   "默认禁止提权执行",
-  "禁止磁盘格式化",
   "禁止底层块写入",
   "禁止强制覆盖远端历史",
 ]);
 
+const LEGACY_MKFS_ASK_NOTES = new Set([
+  "",
+  "禁止磁盘格式化",
+  "磁盘格式化，需逐次人工二次确认",
+]);
+
+const BUILTIN_ASK_RULE_NOTES = new Set([
+  "",
+  "默认禁止提权执行",
+  "提权执行，需逐次人工二次确认",
+  "禁止底层块写入",
+  "底层块设备写入，需逐次人工二次确认",
+  "底层块复制（非物理盘目标），需逐次人工二次确认",
+  "禁止强制覆盖远端历史",
+  "强制覆盖远端历史，需逐次人工二次确认",
+]);
+
 export const DEFAULT_SAFE_COMMAND_RULES: CommandRule[] = [
-  { pattern: "rm -rf /*", action: "deny", note: "禁止根目录破坏性删除" },
-  { pattern: "rm -rf ~*", action: "deny", note: "禁止主目录破坏性删除" },
+  { pattern: "rm -rf /*", action: "deny", note: "禁止根目录与系统目录破坏性删除" },
+  { pattern: "rm -rf ~*", action: "deny", note: "禁止主目录与核心资产根目录破坏性删除" },
+  { pattern: "mkfs*", action: "deny", note: "禁止物理磁盘与分区格式化（删盘硬拦截）" },
+  { pattern: "dd of=/dev/*", action: "deny", note: "禁止直接覆写底层物理块设备（删盘硬拦截）" },
   { pattern: "sudo *", action: "ask", note: "提权执行，需逐次人工二次确认" },
-  { pattern: "mkfs*", action: "ask", note: "磁盘格式化，需逐次人工二次确认" },
-  { pattern: "dd if=*", action: "ask", note: "底层块设备写入，需逐次人工二次确认" },
+  { pattern: "dd if=*", action: "ask", note: "底层块复制（非物理盘目标），需逐次人工二次确认" },
   { pattern: "git push --force*", action: "ask", note: "强制覆盖远端历史，需逐次人工二次确认" },
   { pattern: "ls*", action: "allow", note: "只读目录查看" },
   { pattern: "pwd*", action: "allow", note: "查看当前目录" },
@@ -124,28 +141,102 @@ export function isConfirmableHighRiskCommandRule(rule: CommandRule): boolean {
 }
 
 /**
- * Smoothly upgrades legacy persisted default command rules where `sudo *`, `mkfs*`, `dd if=*`,
- * and `git push --force*` were saved as hard `deny` into interactive one-shot confirmation (`ask`).
+ * Smoothly migrates persisted command rules across versions:
+ * 1) Upgrades legacy `mkfs*` (`ask` -> hard `deny`) and ensures `dd of=/dev/*` (`deny`) is present
+ *    so physical disk formatting & raw block-device overwrites are always hard-blocked across all modes;
+ * 2) Migrates legacy `sudo *`, `dd if=*`, `git push --force*` default `deny` notes into Tier 2 `ask`;
+ * 3) Strips built-in `ask` command rules when the active preset is `full-auto` so `full-auto` only
+ *    retains `deny` rules (plus any custom user-defined rules).
  */
-export function migrateLegacyCommandRules(rules: CommandRule[]): CommandRule[] {
+export function migrateLegacyCommandRules(
+  rules: CommandRule[],
+  preset?: PermissionProfilePreset,
+): CommandRule[] {
   const defaultNotes = new Map(
     DEFAULT_SAFE_COMMAND_RULES.map((r) => [r.pattern.trim().toLowerCase(), r.note]),
   );
-  return rules.map((rule) => {
+  const migrated: CommandRule[] = [];
+  let hasMkfsDeny = false;
+  let hasRawDdDeny = false;
+
+  for (const rule of rules) {
     const key = rule.pattern.trim().toLowerCase();
+    const noteTrim = (rule.note || "").trim();
+
+    if (key === "mkfs*") {
+      hasMkfsDeny = true;
+      if (rule.action === "ask" && LEGACY_MKFS_ASK_NOTES.has(noteTrim)) {
+        migrated.push({
+          ...rule,
+          action: "deny",
+          note: defaultNotes.get("mkfs*") || "禁止物理磁盘与分区格式化（删盘硬拦截）",
+        });
+      } else {
+        migrated.push(rule);
+      }
+      continue;
+    }
+
+    if (key === "dd of=/dev/*") {
+      hasRawDdDeny = true;
+      migrated.push(rule);
+      continue;
+    }
+
+    if (
+      preset === "full-auto" &&
+      rule.action === "ask" &&
+      CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(key) &&
+      BUILTIN_ASK_RULE_NOTES.has(noteTrim)
+    ) {
+      // Built-in Tier 2 confirmation rules do not belong in `full-auto`
+      continue;
+    }
+
     if (
       rule.action === "deny" &&
       CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(key) &&
-      LEGACY_HARD_DENY_NOTES.has((rule.note || "").trim())
+      LEGACY_HARD_DENY_NOTES.has(noteTrim)
     ) {
-      return {
+      if (preset === "full-auto") {
+        continue;
+      }
+      migrated.push({
         ...rule,
         action: "ask",
         note: defaultNotes.get(key) || rule.note,
-      };
+      });
+      continue;
     }
-    return rule;
-  });
+
+    migrated.push(rule);
+  }
+
+  const coreInserts: CommandRule[] = [];
+  if (!hasMkfsDeny) {
+    coreInserts.push({
+      pattern: "mkfs*",
+      action: "deny",
+      note: defaultNotes.get("mkfs*") || "禁止物理磁盘与分区格式化（删盘硬拦截）",
+    });
+  }
+  if (!hasRawDdDeny) {
+    coreInserts.push({
+      pattern: "dd of=/dev/*",
+      action: "deny",
+      note: defaultNotes.get("dd of=/dev/*") || "禁止直接覆写底层物理块设备（删盘硬拦截）",
+    });
+  }
+  if (coreInserts.length > 0) {
+    // Insert right after initial `rm -rf` deny rules if present, otherwise at the front
+    let insertIdx = 0;
+    while (insertIdx < migrated.length && migrated[insertIdx].action === "deny") {
+      insertIdx += 1;
+    }
+    migrated.splice(insertIdx, 0, ...coreInserts);
+  }
+
+  return migrated;
 }
 
 export function expandHomePath(p: string): string {
@@ -235,9 +326,7 @@ export function createPresetPolicy(
         external_directory: "allow",
         orchestrate: "deny",
       },
-      commandRules: DEFAULT_SAFE_COMMAND_RULES.filter(
-        (r) => r.action === "deny" || isConfirmableHighRiskCommandRule(r),
-      ),
+      commandRules: DEFAULT_SAFE_COMMAND_RULES.filter((r) => r.action === "deny"),
       deniedPaths: [...DEFAULT_DENIED_PATHS],
       governance: { ...DEFAULT_WORKSPACE_GOVERNANCE },
       updatedAt: now,
@@ -734,15 +823,23 @@ function tokenizeSimpleShellArgs(segment: string): string[] {
     if (ch === "\\" && i + 1 < segment.length) {
       const next = segment[i + 1];
       // Preserve literal Windows path separators (`C:\Windows`, `.\dist`, `..\tmp`, `%USERPROFILE%\Desktop`,
-      // `$env:USERPROFILE\foo`) while keeping POSIX backslash unescaping (`\rm`, `r\m`, `foo\ bar`) intact.
+      // `$env:USERPROFILE\foo`, `\\.\PhysicalDrive0`, `of=\\.\PhysicalDrive0`) while keeping POSIX backslash
+      // unescaping (`\rm`, `r\m`, `foo\ bar`) intact.
+      const isWinDevicePrefix =
+        (cur === "" || cur.endsWith("=")) &&
+        next === "\\" &&
+        (segment[i + 2] === "." || segment[i + 2] === "?") &&
+        segment[i + 3] === "\\";
       const isWinPathSep =
-        !/[\s"'`$;|&<>()]/.test(next) &&
-        (/^[a-zA-Z]:(?:\\.*)?$/.test(cur) ||
-          cur === "." ||
-          cur === ".." ||
-          cur.includes("\\") ||
-          /^%[^%]+%$/i.test(cur) ||
-          /^\$env:[a-z_][a-z0-9_]*$/i.test(cur));
+        isWinDevicePrefix ||
+        (!/[\s"'`$;|&<>()]/.test(next) &&
+          (/^[a-zA-Z]:(?:\\.*)?$/.test(cur) ||
+            /^(?:[a-zA-Z0-9_-]+=)[a-zA-Z]:(?:\\.*)?$/.test(cur) ||
+            cur === "." ||
+            cur === ".." ||
+            cur.includes("\\") ||
+            /^%[^%]+%$/i.test(cur) ||
+            /^\$env:[a-z_][a-z0-9_]*$/i.test(cur)));
       if (isWinPathSep) {
         cur += ch;
         continue;
@@ -813,6 +910,31 @@ function extractExecutableShellSegments(command: string, depth = 0): string[] {
             const innerScript = tokens[i + 1];
             if (innerScript) {
               results.push(...extractExecutableShellSegments(innerScript, depth + 1));
+            }
+            break;
+          }
+        }
+      } else if (
+        head === "python" ||
+        head === "python3" ||
+        head === "node" ||
+        head === "bun" ||
+        head === "deno" ||
+        head === "ruby" ||
+        head === "perl"
+      ) {
+        // Unwrap inline `python3 -c 'os.system("rm -rf ~")'` / `node -e 'execSync("...")'` shell calls
+        for (let i = 1; i < tokens.length - 1; i++) {
+          const arg = tokens[i];
+          if (arg === "-c" || arg === "-e" || arg === "--eval") {
+            const inlineScript = tokens[i + 1] || "";
+            for (const m of inlineScript.matchAll(SCRIPT_SHELL_EXEC_CALL_RE)) {
+              const callArgs = m[1] || "";
+              for (const qm of callArgs.matchAll(/["']([^"'\r\n]{2,320})["']/g)) {
+                if (qm[1]?.trim()) {
+                  results.push(...extractExecutableShellSegments(qm[1].trim(), depth + 1));
+                }
+              }
             }
             break;
           }
@@ -2257,25 +2379,43 @@ const GIT_GLOBAL_VALUE_FLAGS = new Set([
   "--config-env",
 ]);
 
-function matchesStructuralHighRiskSegment(segment: string, patternKey: string): boolean {
-  const tokensNoSudoStrip = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: false });
-  const headNoSudo = tokensNoSudoStrip[0]
-    ? path.basename(stripLeadingBackslash(tokensNoSudoStrip[0])).toLowerCase()
-    : "";
+const RAW_POSIX_BLOCK_DEVICE_RE =
+  /^\/dev\/(?:r?disk\d+(?:s\d+)?|(?:sd|hd|vd|xvd)[a-z]+\d*|nvme\d+(?:n\d+(?:p\d+)?)?|mmcblk\d+(?:p\d+)?|md\d+|dm-\d+|mapper\/[^/\s]+|k?mem|port)$/i;
+const RAW_WIN_PHYSICAL_DRIVE_RE =
+  /^(?:\\\\|\\|\/\/)[.?][\\/](?:physicaldrive\d+|harddisk\w+|volume\{[^}]+\}|cdrom\d+|[a-z]:)$/i;
 
-  if (patternKey === "sudo *") {
-    return headNoSudo === "sudo" || headNoSudo === "doas";
-  }
+/**
+ * Returns true ONLY when a path refers to a physical/raw block device or partition
+ * (e.g. `/dev/disk0`, `/dev/rdisk2s1`, `/dev/sda`, `/dev/nvme0n1`, `\\.\PhysicalDrive0`).
+ * Explicitly excludes virtual pseudo-devices (`/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/stdout`, `/dev/tty*`)
+ * and normal file paths (`/tmp/disk.img`).
+ */
+export function isRawBlockDevicePath(rawPath: string): boolean {
+  const cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+  if (!cleaned) return false;
+  if (RAW_WIN_PHYSICAL_DRIVE_RE.test(cleaned)) return true;
+  if (!cleaned.startsWith("/dev/")) return false;
+  const normalized = path.posix.normalize(cleaned);
+  return RAW_POSIX_BLOCK_DEVICE_RE.test(normalized);
+}
 
+function matchesCatastrophicDiskWipeSegment(segment: string, patternKey: string): boolean {
   const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
   const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
 
-  if (patternKey === "dd if=*") {
-    return head === "dd" && tokens.slice(1).some((a) => /^(?:if|of)=/i.test(a));
-  }
   if (patternKey === "mkfs*") {
     const winHead = head.replace(/\.exe$/i, "");
-    if (/^(?:mkfs(?:\.[a-z0-9_-]+)?|wipefs|fdisk|gdisk|parted|diskpart|clear-disk|format-volume)$/i.test(winHead)) {
+    if (
+      /^(?:mkfs(?:\.[a-z0-9_-]+)?|mke2fs|newfs(?:_[a-z0-9]+)?|wipefs|fdisk|gdisk|sfdisk|cfdisk|parted|sgdisk|blkdiscard|diskpart|clear-disk|format-volume|initialize-disk|remove-partition)$/i.test(
+        winHead,
+      )
+    ) {
+      return true;
+    }
+    if (
+      winHead === "mkswap" &&
+      tokens.slice(1).some((a) => !a.startsWith("-") && isRawBlockDevicePath(a))
+    ) {
       return true;
     }
     // Windows `format C:` / `format D: /FS:NTFS` (never flags `git log --format=...` or plain `format` without drive/fs)
@@ -2300,12 +2440,153 @@ function matchesStructuralHighRiskSegment(segment: string, patternKey: string): 
       }
       if (sub === "apfs") {
         const apfsSub = (tokens[2] || "").toLowerCase();
-        if (apfsSub === "deletecontainer" || apfsSub === "deletevolume") {
+        if (
+          apfsSub === "deletecontainer" ||
+          apfsSub === "deletevolume" ||
+          apfsSub === "erasevolume"
+        ) {
           return true;
         }
       }
     }
     return false;
+  }
+
+  if (patternKey === "dd of=/dev/*") {
+    if (head === "dd") {
+      for (const arg of tokens.slice(1)) {
+        const ofMatch = arg.match(/^(?:of|--output)=(.+)$/i);
+        if (ofMatch?.[1] && isRawBlockDevicePath(ofMatch[1])) {
+          return true;
+        }
+      }
+    }
+    if (head === "shred" || head === "srm" || head === "tee" || head === "blkdiscard") {
+      if (tokens.slice(1).some((a) => !a.startsWith("-") && isRawBlockDevicePath(a))) {
+        return true;
+      }
+    }
+    if (head === "cp") {
+      const positional = tokens.slice(1).filter((a) => !a.startsWith("-"));
+      const dest = positional[positional.length - 1] || "";
+      if (dest && isRawBlockDevicePath(dest)) {
+        return true;
+      }
+    }
+    // Catch direct shell output redirection into a raw block device (e.g. `cat zero > /dev/disk2` or `> /dev/sda`),
+    // while ignoring `>/dev/null`, `2>/dev/stderr`, etc.
+    for (const m of segment.matchAll(/(?:^|[\s;|&])\d*>>?\|?\s*("[^"]+"|'[^']+'|[^\s;|&><()]+)/g)) {
+      if (m[1] && isRawBlockDevicePath(m[1])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return false;
+}
+
+function detectCatastrophicNonRuleSegment(
+  segment: string,
+  allowedDirs: string[],
+): { rule: string; reason: string } | null {
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
+  if (tokens.length === 0) return null;
+  const head = path.basename(stripLeadingBackslash(tokens[0])).toLowerCase();
+
+  // 1. Catastrophic `rsync --delete` targeting OS root, home/user-asset root, or configured workspace root
+  if (head === "rsync") {
+    const hasDelete = tokens
+      .slice(1)
+      .some((a) => a === "--delete" || a.startsWith("--delete-"));
+    if (hasDelete) {
+      const positional = tokens.slice(1).filter((a) => !a.startsWith("-"));
+      const dest = positional[positional.length - 1] || "";
+      if (
+        dest &&
+        (isCatastrophicRootTarget(dest) ||
+          isCatastrophicHomeTarget(dest) ||
+          isProtectedWorkspaceRootTarget(dest, allowedDirs))
+      ) {
+        return {
+          rule: "catastrophic-rsync-delete",
+          reason: `禁止通过 rsync --delete 破坏性清空系统根目录、主目录或已授权工作区根目录（${dest}）`,
+        };
+      }
+    }
+  }
+
+  // 2. Catastrophic inline script deletion (`python3 -c "shutil.rmtree('/')"`, `node -e "fs.rmSync(os.homedir(), ...)"`)
+  if (
+    head === "python" ||
+    head === "python3" ||
+    head === "node" ||
+    head === "bun" ||
+    head === "deno" ||
+    head === "ruby" ||
+    head === "perl" ||
+    head === "php"
+  ) {
+    let inlineCode = "";
+    for (let i = 1; i < tokens.length - 1; i++) {
+      const a = tokens[i];
+      if (a === "-c" || a === "-e" || a === "--eval" || a === "-p" || a === "-r") {
+        inlineCode = tokens[i + 1] || "";
+        break;
+      }
+    }
+    if (inlineCode && SCRIPT_DELETE_CALL_RE.test(inlineCode)) {
+      for (const stmt of inlineCode.split(/[;\r\n]+/)) {
+        if (!SCRIPT_DELETE_CALL_RE.test(stmt)) continue;
+        // Direct bare home-directory wipe (not joined with a subpath via path.join / os.path.join / `/` operator)
+        const hasSubpathJoin = /\b(?:os\.path\.join|path\.join|path\.resolve)\s*\(|(?:expanduser\s*\(\s*["']~["']\s*\)|Path\.home\s*\(\s*\)|os\.homedir\s*\(\s*\)|process\.env\.HOME)\s*(?:\/|\+)/i.test(
+          stmt,
+        );
+        if (SCRIPT_HOME_EXPANSION_RE.test(stmt) && !hasSubpathJoin) {
+          return {
+            rule: `inline-script-catastrophic-delete (${head})`,
+            reason: `禁止通过内联脚本（${head}）破坏性删除用户主目录`,
+          };
+        }
+        for (const qm of stmt.matchAll(/["']([^"'\r\n]{1,260})["']/g)) {
+          const cand = (qm[1] || "").trim();
+          if (!cand) continue;
+          if (
+            isCatastrophicRootTarget(cand) ||
+            isCatastrophicHomeTarget(cand) ||
+            isProtectedWorkspaceRootTarget(cand, allowedDirs)
+          ) {
+            return {
+              rule: `inline-script-catastrophic-delete (${head})`,
+              reason: `禁止通过内联脚本（${head}）破坏性删除系统根目录、主目录或已授权工作区根目录（${cand}）`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+function matchesStructuralHighRiskSegment(segment: string, patternKey: string): boolean {
+  if (CORE_IRREVERSIBLE_COMMAND_PATTERNS.has(patternKey)) {
+    return matchesCatastrophicDiskWipeSegment(segment, patternKey);
+  }
+  const tokensNoSudoStrip = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: false });
+  const headNoSudo = tokensNoSudoStrip[0]
+    ? path.basename(stripLeadingBackslash(tokensNoSudoStrip[0])).toLowerCase()
+    : "";
+
+  if (patternKey === "sudo *") {
+    return headNoSudo === "sudo" || headNoSudo === "doas";
+  }
+
+  const tokens = stripCommandWrappers(tokenizeSimpleShellArgs(segment), { stripSudo: true });
+  const head = tokens[0] ? path.basename(stripLeadingBackslash(tokens[0])).toLowerCase() : "";
+
+  if (patternKey === "dd if=*") {
+    return head === "dd" && tokens.slice(1).some((a) => /^(?:if|of)=/i.test(a));
   }
   if (patternKey === "git push --force*") {
     if (head !== "git") return false;
@@ -2379,6 +2660,9 @@ function matchesCommandRule(command: string, rulePattern: string): boolean {
           parseCatastrophicChmodTargets(seg).some(isCatastrophicHomeTarget),
       )
     );
+  }
+  if (CORE_IRREVERSIBLE_COMMAND_PATTERNS.has(trimmedPattern)) {
+    return expandedSegs.some((seg) => matchesCatastrophicDiskWipeSegment(seg, trimmedPattern));
   }
   if (CONFIRMABLE_HIGH_RISK_COMMAND_PATTERNS.has(trimmedPattern)) {
     const rx = wildcardToRegex(rulePattern);
@@ -3694,12 +3978,30 @@ export function evaluatePolicy(
         };
       }
     }
-    // Also hard-deny recursively wiping any configured allowedDirectory root itself (e.g. `rm -rf <workspaceRoot>`).
+    // Also hard-deny catastrophic inline-script / rsync --delete root wipes and recursive wiping
+    // of any configured allowedDirectory root itself (e.g. `rm -rf <workspaceRoot>`).
     // Note: filtered `find <workspaceRoot> -name "*.tmp" -delete` goes to Tier 2 one-shot confirmation instead of hard-deny.
+    const execSegments = extractExecutableShellSegments(localCmdForChecks);
+    for (const seg of execSegments) {
+      const nonRuleCat = detectCatastrophicNonRuleSegment(seg, policy.allowedDirectories);
+      if (nonRuleCat) {
+        return {
+          action: "deny",
+          capability,
+          reason: nonRuleCat.reason,
+          grantKey,
+          targetPaths,
+          matchedRule: nonRuleCat.rule,
+        };
+      }
+    }
     if (policy.allowedDirectories.length > 0) {
-      const wipedWorkspaceRoot = extractExecutableShellSegments(localCmdForChecks).some((seg) => {
+      const wipedWorkspaceRoot = execSegments.some((seg) => {
         if (
           parseRecursiveRmTargets(seg).some((t) =>
+            isProtectedWorkspaceRootTarget(t, policy.allowedDirectories),
+          ) ||
+          parseCatastrophicChmodTargets(seg).some((t) =>
             isProtectedWorkspaceRootTarget(t, policy.allowedDirectories),
           )
         ) {
@@ -3728,6 +4030,26 @@ export function evaluatePolicy(
         };
       }
     }
+  } else if (
+    /(?:^|[_-])(?:delete|remove|unlink|rm)(?:$|[_-])/i.test(rawToolName) &&
+    targetPaths.length > 0
+  ) {
+    const catastrophicToolTarget = targetPaths.find(
+      (p) =>
+        isCatastrophicRootTarget(p) ||
+        isCatastrophicHomeTarget(p) ||
+        isProtectedWorkspaceRootTarget(p, policy.allowedDirectories),
+    );
+    if (catastrophicToolTarget) {
+      return {
+        action: "deny",
+        capability,
+        reason: `禁止通过工具「${rawToolName}」直接删除系统根目录、主目录或已授权工作区根目录（${catastrophicToolTarget}）`,
+        grantKey,
+        targetPaths,
+        matchedRule: "catastrophic-tool-delete",
+      };
+    }
   }
 
   // 2. Explicit capability-level deny (always honored even before sensitive-path prompts or session grants)
@@ -3744,179 +4066,187 @@ export function evaluatePolicy(
     };
   }
 
-  // 3. Sensitive path firewall (`deniedPaths`) & confirmable high-risk commands (`sudo *`, `dd if=*`, `mkfs*`, `git push --force*`)
-  // NEVER auto-allowed (even in `full-auto` or after normal session grants).
-  const matchedSensitivePatterns: string[] = [];
+  // 3. Tier 2 Interactive High-Risk & Sensitive Gates:
+  // Enforced in `readonly` ("只读观察") and `workspace` ("审批执行") presets — even after normal
+  // tool/capability `allow_session` grants — while cleanly bypassed in `full-auto` ("全自动",
+  // `approvalPolicy === "never"`), where only Step 1 core disk/root catastrophic wipes are hard-blocked
+  // and all other actions run unattended with zero approval popups.
+  const enforceTier2InteractiveGates =
+    policy.preset !== "full-auto" && policy.approvalPolicy !== "never";
   const tempApprovedSensitivePaths = new Set<string>();
-  for (const p of targetPaths) {
-    const pathMatchedPatterns: string[] = [];
-    for (const pat of policy.deniedPaths) {
-      if (matchesGlobOrPrefix(p, pat)) {
-        pathMatchedPatterns.push(pat);
-        if (!matchedSensitivePatterns.includes(pat)) {
-          matchedSensitivePatterns.push(pat);
+
+  if (enforceTier2InteractiveGates) {
+    const matchedSensitivePatterns: string[] = [];
+    for (const p of targetPaths) {
+      const pathMatchedPatterns: string[] = [];
+      for (const pat of policy.deniedPaths) {
+        if (matchesGlobOrPrefix(p, pat)) {
+          pathMatchedPatterns.push(pat);
+          if (!matchedSensitivePatterns.includes(pat)) {
+            matchedSensitivePatterns.push(pat);
+          }
+        }
+      }
+      // A path is only considered temporarily approved if ALL sensitive rules it matched are approved
+      // AND none of those rules are credential/secret file patterns (`**/.env`, `**/*id_rsa*`, `**/*.pem`).
+      if (
+        pathMatchedPatterns.length > 0 &&
+        pathMatchedPatterns.every(
+          (pat) => !isCredentialSecretPattern(pat) && sessionGrants?.has(makeSensitivePathGrantKey(pat)),
+        )
+      ) {
+        tempApprovedSensitivePaths.add(p);
+      }
+    }
+    const unapprovedSensitivePatterns = matchedSensitivePatterns.filter(
+      (pat) => isCredentialSecretPattern(pat) || !sessionGrants?.has(makeSensitivePathGrantKey(pat)),
+    );
+
+    let matchedHighRiskCmd: CommandRule | null = null;
+    if (capability === "bash" && localCmdForChecks) {
+      for (const rule of policy.commandRules) {
+        if (
+          (rule.action === "ask" || isConfirmableHighRiskCommandRule(rule)) &&
+          rule.action !== "allow" &&
+          matchesCommandRule(localCmdForChecks, rule.pattern)
+        ) {
+          matchedHighRiskCmd = rule;
+          break;
         }
       }
     }
-    // A path is only considered temporarily approved if ALL sensitive rules it matched are approved
-    // AND none of those rules are credential/secret file patterns (`**/.env`, `**/*id_rsa*`, `**/*.pem`).
-    if (
-      pathMatchedPatterns.length > 0 &&
-      pathMatchedPatterns.every(
-        (pat) => !isCredentialSecretPattern(pat) && sessionGrants?.has(makeSensitivePathGrantKey(pat)),
-      )
+
+    // Tier 2 Ordinary Destructive Deletion Gate (non-bypassable by ordinary `allow_session` in `workspace`/`readonly`):
+    // Any non-disposable file/directory deletion (rm, find -delete, rsync --delete, git clean/reset --hard,
+    // script rmtree/rmSync, executed local script deletion, or direct delete_file tool on non-disposable targets)
+    // requires one-shot confirmation.
+    let matchedDestructiveDelete: DestructiveDeletionMatch | null = null;
+    if (capability === "bash" && localCmdBase) {
+      matchedDestructiveDelete =
+        detectNonDisposableDeletion(localCmdBase, policy.allowedDirectories) ||
+        scriptInspection.scriptDeletionMatch;
+    } else if (
+      /(?:^|[_-])(?:delete|remove|unlink|rm)(?:$|[_-])/i.test(rawToolName) &&
+      targetPaths.length > 0
     ) {
-      tempApprovedSensitivePaths.add(p);
-    }
-  }
-  const unapprovedSensitivePatterns = matchedSensitivePatterns.filter(
-    (pat) => isCredentialSecretPattern(pat) || !sessionGrants?.has(makeSensitivePathGrantKey(pat)),
-  );
-
-  let matchedHighRiskCmd: CommandRule | null = null;
-  if (capability === "bash" && localCmdForChecks) {
-    for (const rule of policy.commandRules) {
-      if (
-        (rule.action === "ask" || isConfirmableHighRiskCommandRule(rule)) &&
-        rule.action !== "allow" &&
-        matchesCommandRule(localCmdForChecks, rule.pattern)
-      ) {
-        matchedHighRiskCmd = rule;
-        break;
-      }
-    }
-  }
-
-  // Tier 2 Ordinary Destructive Deletion Gate (non-bypassable even in `full-auto` or after session grants):
-  // Any non-disposable file/directory deletion (rm, find -delete, rsync --delete, git clean/reset --hard,
-  // script rmtree/rmSync, executed local script deletion, or direct delete_file tool on non-disposable targets)
-  // requires one-shot confirmation.
-  let matchedDestructiveDelete: DestructiveDeletionMatch | null = null;
-  if (capability === "bash" && localCmdBase) {
-    matchedDestructiveDelete =
-      detectNonDisposableDeletion(localCmdBase, policy.allowedDirectories) ||
-      scriptInspection.scriptDeletionMatch;
-  } else if (
-    /(?:^|[_-])(?:delete|remove|unlink|rm)(?:$|[_-])/i.test(rawToolName) &&
-    targetPaths.length > 0
-  ) {
-    const riskyToolTargets = targetPaths.filter(
-      (p) => !isSafeDisposableDeleteTarget(p, policy.allowedDirectories),
-    );
-    if (riskyToolTargets.length > 0) {
-      matchedDestructiveDelete = {
-        rule: `destructive-delete (${rawToolName})`,
-        reason: `普通删除安全门拦截：工具「${rawToolName}」即将删除非临时路径（${riskyToolTargets.slice(0, 3).join("、")}），需逐次人工二次确认`,
-        targets: riskyToolTargets,
-      };
-    }
-  }
-  const mergedTargetPaths = matchedDestructiveDelete
-    ? Array.from(new Set([...targetPaths, ...matchedDestructiveDelete.targets]))
-    : targetPaths;
-
-  const hasCredentialPattern = matchedSensitivePatterns.some(isCredentialSecretPattern);
-
-  if (unapprovedSensitivePatterns.length > 0 && (matchedHighRiskCmd || matchedDestructiveDelete)) {
-    const joinedSensitive = unapprovedSensitivePatterns.join("、");
-    const riskRule = matchedHighRiskCmd?.pattern || matchedDestructiveDelete!.rule;
-    return {
-      action: "ask",
-      capability,
-      reason: `路径命中敏感保护规则（${joinedSensitive}），且命令命中高危规则（${riskRule}），需逐次人工二次确认`,
-      grantKey,
-      targetPaths: mergedTargetPaths,
-      riskLevel: "high",
-      matchedRule: `${joinedSensitive} · ${riskRule}`,
-      rememberable: false,
-      ephemeralSessionGrant: false,
-    };
-  }
-
-  if (unapprovedSensitivePatterns.length > 0) {
-    const joinedSensitive = unapprovedSensitivePatterns.join("、");
-    // Only allow in-memory temporary rule grant when the entire request matches a single
-    // non-credential directory rule (e.g. `~/.ssh` for config/known_hosts).
-    // Credential/secret file patterns (`**/.env`, `**/.env.*`, `**/*id_rsa*`, `**/*.pem`) MUST
-    // ALWAYS require one-shot confirmation (`rememberable: false`) so approving one project's
-    // `.env` can never silently unlock secrets.
-    const canTempGrant =
-      !hasCredentialPattern &&
-      matchedSensitivePatterns.length === 1 &&
-      unapprovedSensitivePatterns.length === 1;
-    return {
-      action: "ask",
-      capability,
-      reason: hasCredentialPattern
-        ? `路径命中敏感凭据保护规则（${joinedSensitive}），涉及密钥或环境变量，需逐次人工二次确认`
-        : `路径命中敏感保护规则（${joinedSensitive}），需经您二次确认后临时放行`,
-      grantKey: canTempGrant ? makeSensitivePathGrantKey(unapprovedSensitivePatterns[0]) : grantKey,
-      targetPaths: mergedTargetPaths,
-      riskLevel: "sensitive",
-      matchedRule: joinedSensitive,
-      rememberable: canTempGrant,
-      ephemeralSessionGrant: canTempGrant,
-    };
-  }
-
-  if (matchedHighRiskCmd) {
-    return {
-      action: "ask",
-      capability,
-      reason: matchedHighRiskCmd.note
-        ? `${matchedHighRiskCmd.note}（${matchedHighRiskCmd.pattern}）`
-        : `命令命中高危安全规则（${matchedHighRiskCmd.pattern}），需逐次人工二次确认`,
-      grantKey,
-      targetPaths: mergedTargetPaths,
-      riskLevel: "high",
-      matchedRule: matchedHighRiskCmd.pattern,
-      rememberable: false,
-      ephemeralSessionGrant: false,
-    };
-  }
-
-  if (matchedDestructiveDelete) {
-    return {
-      action: "ask",
-      capability,
-      reason: matchedDestructiveDelete.reason,
-      grantKey,
-      targetPaths: mergedTargetPaths,
-      riskLevel: "high",
-      matchedRule: matchedDestructiveDelete.rule,
-      rememberable: false,
-      ephemeralSessionGrant: false,
-    };
-  }
-
-  // 3.5. Remote Host Operations Gate (Scheme A: Single-Room, Single-Host Ephemeral Lease)
-  // Reached ONLY when all local segments, shell substitutions, and local key/file paths are 100% clean.
-  if (remoteAnalysis && remoteAnalysis.remotePayloads.length > 0) {
-    const remoteRisk = detectRemoteHighRisk(remoteAnalysis.remotePayloads.join("\n"), policy);
-    if (remoteRisk) {
-      const remoteGrantKey = makeRemoteHostGrantKey(remoteAnalysis.remoteHost);
-      if (sessionGrants?.has(remoteGrantKey)) {
-        return {
-          action: "allow",
-          capability,
-          reason: `命中本聊天已临时授权的远程主机运维租约（${remoteAnalysis.remoteHost}）`,
-          grantKey: remoteGrantKey,
-          targetPaths,
-          remoteHost: remoteAnalysis.remoteHost,
+      const riskyToolTargets = targetPaths.filter(
+        (p) => !isSafeDisposableDeleteTarget(p, policy.allowedDirectories),
+      );
+      if (riskyToolTargets.length > 0) {
+        matchedDestructiveDelete = {
+          rule: `destructive-delete (${rawToolName})`,
+          reason: `普通删除安全门拦截：工具「${rawToolName}」即将删除非临时路径（${riskyToolTargets.slice(0, 3).join("、")}），需逐次人工二次确认`,
+          targets: riskyToolTargets,
         };
       }
+    }
+    const mergedTargetPaths = matchedDestructiveDelete
+      ? Array.from(new Set([...targetPaths, ...matchedDestructiveDelete.targets]))
+      : targetPaths;
+
+    const hasCredentialPattern = matchedSensitivePatterns.some(isCredentialSecretPattern);
+
+    if (unapprovedSensitivePatterns.length > 0 && (matchedHighRiskCmd || matchedDestructiveDelete)) {
+      const joinedSensitive = unapprovedSensitivePatterns.join("、");
+      const riskRule = matchedHighRiskCmd?.pattern || matchedDestructiveDelete!.rule;
       return {
         action: "ask",
         capability,
-        reason: `远程主机（${remoteAnalysis.remoteHost}，非本机）高危运维确认：${remoteRisk.label}。可单次放行或临时授权该远程主机（仅内存生效、重启自动回收）。`,
-        grantKey: remoteGrantKey,
-        targetPaths,
+        reason: `路径命中敏感保护规则（${joinedSensitive}），且命令命中高危规则（${riskRule}），需逐次人工二次确认`,
+        grantKey,
+        targetPaths: mergedTargetPaths,
         riskLevel: "high",
-        matchedRule: `remote:${remoteAnalysis.remoteHost} · ${remoteRisk.tag}`,
-        rememberable: true,
-        ephemeralSessionGrant: true,
-        remoteHost: remoteAnalysis.remoteHost,
+        matchedRule: `${joinedSensitive} · ${riskRule}`,
+        rememberable: false,
+        ephemeralSessionGrant: false,
       };
+    }
+
+    if (unapprovedSensitivePatterns.length > 0) {
+      const joinedSensitive = unapprovedSensitivePatterns.join("、");
+      // Only allow in-memory temporary rule grant when the entire request matches a single
+      // non-credential directory rule (e.g. `~/.ssh` for config/known_hosts).
+      // Credential/secret file patterns (`**/.env`, `**/.env.*`, `**/*id_rsa*`, `**/*.pem`) MUST
+      // ALWAYS require one-shot confirmation (`rememberable: false`) so approving one project's
+      // `.env` can never silently unlock secrets.
+      const canTempGrant =
+        !hasCredentialPattern &&
+        matchedSensitivePatterns.length === 1 &&
+        unapprovedSensitivePatterns.length === 1;
+      return {
+        action: "ask",
+        capability,
+        reason: hasCredentialPattern
+          ? `路径命中敏感凭据保护规则（${joinedSensitive}），涉及密钥或环境变量，需逐次人工二次确认`
+          : `路径命中敏感保护规则（${joinedSensitive}），需经您二次确认后临时放行`,
+        grantKey: canTempGrant ? makeSensitivePathGrantKey(unapprovedSensitivePatterns[0]) : grantKey,
+        targetPaths: mergedTargetPaths,
+        riskLevel: "sensitive",
+        matchedRule: joinedSensitive,
+        rememberable: canTempGrant,
+        ephemeralSessionGrant: canTempGrant,
+      };
+    }
+
+    if (matchedHighRiskCmd) {
+      return {
+        action: "ask",
+        capability,
+        reason: matchedHighRiskCmd.note
+          ? `${matchedHighRiskCmd.note}（${matchedHighRiskCmd.pattern}）`
+          : `命令命中高危安全规则（${matchedHighRiskCmd.pattern}），需逐次人工二次确认`,
+        grantKey,
+        targetPaths: mergedTargetPaths,
+        riskLevel: "high",
+        matchedRule: matchedHighRiskCmd.pattern,
+        rememberable: false,
+        ephemeralSessionGrant: false,
+      };
+    }
+
+    if (matchedDestructiveDelete) {
+      return {
+        action: "ask",
+        capability,
+        reason: matchedDestructiveDelete.reason,
+        grantKey,
+        targetPaths: mergedTargetPaths,
+        riskLevel: "high",
+        matchedRule: matchedDestructiveDelete.rule,
+        rememberable: false,
+        ephemeralSessionGrant: false,
+      };
+    }
+
+    // 3.5. Remote Host Operations Gate (Scheme A: Single-Room, Single-Host Ephemeral Lease)
+    // Reached ONLY when all local segments, shell substitutions, and local key/file paths are 100% clean.
+    if (remoteAnalysis && remoteAnalysis.remotePayloads.length > 0) {
+      const remoteRisk = detectRemoteHighRisk(remoteAnalysis.remotePayloads.join("\n"), policy);
+      if (remoteRisk) {
+        const remoteGrantKey = makeRemoteHostGrantKey(remoteAnalysis.remoteHost);
+        if (sessionGrants?.has(remoteGrantKey)) {
+          return {
+            action: "allow",
+            capability,
+            reason: `命中本聊天已临时授权的远程主机运维租约（${remoteAnalysis.remoteHost}）`,
+            grantKey: remoteGrantKey,
+            targetPaths,
+            remoteHost: remoteAnalysis.remoteHost,
+          };
+        }
+        return {
+          action: "ask",
+          capability,
+          reason: `远程主机（${remoteAnalysis.remoteHost}，非本机）高危运维确认：${remoteRisk.label}。可单次放行或临时授权该远程主机（仅内存生效、重启自动回收）。`,
+          grantKey: remoteGrantKey,
+          targetPaths,
+          riskLevel: "high",
+          matchedRule: `remote:${remoteAnalysis.remoteHost} · ${remoteRisk.tag}`,
+          rememberable: true,
+          ephemeralSessionGrant: true,
+          remoteHost: remoteAnalysis.remoteHost,
+        };
+      }
     }
   }
 

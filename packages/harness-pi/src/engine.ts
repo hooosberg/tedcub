@@ -69,6 +69,14 @@ import {
   type ResourceTrafficLightGate,
 } from "./resource-gate.js";
 import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
+import type { StudioExtensionRuntime } from "./studio-extension.js";
+import {
+  createGeminiRoboticsStreamFn,
+  DEFAULT_GEMINI_API_BASE,
+  DEFAULT_GEMINI_ROBOTICS_MODEL,
+  normalizeGeminiBaseUrl,
+  resolveGeminiApiKey,
+} from "./gemini-robotics.js";
 import type { CoreCapabilitiesManager } from "./core-capabilities.js";
 import { resolveBuiltinSkillsDir } from "./capabilities.js";
 import { createDemoStreamFn } from "./demo-stream.js";
@@ -184,7 +192,7 @@ import {
 } from "./channel-health.js";
 
 export type EngineMode = ProviderPluginId;
-export type ApiProtocol = "anthropic-messages" | "openai-completions";
+export type ApiProtocol = "anthropic-messages" | "openai-completions" | "gemini-native";
 
 export interface FallbackPolicyStatus {
   configuredModuleId: ProviderPluginId | null;
@@ -214,6 +222,9 @@ export interface LlmRuntimeConfig {
 }
 
 function isLiveModelApiConfig(config: LlmRuntimeConfig): boolean {
+  if (config.mode === "gemini-robotics") {
+    return Boolean(resolveGeminiApiKey(config.apiKey));
+  }
   return (
     (config.mode === "ninerouter" ||
       config.mode === "zengate" ||
@@ -385,8 +396,13 @@ function toPiHistory(
       history.push({
         role: "assistant",
         content: [{ type: "text", text: msg.content }],
-        api: apiProtocol,
-        provider: apiProtocol === "anthropic-messages" ? "anthropic" : "openai",
+        api: apiProtocol === "gemini-native" ? "openai-completions" : apiProtocol,
+        provider:
+          apiProtocol === "anthropic-messages"
+            ? "anthropic"
+            : apiProtocol === "gemini-native"
+              ? "google"
+              : "openai",
         model: "history",
         usage: {
           input: 0,
@@ -411,6 +427,21 @@ function buildPiModel(config: LlmRuntimeConfig): Model<any> {
     config.contextWindow > 0
       ? Math.floor(config.contextWindow)
       : undefined;
+  if (config.apiProtocol === "gemini-native" || config.mode === "gemini-robotics") {
+    const contextWindow = verifiedCtx ?? 131072;
+    return {
+      id: config.model || DEFAULT_GEMINI_ROBOTICS_MODEL,
+      name: config.model || DEFAULT_GEMINI_ROBOTICS_MODEL,
+      api: "openai-completions",
+      provider: "google",
+      baseUrl: normalizeGeminiBaseUrl(config.baseUrl),
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow,
+      maxTokens: Math.min(8192, computeRecommendedMaxTokens(contextWindow)),
+    };
+  }
   if (config.apiProtocol === "anthropic-messages") {
     const contextWindow = verifiedCtx ?? 200000;
     return {
@@ -588,6 +619,7 @@ export class ChatSopEngine {
   private summaryService = new ConversationSummaryService();
   private localMcpEndpoint: { url: string; authToken?: string } | null = null;
   private iosSimulatorPlugin: IosSimulatorPluginManager | null = null;
+  private studioExtensions: StudioExtensionRuntime[] = [];
   private coreCapabilities: CoreCapabilitiesManager | null = null;
   public readonly channelHealth: ChannelHealthMonitor;
   private readonly retryBackoffMs: number;
@@ -746,6 +778,8 @@ export class ChatSopEngine {
         return "nvidia/nemotron-3-ultra-550b-a55b:free";
       case "ollama":
         return this.ollamaState.models[0]?.id || "qwen3:8b";
+      case "gemini-robotics":
+        return DEFAULT_GEMINI_ROBOTICS_MODEL;
       case "openai-compatible":
         return "gpt-4.1";
       default:
@@ -1534,6 +1568,37 @@ export class ChatSopEngine {
       };
     }
 
+    if (mode === "gemini-robotics") {
+      const apiKey = resolveGeminiApiKey(
+        slot?.apiKey ?? (this.llmConfig.mode === "gemini-robotics" ? this.llmConfig.apiKey : ""),
+      );
+      if (!apiKey) return null;
+      const baseUrl = normalizeGeminiBaseUrl(
+        slot?.baseUrl || (this.llmConfig.mode === "gemini-robotics" ? this.llmConfig.baseUrl : ""),
+      );
+      const preset = this.providerRegistry.get("gemini-robotics")?.presetModels || [
+        DEFAULT_GEMINI_ROBOTICS_MODEL,
+      ];
+      const models = Array.from(
+        new Set([...(slot?.models || []), ...preset, desiredModel].filter(Boolean) as string[]),
+      );
+      return {
+        mode: "gemini-robotics",
+        apiProtocol: "gemini-native",
+        baseUrl,
+        apiKey,
+        model: desiredModel || slot?.defaultModel || DEFAULT_GEMINI_ROBOTICS_MODEL,
+        nineRouterRunning: this.nineRouterState.running,
+        zenGateRunning: this.zenGateState.running,
+        contextWindow: 131072,
+        availableModels: models.map((id) => ({
+          id,
+          contextWindow: 131072,
+          state: "ready",
+        })),
+      };
+    }
+
     if (mode === "openai-compatible") {
       const baseUrl = (slot?.baseUrl ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.baseUrl : "")).trim();
       let apiKey = (slot?.apiKey ?? (this.llmConfig.mode === "openai-compatible" ? this.llmConfig.apiKey : "")).trim();
@@ -1590,6 +1655,7 @@ export class ChatSopEngine {
       "claude-cli",
       "codex-cli",
       "opencode-cli",
+      "gemini-robotics",
       "openai-compatible",
       "ollama",
     ];
@@ -1782,6 +1848,37 @@ export class ChatSopEngine {
         continue;
       }
 
+      if (id === "gemini-robotics") {
+        const baseUrl = normalizeGeminiBaseUrl(slot?.baseUrl);
+        const resolvedKey = resolveGeminiApiKey(slot?.apiKey);
+        const configured = Boolean(resolvedKey);
+        const preset = descriptor.presetModels || [descriptor.defaultModel];
+        const models = Array.from(
+          new Set([...(slot?.models || []), ...preset, slot?.defaultModel].filter(Boolean) as string[]),
+        );
+        results.push({
+          id,
+          enabled,
+          available: configured,
+          running: configured,
+          lifecycle: "remote-api",
+          isFallback: this.fallbackModuleId === id,
+          defaultModel: slot?.defaultModel || descriptor.defaultModel,
+          baseUrl,
+          hasApiKey: configured,
+          models,
+          statusHint: configured
+            ? `${models.length} model${models.length > 1 ? "s" : ""} · Gemini Native v1beta`
+            : "Set GEMINI_API_KEY or paste API Key",
+          statusHintZh: configured
+            ? `已就绪（${models.length} 个模型 · 原生直连）`
+            : "待配置 GEMINI_API_KEY",
+          setupHint: descriptor.setupHint,
+          setupHintZh: descriptor.setupHintZh,
+        });
+        continue;
+      }
+
       if (id === "openai-compatible") {
         const baseUrl = (slot?.baseUrl || "").trim();
         const hasKey = Boolean(slot?.apiKey?.trim() || this.isLoopbackUrl(baseUrl));
@@ -1957,6 +2054,21 @@ export class ChatSopEngine {
         serviceAction = "started";
         notice = "已开启 Ollama 并连接本地服务。";
       }
+    }
+
+    if (nextEnabled && id === "gemini-robotics" && !resolveGeminiApiKey(nextApiKey)) {
+      this.moduleConfigs[id] = {
+        enabled: false,
+        defaultModel: nextDefaultModel,
+        baseUrl: nextBaseUrl || DEFAULT_GEMINI_API_BASE,
+        apiKey: nextApiKey,
+        models: nextModels,
+      };
+      return {
+        applied: false,
+        warning: "启用 Gemini Robotics-ER 需要填写 Google AI Studio API Key（或设置环境变量 GEMINI_API_KEY）。",
+        module: this.getModulesPublicState().find((m) => m.id === id),
+      };
     }
 
     if (nextEnabled && id === "openai-compatible" && (!nextBaseUrl || !nextApiKey)) {
@@ -2484,6 +2596,11 @@ export class ChatSopEngine {
         if (cfg) return { config: cfg, reason: cand.reason };
         continue;
       }
+      if (cand.mode === "gemini-robotics") {
+        const cfg = this.buildRuntimeConfigForMode("gemini-robotics", cand.model);
+        if (cfg) return { config: cfg, reason: cand.reason };
+        continue;
+      }
       if (cand.mode === "openai-compatible") {
         const cfg = this.buildRuntimeConfigForMode("openai-compatible", cand.model);
         if (cfg) return { config: cfg, reason: cand.reason };
@@ -2662,6 +2779,14 @@ export class ChatSopEngine {
 
   setIosSimulatorPlugin(plugin: IosSimulatorPluginManager | null): void {
     this.iosSimulatorPlugin = plugin;
+  }
+
+  setStudioExtensions(extensions: StudioExtensionRuntime[]): void {
+    this.studioExtensions = Array.isArray(extensions) ? extensions.filter(Boolean) : [];
+  }
+
+  getStudioExtensions(): StudioExtensionRuntime[] {
+    return this.studioExtensions;
   }
 
   setCoreCapabilities(manager: CoreCapabilitiesManager | null): void {
@@ -2917,6 +3042,48 @@ export class ChatSopEngine {
         ...this.moduleConfigs[patch.mode],
         enabled: true,
         defaultModel: nextModel,
+      };
+      await this.maybeStopIdleManagedOllama();
+      return { applied: true };
+    }
+
+    if (patch.mode === "gemini-robotics") {
+      const gSlot = this.moduleConfigs["gemini-robotics"];
+      const resolvedKey = resolveGeminiApiKey(
+        patch.apiKey !== undefined && patch.apiKey.trim() !== ""
+          ? patch.apiKey.trim()
+          : gSlot?.apiKey || (this.llmConfig.mode === "gemini-robotics" ? this.llmConfig.apiKey : ""),
+      );
+      if (!resolvedKey) {
+        return {
+          applied: false,
+          warning: "启用 Gemini Robotics-ER 需要配置 GEMINI_API_KEY 或填写 API Key。",
+        };
+      }
+      const nextBase = normalizeGeminiBaseUrl(patch.baseUrl ?? gSlot?.baseUrl);
+      const preset = this.providerRegistry.get("gemini-robotics")?.presetModels || [
+        DEFAULT_GEMINI_ROBOTICS_MODEL,
+      ];
+      const nextM = patch.model?.trim() || gSlot?.defaultModel || DEFAULT_GEMINI_ROBOTICS_MODEL;
+      const merged = Array.from(new Set([...(gSlot?.models || []), ...preset, nextM].filter(Boolean)));
+      this.llmConfig = {
+        ...this.llmConfig,
+        ...patch,
+        mode: "gemini-robotics",
+        apiProtocol: "gemini-native",
+        baseUrl: nextBase,
+        apiKey: resolvedKey,
+        model: nextM,
+        contextWindow: 131072,
+        availableModels: merged.map((id) => ({ id, contextWindow: 131072, state: "ready" })),
+      };
+      this.moduleConfigs["gemini-robotics"] = {
+        ...gSlot,
+        enabled: true,
+        baseUrl: nextBase,
+        apiKey: resolvedKey,
+        defaultModel: nextM,
+        models: merged,
       };
       await this.maybeStopIdleManagedOllama();
       return { applied: true };
@@ -5354,12 +5521,18 @@ export class ChatSopEngine {
               : []),
           ].join("\n");
 
+      const extensionTurnHints = this.studioExtensions
+        .filter((ext) => ext.isEnabled() && typeof ext.buildTurnSystemHint === "function")
+        .map((ext) => ext.buildTurnSystemHint?.({ llmMode: turnLlmConfig.mode }) || "")
+        .filter((h) => h.trim().length > 0);
+
       // Keep piSystemPrompt 100% static across turns within a segment to preserve Prefix KV Cache;
       // inject per-turn dynamic runtime state & context plugin blocks at turn tail.
       const piSystemPrompt = [
         context.systemPrompt,
         builtinSkillsCatalogBlock,
         piInteractiveHint,
+        ...extensionTurnHints,
       ]
         .filter(Boolean)
         .join("\n\n");
@@ -5424,6 +5597,7 @@ export class ChatSopEngine {
         profile: resolvedToolProfile,
         enableScheduler: schedulerEnabled,
         iosSimulatorPlugin: this.iosSimulatorPlugin || undefined,
+        studioExtensions: this.studioExtensions,
         coreCapabilities: this.coreCapabilities || undefined,
         workspaceHost: this.workspaceHost || undefined,
         runtimeHost: this.runtimeHost || undefined,
@@ -5449,6 +5623,8 @@ export class ChatSopEngine {
       let piResourceDeferred = false;
       let piResourceDeferredKind: "heavy" | "scan" | undefined;
 
+      const isGeminiRobotics =
+        turnLlmConfig.mode === "gemini-robotics" || turnLlmConfig.apiProtocol === "gemini-native";
       const agent = new Agent({
         sessionId: `${roomId}:${context.segmentId}`,
         initialState: {
@@ -5464,7 +5640,15 @@ export class ChatSopEngine {
           ),
         },
         getApiKey: useLive ? () => turnLlmConfig.apiKey : undefined,
-        streamFn: useLive ? undefined : createDemoStreamFn(context),
+        streamFn: !useLive
+          ? createDemoStreamFn(context)
+          : isGeminiRobotics
+            ? createGeminiRoboticsStreamFn({
+                apiKey: resolveGeminiApiKey(turnLlmConfig.apiKey),
+                baseUrl: normalizeGeminiBaseUrl(turnLlmConfig.baseUrl),
+                thinkingMode: "auto",
+              })
+            : undefined,
         // Unified in-turn context budget & cross-model switch gate (model-API actuator):
         // 1) Evict stale multimodal image frames (cache-friendly stubs)
         // 2) Dehydrate older noisy browser/desktop observations (`read_page`, `tedcub_browser_control`, etc.)

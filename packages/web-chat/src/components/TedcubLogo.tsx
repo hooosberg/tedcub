@@ -9,13 +9,15 @@ import React from "react";
 export function TedcubLogo({
   className = "h-8 w-8 rounded-lg",
   title = "Tedcub",
+  src = "/tedcub-logo.svg",
 }: {
   className?: string;
   title?: string;
+  src?: string;
 }) {
   return (
     <img
-      src="/tedcub-logo.svg"
+      src={src || "/tedcub-logo.svg"}
       alt={title}
       title={title}
       draggable={false}

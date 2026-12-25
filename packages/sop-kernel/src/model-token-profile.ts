@@ -73,6 +73,7 @@ function isFreeSuffixModel(model: string): boolean {
  */
 const FINE_GRAINED_PRICING: ModelPricingOverride[] = [
   // Google Gemini families & capability tiers
+  { match: /\bgemini-robotics-er\b/i, inputUsdPer1M: 0.3, outputUsdPer1M: 2.5, cacheReadMultiplier: 0.1 },
   { match: /\bgemini-.*flash\b/i, inputUsdPer1M: 0.3, outputUsdPer1M: 2.5, cacheReadMultiplier: 0.1 },
   { match: /\bgemini-.*pro\b/i, inputUsdPer1M: 1.25, outputUsdPer1M: 10.0, cacheReadMultiplier: 0.1 },
   { match: /\bgemini\b/i, inputUsdPer1M: 1.5, outputUsdPer1M: 10.0, cacheReadMultiplier: 0.1 },
@@ -132,6 +133,20 @@ const MODEL_PROFILE_RULES: ModelProfileRule[] = [
     referenceCacheReadMultiplier: 0.1,
     reasonZh: "200K 级长上下文存在高价悬崖，60K 软切 / 90K 硬切命中 U 型甜点区",
     reasonEn: "60K soft / 90K hard stays in the U-curve sweet spot well below the 200K pricing cliff",
+  },
+  // 2.5. Google Gemini Robotics-ER native direct API (131k window, Flash-class pricing)
+  {
+    id: "gemini-robotics",
+    familyLabel: "Gemini Robotics-ER",
+    providerMatch: /^gemini-robotics$/i,
+    modelMatch: /\bgemini-robotics-er\b/i,
+    recommendedSoftTokenLimit: 60000,
+    contextTier: "mid-64k-128k",
+    referenceInputUsdPer1M: 0.3,
+    referenceOutputUsdPer1M: 2.5,
+    referenceCacheReadMultiplier: 0.1,
+    reasonZh: "Gemini Robotics-ER 原生直连具身模型（131K 窗口），60K 软切配合历史帧瘦身与前缀缓存最优",
+    reasonEn: "Gemini Robotics-ER native embodied API (131K window); 60K soft limit maximizes prefix cache hits",
   },
   // 3. Google Gemini (200k-1M window with >200k 2x pricing cliff)
   {

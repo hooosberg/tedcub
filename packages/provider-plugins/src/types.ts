@@ -6,6 +6,7 @@ export type ExternalCliPluginId =
 
 export type ProviderPluginId =
   | ExternalCliPluginId
+  | "gemini-robotics"
   | "ninerouter"
   | "zengate"
   | "ollama"

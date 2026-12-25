@@ -55,15 +55,15 @@ const DEFAULT_AUTH_OPTIONS: Array<{
     id: "workspace",
     titleZh: "审批执行",
     titleEn: "Ask to Act",
-    descZh: "改文件 / 命令先询问",
-    descEn: "Edits & commands ask",
+    descZh: "改写 / 删文件 / 高危先审批",
+    descEn: "Edits, deletes & high-risk ask",
   },
   {
     id: "full-auto",
     titleZh: "全自动",
     titleEn: "Full Auto",
-    descZh: "非高危免弹窗 · 保留红线",
-    descEn: "Auto non-destructive",
+    descZh: "零弹窗无人值守 · 仅删盘硬拦截",
+    descEn: "Zero-prompt auto · Disk-wipe block",
   },
 ];
 

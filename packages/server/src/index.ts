@@ -79,6 +79,8 @@ import {
   normalizeCustomRemoteUrl,
 } from "./lan-access.js";
 import { StaticCompressionCache } from "./static-compression.js";
+import { createStudioExtensions } from "./studio-extensions.js";
+import type { StudioServerRouteContext } from "@chat-sop/harness-pi";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const prototypeRoot = path.resolve(__dirname, "../../..");
@@ -88,9 +90,19 @@ function readAppVersionMeta(): {
   version: string;
   build: string;
   displayVersion: string;
+  coreVersion?: string;
+  extensionVersion?: string;
+  avatarUrl?: string;
+  repoUrl?: string;
 } {
-  let version = "0.1.48";
-  let build = "056";
+  let name = "Tedcub";
+  let version = "0.1.49";
+  let build = "057";
+  let coreVersion: string | undefined;
+  let extensionVersion: string | undefined;
+  let avatarUrl: string | undefined;
+  let repoUrl: string | undefined;
+  let customDisplayVersion: string | undefined;
   try {
     const rawText = fs
       .readFileSync(path.join(prototypeRoot, "package.json"), "utf8")
@@ -104,11 +116,44 @@ function readAppVersionMeta(): {
   } catch {
     // fallback to defaults
   }
+  try {
+    const brandPath = path.join(prototypeRoot, "studio-brand.json");
+    if (fs.existsSync(brandPath)) {
+      const brandRaw = JSON.parse(fs.readFileSync(brandPath, "utf8")) as {
+        name?: string;
+        extensionVersion?: string;
+        avatarUrl?: string;
+        repoUrl?: string;
+        displayVersion?: string;
+      };
+      if (brandRaw.name && typeof brandRaw.name === "string") name = brandRaw.name.trim();
+      if (brandRaw.extensionVersion && typeof brandRaw.extensionVersion === "string") {
+        extensionVersion = brandRaw.extensionVersion.trim();
+        coreVersion = version;
+      }
+      if (brandRaw.avatarUrl && typeof brandRaw.avatarUrl === "string") avatarUrl = brandRaw.avatarUrl.trim();
+      if (brandRaw.repoUrl && typeof brandRaw.repoUrl === "string") repoUrl = brandRaw.repoUrl.trim();
+      if (brandRaw.displayVersion && typeof brandRaw.displayVersion === "string") {
+        customDisplayVersion = brandRaw.displayVersion.trim();
+      }
+    }
+  } catch {
+    // ignore malformed optional studio-brand.json
+  }
+  const displayVersion =
+    customDisplayVersion ||
+    (extensionVersion
+      ? `v${extensionVersion} · Core v${version} (${build})`
+      : `v${version} (${build})`);
   return {
-    name: "Tedcub",
-    version,
+    name,
+    version: extensionVersion || version,
     build,
-    displayVersion: `v${version} (${build})`,
+    displayVersion,
+    ...(coreVersion ? { coreVersion } : {}),
+    ...(extensionVersion ? { extensionVersion } : {}),
+    ...(avatarUrl ? { avatarUrl } : {}),
+    ...(repoUrl ? { repoUrl } : {}),
   };
 }
 
@@ -227,6 +272,7 @@ function normalizeEngineMode(raw: unknown): EngineMode {
     raw === "claude-cli" ||
     raw === "codex-cli" ||
     raw === "opencode-cli" ||
+    raw === "gemini-robotics" ||
     raw === "ninerouter" ||
     raw === "zengate" ||
     raw === "ollama" ||
@@ -473,6 +519,8 @@ kernel.onScheduledTasksChanged(() => {
 configureAgyAccountsStore({ dataDir: defaultDataDir });
 const iosSimulatorPlugin = new IosSimulatorPluginManager({ dataDir: defaultDataDir });
 engine.setIosSimulatorPlugin(iosSimulatorPlugin);
+const studioExtensions = createStudioExtensions();
+engine.setStudioExtensions(studioExtensions);
 const coreCapabilities = new CoreCapabilitiesManager({ dataDir: defaultDataDir });
 engine.setCoreCapabilities(coreCapabilities);
 
@@ -2242,7 +2290,8 @@ app.get("/api/rooms/turn-events", (c) => {
             }),
           );
         });
-        unsubPluginOpenPane = iosSimulatorPlugin.subscribeOpenPane((ev) => {
+        const unsubExtOpenPanes: Array<() => void> = [];
+        const unsubIosOpenPane = iosSimulatorPlugin.subscribeOpenPane((ev) => {
           enqueue(() =>
             stream.writeSSE({
               event: "plugin_open_pane",
@@ -2250,6 +2299,24 @@ app.get("/api/rooms/turn-events", (c) => {
             }),
           );
         });
+        for (const ext of studioExtensions) {
+          if (ext.subscribeOpenPane) {
+            unsubExtOpenPanes.push(
+              ext.subscribeOpenPane((ev) => {
+                enqueue(() =>
+                  stream.writeSSE({
+                    event: "plugin_open_pane",
+                    data: JSON.stringify({ type: "plugin_open_pane", ...ev, ts: Date.now() }),
+                  }),
+                );
+              }),
+            );
+          }
+        }
+        unsubPluginOpenPane = () => {
+          unsubIosOpenPane();
+          for (const fn of unsubExtOpenPanes) fn();
+        };
         const onRoomUpdated = (room: VirtualRoom) => {
           enqueue(() =>
             stream.writeSSE({
@@ -3608,7 +3675,7 @@ function runServerPrebuild(): Promise<{ ok: boolean; output: string }> {
   });
 }
 
-const runtimeHost = coreShellSupervised
+const defaultRuntimeHost = coreShellSupervised
   ? {
       async requestRestartWhenIdle(requestedByRoomId?: string) {
         if (coreRestartTimer) {
@@ -3638,7 +3705,35 @@ const runtimeHost = coreShellSupervised
       },
     }
   : null;
+
+const studioRouteCtx: StudioServerRouteContext = {
+  app,
+  engine,
+  prototypeRoot,
+  serverStartedAtMs,
+  isDevPrototype,
+  coreShellSupervised,
+  coreRestartExitCode: CORE_RESTART_EXIT_CODE,
+  isLocalDesktopRequest,
+  getActiveTurnCount: () => activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount(),
+  isBackendCodeStale,
+  runServerPrebuild,
+  requestGracefulShutdown: (reason, exitCode) => handleGracefulShutdown(reason, exitCode),
+};
+
+let runtimeHost = defaultRuntimeHost;
+for (const ext of studioExtensions) {
+  const customHost = ext.createCustomRuntimeHost?.(studioRouteCtx);
+  if (customHost) {
+    runtimeHost = customHost;
+    break;
+  }
+}
 engine.setRuntimeHost(runtimeHost);
+
+for (const ext of studioExtensions) {
+  ext.registerServerRoutes?.(studioRouteCtx);
+}
 
 // Dev-mode loopback endpoint: lets the web UI trigger a safe, prebuilt core hot-restart when idle.
 app.post("/api/dev/reload-core", async (c) => {
@@ -3703,6 +3798,7 @@ app.post("/api/mcp", async (c) => {
     defaultRoomId,
     defaultPersonaId,
     iosSimulatorPlugin,
+    studioExtensions,
     coreCapabilities,
     workspaceHost,
     runtimeHost,
@@ -5273,6 +5369,10 @@ const httpServer = serve({ fetch: app.fetch, port, hostname: bindHost }, (info) 
   sopMaintenance.start();
   lanListenerManager.sync(lanAccess.getConfig().enabled);
   sleepGuard.sync();
+  const queuedDispatchesResumed = workspaceHost?.reconcileQueuedDispatches() ?? 0;
+  if (queuedDispatchesResumed > 0) {
+    console.log(`[WorkspaceDispatch] reconciled ${queuedDispatchesResumed} queued dispatch room(s) on startup`);
+  }
   const hub = kernel.getHubSnapshot();
   const core = kernel.getUpstreamCoreStatus();
   const authPolicy = engine.authManager.getPolicy();
@@ -5303,11 +5403,19 @@ function handleGracefulShutdown(signal: string, exitCode = 0): void {
   if (shutdownStarted) return;
   shutdownStarted = true;
   stopPeriodicWhitelistReaper();
+  workspaceHost?.dispose();
   schedulerRunner.stop();
   sopMaintenance.stop();
   lanListenerManager.dispose();
   sleepGuard.dispose();
   iosSimulatorPlugin.disposeSync();
+  for (const ext of studioExtensions) {
+    try {
+      ext.disposeSync?.();
+    } catch {
+      // ignore extension cleanup errors
+    }
+  }
   coreCapabilities.dispose();
   disposePendingAgyAccountLogins();
   const stoppedServices = stopAllManagedServicesSync();

@@ -1,6 +1,20 @@
 import React from "react";
-import { AlarmClock, Brain, Gauge, MessageCircle, RefreshCw, Settings, Users } from "lucide-react";
+import {
+  AlarmClock,
+  Bot,
+  Brain,
+  Cpu,
+  Gauge,
+  MessageCircle,
+  Puzzle,
+  Radar,
+  RefreshCw,
+  Settings,
+  Users,
+} from "lucide-react";
 import type { HealthInfo } from "../api";
+import { STUDIO_UI_EXTENSIONS } from "../extensions/registry";
+import type { StudioUiExtensionIconName } from "../extensions/types";
 import { useAppPreferences } from "../preferences";
 import type { ScheduleIndicatorState } from "../plugins/scheduler";
 import {
@@ -18,6 +32,7 @@ interface ActivityRailProps {
   schedulerEnabled?: boolean;
   schedulerActive?: boolean;
   scheduleIndicator?: ScheduleIndicatorState | null;
+  extensionRailBadges?: Record<string, { label?: string; tone?: "emerald" | "amber" | "sky" | "rose" }>;
   health: HealthInfo | null;
   appUpdateState?: AppUpdateState | null;
   devReloading?: boolean;
@@ -42,6 +57,7 @@ export const ActivityRail = React.memo(function ActivityRail({
   schedulerEnabled = false,
   schedulerActive = false,
   scheduleIndicator = null,
+  extensionRailBadges,
   health,
   appUpdateState = null,
   devReloading = false,
@@ -109,9 +125,16 @@ export const ActivityRail = React.memo(function ActivityRail({
       active ? "tedcub-rail-btn--active" : ""
     }`;
 
+  const renderExtIcon = (icon: StudioUiExtensionIconName) => {
+    if (icon === "bot") return <Bot className="h-[19px] w-[19px]" />;
+    if (icon === "radar") return <Radar className="h-[19px] w-[19px]" />;
+    if (icon === "cpu") return <Cpu className="h-[19px] w-[19px]" />;
+    return <Puzzle className="h-[19px] w-[19px]" />;
+  };
+
   return (
     <nav
-      aria-label="Tedcub Navigation"
+      aria-label={`${health?.app?.name || "Tedcub"} Navigation`}
       onMouseDown={handleFramelessTopbarMouseDown}
       className={`tedcub-activity-rail flex h-full w-[76px] shrink-0 select-none flex-col items-center justify-between pb-4 ${
         isFramelessMac ? "pt-[52px]" : "pt-4"
@@ -119,7 +142,11 @@ export const ActivityRail = React.memo(function ActivityRail({
     >
       {/* Top: Brand Avatar (Dice Easter Egg) + Primary Views + Extensible Plugin Slot */}
       <div className="flex flex-col items-center gap-2.5">
-        <TedcubDiceAvatar language={language} />
+        <TedcubDiceAvatar
+          language={language}
+          brandName={health?.app?.name}
+          avatarUrl={health?.app?.avatarUrl}
+        />
 
         {/* 1. Chats */}
         <button
@@ -205,6 +232,39 @@ export const ActivityRail = React.memo(function ActivityRail({
         >
           <Brain className="h-[19px] w-[19px]" />
         </button>
+
+        {/* Opt-in downstream Studio extension rail items (empty in mainline Tedcub) */}
+        {STUDIO_UI_EXTENSIONS.flatMap((ext) => ext.railItems || []).map((item) => {
+          const label = language === "en" ? item.labelEn : item.labelZh;
+          const badge = extensionRailBadges?.[item.id];
+          const dotColor =
+            badge?.tone === "rose"
+              ? "bg-rose-500"
+              : badge?.tone === "amber"
+                ? "bg-amber-500"
+                : badge?.tone === "sky"
+                  ? "bg-sky-500"
+                  : "bg-emerald-500";
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => onSelectRail(item.id)}
+              title={badge?.label ? `${label} (${badge.label})` : label}
+              aria-label={label}
+              aria-pressed={activeRail === item.id && !schedulerActive}
+              className={navBtnCls(activeRail === item.id && !schedulerActive)}
+            >
+              {renderExtIcon(item.icon)}
+              {badge ? (
+                <span
+                  className={`absolute right-1.5 top-1.5 h-2 w-2 rounded-full ${dotColor}`}
+                  aria-hidden="true"
+                />
+              ) : null}
+            </button>
+          );
+        })}
       </div>
 
       {/* Bottom: Dev Reload (dev source mode only) + Settings Gear */}

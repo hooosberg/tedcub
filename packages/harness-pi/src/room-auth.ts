@@ -109,8 +109,11 @@ export function resolveEffectiveRoomAuth(
   ]);
   const basePolicy = createPresetPolicy(preset, mergedDirs);
 
-  // Global security baselines (deniedPaths + hard-deny / high-risk command rules) are always inherited
-  // by every room policy so switching a room to `full-auto` can never strip global safety rules.
+  // Global security baselines:
+  // - Hard-deny (`action === "deny"`) rules (root/home/asset/workspace wipes & physical disk wipes,
+  //   plus custom user blacklists) are ALWAYS inherited across all 3 presets (including `full-auto`).
+  // - Tier 2 interactive high-risk (`ask`) rules (`sudo *`, `dd if=*`, `git push --force*`) are
+  //   inherited ONLY by `readonly` and `workspace` ("审批执行"), NEVER injected into `full-auto`.
   const mergedDeniedPaths = Array.from(
     new Set([...basePolicy.deniedPaths, ...(defaultPolicy.deniedPaths || [])]),
   );
@@ -119,7 +122,9 @@ export function resolveEffectiveRoomAuth(
   );
   const mergedCommandRules = [...basePolicy.commandRules];
   for (const r of defaultPolicy.commandRules || []) {
-    if (r.action === "deny" || isConfirmableHighRiskCommandRule(r)) {
+    const shouldInherit =
+      r.action === "deny" || (preset !== "full-auto" && isConfirmableHighRiskCommandRule(r));
+    if (shouldInherit) {
       const key = `${r.pattern.trim().toLowerCase()}::${r.action}`;
       if (!existingRuleKeys.has(key)) {
         existingRuleKeys.add(key);
@@ -243,17 +248,28 @@ export function updateRoomAuthState(
   }
 
   if (patch.reset) {
+    const prevResetPreset: RoomAuthPreset =
+      (room.authState ?? (room.parentGroupId ? kernel.getRoom(room.parentGroupId)?.authState : undefined))
+        ?.preset || defaultPolicy.preset;
+    const targetResetPreset: RoomAuthPreset = patch.preset || defaultPolicy.preset;
+    const RESET_RANK: Record<RoomAuthPreset, number> = { readonly: 0, workspace: 1, "full-auto": 2 };
     authManager.clearSessionGrants(roomId);
+    if (RESET_RANK[targetResetPreset] < RESET_RANK[prevResetPreset]) {
+      authManager.cancelPendingForRoom(roomId);
+    }
     // Reset restores safe defaults but never silently demotes a manager (promotion is a separate boss decision).
     const keepOrchestrate = room.authState?.capabilities?.orchestrate;
     const updated = kernel.updateRoom(roomId, {
       authState: {
-        preset: patch.preset || defaultPolicy.preset,
+        preset: targetResetPreset,
         ...(keepOrchestrate ? { capabilities: { orchestrate: keepOrchestrate } } : {}),
         autoBindFocusDir: true,
         updatedAt: now,
       },
     });
+    if (RESET_RANK[targetResetPreset] >= RESET_RANK[prevResetPreset]) {
+      authManager.reconcilePendingForRoom(roomId);
+    }
     const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
     const liveGrants = authManager.listSessionGrants(updated.id);
     return {
@@ -279,6 +295,7 @@ export function updateRoomAuthState(
     "full-auto": 2,
   };
   const presetDowngraded = presetChanged && PRESET_RANK[nextPreset] < PRESET_RANK[prevPreset];
+  const presetUpgraded = presetChanged && PRESET_RANK[nextPreset] > PRESET_RANK[prevPreset];
   const keptOrchestrate = base?.capabilities?.orchestrate;
   let nextCapabilities: Partial<Record<RoomAuthCapability, RoomAuthAction>> | undefined =
     presetChanged
@@ -353,6 +370,11 @@ export function updateRoomAuthState(
   };
 
   const updated = kernel.updateRoom(roomId, { authState: nextState });
+  if (presetUpgraded || patch.capabilities || patch.addDirectory || patch.allowedDirectories) {
+    // When a room is upgraded (e.g. `workspace` -> `full-auto`) or explicitly granted a folder/capability
+    // while an interactive approval card is waiting, auto-resolve any now-permitted pending request in 0ms!
+    authManager.reconcilePendingForRoom(roomId);
+  }
   const snapshot = resolveEffectiveRoomAuth(kernel, defaultPolicy, updated.id)!;
   const liveGrants = authManager.listSessionGrants(updated.id);
   return {

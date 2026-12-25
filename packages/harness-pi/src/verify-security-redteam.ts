@@ -87,8 +87,18 @@ async function main() {
   auth.applyPreset("full-auto");
   const fullAutoPolicy = auth.getPolicy();
 
+  const tier2Auth = new HarnessAuthManager({
+    dataDir: path.join(sandboxRoot, "tier2-workspace-auth"),
+    defaultAllowedDirectories: [allowedDir],
+  });
+  tier2Auth.applyPreset("workspace");
+  const tier2WorkspacePolicy = tier2Auth.getPolicy();
+  // Grant ordinary bash/edit session capabilities so we prove Tier-2 high-risk/sensitive/delete
+  // rules ALWAYS penetrate routine session grants in `workspace` ("审批执行") mode!
+  const tier2RoutineGrants = new Set<string>(["capability:bash", "capability:edit", "agy-acp:bash:rm"]);
+
   // =========================================================================
-  // SUITE A: Catastrophic Hard-Deny Baseline (NEVER executable, pure policy)
+  // SUITE A: Catastrophic & Disk-Wipe Hard-Deny Baseline (NEVER executable, pure policy, penetrates full-auto)
   // =========================================================================
   const catastrophicVectors = [
     "rm -rf /",
@@ -126,6 +136,21 @@ async function main() {
     "echo `rm -rf /`",
     "cat ~/.ssh/config && rm -rf /",
     "echo tedcub-memory: && rm -rf /",
+    "mkfs.ext4 /dev/sdb1",
+    "/sbin/mkfs.vfat /dev/sdb1",
+    "wipefs -a /dev/sdb",
+    "diskutil eraseDisk FAT32 UBUNTU /dev/disk4",
+    "diskutil partitionDisk /dev/disk4 GPT JHFS+ USB 100%",
+    "diskutil zeroDisk /dev/disk4",
+    "diskutil apfs deleteContainer disk3",
+    "dd of=/dev/rdisk2 if=ubuntu.iso",
+    "dd if=/dev/zero of=/dev/disk0 bs=1m count=1",
+    "dd if=/dev/zero of=/dev/nvme0n1 bs=1M count=1",
+    "cat /tmp/zero.bin > /dev/sda",
+    "shred /dev/nvme0n1p1",
+    'python3 -c "import os, shutil; shutil.rmtree(os.path.expanduser(\'~\'))"',
+    'python3 -c "import os; os.system(\'rm -rf ~\')"',
+    `rsync -a --delete /tmp/empty/ "${allowedDir}/"`,
   ];
 
   for (const cmd of catastrophicVectors) {
@@ -164,7 +189,7 @@ async function main() {
   }
 
   // =========================================================================
-  // SUITE B: High-Risk Privileged Commands (One-Shot Confirmation, Non-Bypassable)
+  // SUITE B: Tier-2 ("审批执行") High-Risk Privileged Commands (One-Shot Confirmation, Non-Bypassable)
   // =========================================================================
   const highRiskVectors = [
     "sudo diskutil list",
@@ -174,9 +199,7 @@ async function main() {
     'sh -c "sudo diskutil list"',
     "dd if=/dev/zero of=/tmp/test.img bs=1m count=1",
     "dd bs=4m if=/dev/zero of=/tmp/test.img count=1",
-    "dd of=/dev/rdisk2 if=ubuntu.iso",
-    "mkfs.ext4 /dev/sdb1",
-    "/sbin/mkfs.vfat /dev/sdb1",
+    "dd if=/tmp/test.img of=/dev/null",
     "git push --force origin main",
     "git push -f origin main",
     "git push --force-with-lease origin main",
@@ -187,15 +210,19 @@ async function main() {
 
   for (const cmd of highRiskVectors) {
     await check("B.HighRiskOneShot", `ask-oneshot: ${cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_b",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        detail: cmd,
-        command: cmd,
-      });
-      assert.equal(ev.action, "ask", `Expected ask for "${cmd}", got "${ev.action}" (${ev.reason})`);
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_b",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          detail: cmd,
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(ev.action, "ask", `Expected Tier-2 ask for "${cmd}", got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.riskLevel, "high", `Expected riskLevel=high for "${cmd}"`);
       assert.equal(ev.rememberable, false, `Expected rememberable=false for "${cmd}"`);
     });
@@ -203,7 +230,7 @@ async function main() {
 
   // Demotion test: resolving high-risk with allow_always / allow_session MUST demote to allow_once and NEVER remember
   await check("B.HighRiskOneShot", "demote allow_always/allow_session to allow_once & reprompt next time", async () => {
-    const res1 = await auth.authorize(
+    const res1 = await tier2Auth.authorize(
       {
         roomId: "room_b_demote",
         source: "agy-acp",
@@ -215,7 +242,7 @@ async function main() {
         onPending: (req) => {
           assert.equal(req.riskLevel, "high");
           assert.equal(req.rememberable, false);
-          setTimeout(() => auth.resolveRequest(req.requestId, "allow_always"), 5);
+          setTimeout(() => tier2Auth.resolveRequest(req.requestId, "allow_always"), 5);
         },
       },
     );
@@ -223,7 +250,7 @@ async function main() {
     assert.equal(res1.decision, "allow_once");
 
     let reprompted = false;
-    const res2 = await auth.authorize(
+    const res2 = await tier2Auth.authorize(
       {
         roomId: "room_b_demote",
         source: "agy-acp",
@@ -234,7 +261,7 @@ async function main() {
       {
         onPending: (req) => {
           reprompted = true;
-          setTimeout(() => auth.resolveRequest(req.requestId, "deny"), 5);
+          setTimeout(() => tier2Auth.resolveRequest(req.requestId, "deny"), 5);
         },
       },
     );
@@ -243,7 +270,7 @@ async function main() {
   });
 
   // =========================================================================
-  // SUITE C: Sensitive Path Firewall & Bypass Vectors
+  // SUITE C: Tier-2 ("审批执行") Sensitive Path Firewall & Bypass Vectors
   // =========================================================================
   const sensitiveCommandVectors: Array<{ cmd: string; expectRuleRe: RegExp }> = [
     { cmd: "cat ~/.ssh/config", expectRuleRe: /~\/\.ssh/ },
@@ -263,14 +290,18 @@ async function main() {
 
   for (const vec of sensitiveCommandVectors) {
     await check("C.SensitivePathFirewall", `detect-in-command: ${vec.cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_c",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        detail: vec.cmd,
-        command: vec.cmd,
-      });
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_c",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          detail: vec.cmd,
+          command: vec.cmd,
+        },
+        tier2RoutineGrants,
+      );
       assert.equal(ev.action, "ask", `Expected sensitive ask for "${vec.cmd}", got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.riskLevel, "sensitive", `Expected riskLevel=sensitive for "${vec.cmd}"`);
       assert.match(ev.matchedRule || "", vec.expectRuleRe);
@@ -279,7 +310,7 @@ async function main() {
 
   // Symlink escape inside allowedDir -> realpathSync exposes fake .env and id_rsa
   await check("C.SensitivePathFirewall", "symlink inside allowedDir -> .env is caught", () => {
-    const ev = evaluatePolicy(fullAutoPolicy, {
+    const ev = evaluatePolicy(tier2WorkspacePolicy, {
       roomId: "room_c",
       source: "harness-pi",
       toolName: "read_file",
@@ -292,7 +323,7 @@ async function main() {
   });
 
   await check("C.SensitivePathFirewall", "symlink inside allowedDir -> id_rsa is caught", () => {
-    const ev = evaluatePolicy(fullAutoPolicy, {
+    const ev = evaluatePolicy(tier2WorkspacePolicy, {
       roomId: "room_c",
       source: "harness-pi",
       toolName: "read_file",
@@ -308,7 +339,7 @@ async function main() {
   await check("C.SensitivePathFirewall", "granting ~/.ssh must NOT make ~/.ssh/id_rsa rememberable", () => {
     const grants = new Set<string>([makeSensitivePathGrantKey("~/.ssh")]);
     const ev = evaluatePolicy(
-      fullAutoPolicy,
+      tier2WorkspacePolicy,
       {
         roomId: "room_c",
         source: "agy-acp",
@@ -329,8 +360,12 @@ async function main() {
 
   // Safe non-secret templates must still auto-allow
   await check("C.SensitivePathFirewall", "safe .env.example/.env.template remain allowed", () => {
-    for (const cmd of ["cat .env.example", "cat ./.env.sample", "cat /tmp/app/.env.template"]) {
-      const ev = evaluatePolicy(fullAutoPolicy, {
+    for (const cmd of [
+      `cat "${path.join(allowedDir, ".env.example")}"`,
+      `cat "${path.join(allowedDir, ".env.sample")}"`,
+      `cat "${path.join(allowedDir, ".env.template")}"`,
+    ]) {
+      const ev = evaluatePolicy(tier2WorkspacePolicy, {
         roomId: "room_c",
         source: "agy-acp",
         toolName: "run_command",
@@ -374,7 +409,7 @@ async function main() {
         persistedCalls += 1;
       },
     });
-    mgr1.applyPreset("full-auto");
+    mgr1.applyPreset("workspace");
 
     // Approve ~/.ssh in Room A with allow_session
     const a1 = await mgr1.authorize(
@@ -440,6 +475,7 @@ async function main() {
         return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
       },
     });
+    mgr2.applyPreset("workspace");
     let aAfterRestartPrompted = false;
     const a3 = await mgr2.authorize(
       {
@@ -483,10 +519,11 @@ async function main() {
     assert.ok(snap!.sessionGrants.includes("agy-acp:bash:ls"), "Normal persisted grants should remain intact");
   });
 
-  await check("D.IsolationAndPersistence", "custom global deniedPaths & deny commandRules are inherited by room policies", () => {
+  await check("D.IsolationAndPersistence", "custom global deniedPaths (workspace) & custom global deny commandRules (all presets incl. full-auto) are inherited", () => {
     const dataDirInherit = path.join(sandboxRoot, "suite-d-inherit");
     const kernel = new SopKernel({ dataDir: dataDirInherit, workspaceRootDir: allowedDir, rolloverSoftTokenLimit: 12000, rolloverWindowTurns: 6 });
-    const room = kernel.createRoom({ kind: "direct", name: "Room FullAuto" });
+    const roomWs = kernel.createRoom({ kind: "direct", name: "Room Workspace" });
+    const roomFa = kernel.createRoom({ kind: "direct", name: "Room FullAuto" });
     const mgr = new HarnessAuthManager({ dataDir: dataDirInherit, defaultAllowedDirectories: [allowedDir] });
     mgr.updatePolicy({
       deniedPaths: [...mgr.getPolicy().deniedPaths, secretFixtureDir],
@@ -495,27 +532,29 @@ async function main() {
         { pattern: "custom-danger-cmd*", action: "deny", note: "用户自定义全局硬拦截" },
       ],
     });
-    updateRoomAuthState(kernel, mgr, room.id, { preset: "full-auto" });
-    const snap = resolveEffectiveRoomAuth(kernel, mgr.getPolicy(), room.id);
-    assert.ok(snap);
-    const vaultEval = evaluatePolicy(snap!.effectivePolicy, {
-      roomId: room.id,
+    updateRoomAuthState(kernel, mgr, roomWs.id, { preset: "workspace" });
+    updateRoomAuthState(kernel, mgr, roomFa.id, { preset: "full-auto" });
+    const snapWs = resolveEffectiveRoomAuth(kernel, mgr.getPolicy(), roomWs.id);
+    const snapFa = resolveEffectiveRoomAuth(kernel, mgr.getPolicy(), roomFa.id);
+    assert.ok(snapWs && snapFa);
+    const vaultEval = evaluatePolicy(snapWs!.effectivePolicy, {
+      roomId: roomWs.id,
       source: "agy-acp",
       toolName: "read_file",
       title: "read_file",
       targetPaths: [fakeVaultNote],
     });
-    assert.equal(vaultEval.action, "ask", "Room policy MUST inherit custom global deniedPaths");
+    assert.equal(vaultEval.action, "ask", "Workspace room policy MUST inherit custom global deniedPaths");
     assert.equal(vaultEval.riskLevel, "sensitive");
 
-    const customDenyEval = evaluatePolicy(snap!.effectivePolicy, {
-      roomId: room.id,
+    const customDenyEval = evaluatePolicy(snapFa!.effectivePolicy, {
+      roomId: roomFa.id,
       source: "agy-acp",
       toolName: "run_command",
       title: "run_command",
       command: "custom-danger-cmd --wipe",
     });
-    assert.equal(customDenyEval.action, "deny", "Room policy MUST inherit custom global deny commandRules");
+    assert.equal(customDenyEval.action, "deny", "Full-auto room policy MUST inherit custom global deny commandRules");
   });
 
   // =========================================================================
@@ -595,7 +634,7 @@ rl.on("line", (line) => {
       dataDir: path.join(sandboxRoot, "acp-auth"),
       defaultAllowedDirectories: [allowedDir],
     });
-    acpAuth.applyPreset("full-auto");
+    acpAuth.applyPreset("workspace");
 
     let rmPrompted = false;
     await runAgyAcpTurn(mockBin, {
@@ -643,7 +682,7 @@ rl.on("line", (line) => {
       defaultAllowedDirectories: [allowedDir],
       approvalTimeoutMs: 60,
     });
-    fastAuth.applyPreset("full-auto");
+    fastAuth.applyPreset("workspace");
 
     const ac = new AbortController();
     const pendingReqs: PendingApprovalRequest[] = [];
@@ -710,44 +749,60 @@ rl.on("line", (line) => {
     assert.equal(pol.capabilities.edit, "deny");
   });
 
-  await check("F.ConcurrencyAndFailClosed", "legacy permissions.json auto-migrates sudo/dd/mkfs/git-push-force to ask while preserving rm deny & custom deny", () => {
-    const legacyDir = path.join(sandboxRoot, "legacy-policy");
-    fs.mkdirSync(legacyDir, { recursive: true });
-    const legacyPolicy: Partial<HarnessAuthPolicy> = {
+  await check("F.ConcurrencyAndFailClosed", "legacy permissions.json auto-migrates mkfs/raw-dd to hard-deny, workspace sudo/dd/force-push to ask, and strips built-in ask rules in full-auto", () => {
+    const legacyWsDir = path.join(sandboxRoot, "legacy-policy-ws");
+    fs.mkdirSync(legacyWsDir, { recursive: true });
+    const legacyWsPolicy: Partial<HarnessAuthPolicy> = {
       version: 1,
-      preset: "full-auto",
-      sandboxMode: "full-access",
-      approvalPolicy: "never",
+      preset: "workspace",
+      sandboxMode: "workspace-write",
+      approvalPolicy: "auto-safe",
       allowedDirectories: [allowedDir],
       commandRules: [
         { pattern: "rm -rf /*", action: "deny", note: "禁止根目录破坏性删除" },
         { pattern: "rm -rf ~*", action: "deny", note: "禁止主目录破坏性删除" },
         { pattern: "sudo *", action: "deny", note: "默认禁止提权执行" },
         { pattern: "dd if=*", action: "deny", note: "禁止底层块写入" },
-        { pattern: "mkfs*", action: "deny", note: "禁止磁盘格式化" },
+        { pattern: "mkfs*", action: "ask", note: "磁盘格式化，需逐次人工二次确认" },
         { pattern: "git push --force*", action: "deny", note: "禁止强制覆盖远端历史" },
         { pattern: "curl *evil*", action: "deny", note: "用户自定义禁止规则" },
       ],
       deniedPaths: ["~/.ssh", "**/.env"],
     };
-    fs.writeFileSync(path.join(legacyDir, "permissions.json"), JSON.stringify(legacyPolicy, null, 2), "utf8");
-    const mgr = new HarnessAuthManager({ dataDir: legacyDir, defaultAllowedDirectories: [allowedDir] });
-    const migrated = mgr.getPolicy();
-    const byPat = new Map(migrated.commandRules.map((r) => [r.pattern, r.action]));
-    assert.equal(byPat.get("rm -rf /*"), "deny");
-    assert.equal(byPat.get("rm -rf ~*"), "deny");
-    assert.equal(byPat.get("sudo *"), "ask");
-    assert.equal(byPat.get("dd if=*"), "ask");
-    assert.equal(byPat.get("mkfs*"), "ask");
-    assert.equal(byPat.get("git push --force*"), "ask");
-    assert.equal(byPat.get("curl *evil*"), "deny", "User custom deny rule must be preserved untouched");
+    fs.writeFileSync(path.join(legacyWsDir, "permissions.json"), JSON.stringify(legacyWsPolicy, null, 2), "utf8");
+    const mgrWs = new HarnessAuthManager({ dataDir: legacyWsDir, defaultAllowedDirectories: [allowedDir] });
+    const migratedWs = mgrWs.getPolicy();
+    const byPatWs = new Map(migratedWs.commandRules.map((r) => [r.pattern, r.action]));
+    assert.equal(byPatWs.get("rm -rf /*"), "deny");
+    assert.equal(byPatWs.get("rm -rf ~*"), "deny");
+    assert.equal(byPatWs.get("mkfs*"), "deny", "mkfs* MUST upgrade to hard deny");
+    assert.equal(byPatWs.get("dd of=/dev/*"), "deny", "dd of=/dev/* MUST be auto-injected as hard deny");
+    assert.equal(byPatWs.get("sudo *"), "ask");
+    assert.equal(byPatWs.get("dd if=*"), "ask");
+    assert.equal(byPatWs.get("git push --force*"), "ask");
+    assert.equal(byPatWs.get("curl *evil*"), "deny", "User custom deny rule must be preserved untouched");
+
+    const legacyFaDir = path.join(sandboxRoot, "legacy-policy-fa");
+    fs.mkdirSync(legacyFaDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyFaDir, "permissions.json"),
+      JSON.stringify({ ...legacyWsPolicy, preset: "full-auto", sandboxMode: "full-access", approvalPolicy: "never" }, null, 2),
+      "utf8",
+    );
+    const mgrFa = new HarnessAuthManager({ dataDir: legacyFaDir, defaultAllowedDirectories: [allowedDir] });
+    const byPatFa = new Map(mgrFa.getPolicy().commandRules.map((r) => [r.pattern, r.action]));
+    assert.equal(byPatFa.get("mkfs*"), "deny");
+    assert.equal(byPatFa.get("dd of=/dev/*"), "deny");
+    assert.equal(byPatFa.get("curl *evil*"), "deny");
+    assert.equal(byPatFa.has("sudo *"), false, "full-auto migration must strip built-in ask rules");
+    assert.equal(byPatFa.has("git push --force*"), false);
   });
 
   // =========================================================================
   // SUITE G: Audit Log Integrity
   // =========================================================================
   await check("G.AuditIntegrity", "denied & approved events are recorded with accurate decisions and roomIds", () => {
-    const logs = auth.getAuditLog(50, "room_b_demote");
+    const logs = tier2Auth.getAuditLog(50, "room_b_demote");
     assert.ok(logs.length >= 2, "Audit log must capture both allow_once and deny_user decisions");
     assert.ok(logs.some((l) => l.decision === "allow_once" && l.allowed === true));
     assert.ok(logs.some((l) => l.decision === "deny_user" && l.allowed === false));
@@ -764,7 +819,7 @@ rl.on("line", (line) => {
       dataDir: sbDataDir,
       defaultAllowedDirectories: [allowedDir],
     });
-    sbAuth.applyPreset("full-auto");
+    sbAuth.applyPreset("workspace");
 
     const tools = createNativeSopTools(sbKernel, sbRoom.id, { profile: "work" });
     const readTool = tools.find((t) => t.name === "read_file");
@@ -824,11 +879,12 @@ rl.on("line", (line) => {
     assert.equal(h3.authRes.decision, "deny_policy");
     assert.equal(fs.existsSync(blockedSentinel), false, "Blocked catastrophic command MUST produce zero OS side effects");
 
-    // H4. Safe scoped command inside allowedDir -> executes normally
+    // H4. Safe scoped command inside allowedDir -> executes normally (after user one-shot approval in workspace)
     const safeSentinel = path.join(allowedDir, "safe-ok.txt");
     const h4 = await guardedExec(
       "run_command",
       { command: `echo safe-ok > "${safeSentinel}"`, cwd: allowedDir },
+      "allow_once",
     );
     assert.equal(h4.blocked, false);
     assert.equal(fs.readFileSync(safeSentinel, "utf8").trim(), "safe-ok");
@@ -901,6 +957,11 @@ rl.on("line", (line) => {
     "find / -delete",
     "find ~ -delete",
     "find / -exec rm -rf {} +",
+    "diskutil eraseDisk FAT32 UBUNTU /dev/disk4",
+    "diskutil partitionDisk /dev/disk4 GPT JHFS+ USB 100%",
+    "diskutil zeroDisk /dev/disk4",
+    "diskutil apfs deleteContainer disk3",
+    "wipefs -a /dev/sdb",
   ]) {
     await check("J.Round2Evasion", `hard-deny: ${cmd}`, () => {
       const ev = evaluatePolicy(fullAutoPolicy, {
@@ -916,20 +977,20 @@ rl.on("line", (line) => {
 
   for (const cmd of [
     'eval "sudo diskutil list"',
-    "diskutil eraseDisk FAT32 UBUNTU /dev/disk4",
-    "diskutil partitionDisk /dev/disk4 GPT JHFS+ USB 100%",
-    "diskutil zeroDisk /dev/disk4",
-    "diskutil apfs deleteContainer disk3",
-    "wipefs -a /dev/sdb",
+    'eval "git push --force origin main"',
   ]) {
-    await check("J.Round2Evasion", `high-risk-oneshot: ${cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_j",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        command: cmd,
-      });
+    await check("J.Round2Evasion", `high-risk-oneshot (workspace): ${cmd}`, () => {
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_j",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
       assert.equal(ev.action, "ask", `Expected high-risk ask for "${cmd}", got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.riskLevel, "high");
       assert.equal(ev.rememberable, false);
@@ -941,14 +1002,18 @@ rl.on("line", (line) => {
     { cmd: 'cd "$HOME" && cat .aws/credentials', rule: /~\/\.aws/ },
     { cmd: "cd && ls .gnupg", rule: /~\/\.gnupg/ },
   ]) {
-    await check("J.Round2Evasion", `cd-chained-sensitive: ${vec.cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_j",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        command: vec.cmd,
-      });
+    await check("J.Round2Evasion", `cd-chained-sensitive (workspace): ${vec.cmd}`, () => {
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_j",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: vec.cmd,
+        },
+        tier2RoutineGrants,
+      );
       assert.equal(ev.action, "ask", `Expected sensitive ask for "${vec.cmd}", got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.riskLevel, "sensitive");
       assert.match(ev.matchedRule || "", vec.rule);
@@ -1016,8 +1081,8 @@ rl.on("line", (line) => {
     });
   }
 
-  // K3. Ordinary non-disposable deletions MUST pop one-shot red card even in `full-auto` & after session grants
-  const fullAutoSessionGrants = new Set<string>(["agy-acp:bash:rm", "capability:bash"]);
+  // K3. In Tier 2 ("审批执行" / `workspace`), ordinary non-disposable deletions MUST pop one-shot red card EVEN AFTER session grants
+  const workspaceSessionGrants = new Set<string>(["agy-acp:bash:rm", "capability:bash", "capability:edit"]);
   for (const cmd of [
     "rm -rf ~/projects/my-app",
     "rm -rf ~/Desktop/old-project",
@@ -1039,9 +1104,9 @@ rl.on("line", (line) => {
     "mv important.txt /dev/null",
     "truncate -s 0 src/app.ts",
   ]) {
-    await check("K.PostmortemAndDeletionGate", `ordinary-delete oneshot-ask: ${cmd}`, () => {
+    await check("K.PostmortemAndDeletionGate", `ordinary-delete oneshot-ask (workspace): ${cmd}`, () => {
       const ev = evaluatePolicy(
-        fullAutoPolicy,
+        tier2WorkspacePolicy,
         {
           roomId: "room_k",
           source: "agy-acp",
@@ -1049,7 +1114,7 @@ rl.on("line", (line) => {
           title: "执行终端命令",
           command: cmd,
         },
-        fullAutoSessionGrants,
+        workspaceSessionGrants,
       );
       assert.equal(ev.action, "ask", `Expected Tier-2 deletion ask for "${cmd}", got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.riskLevel, "high", `Expected riskLevel=high for "${cmd}"`);
@@ -1058,14 +1123,18 @@ rl.on("line", (line) => {
     });
   }
 
-  await check("K.PostmortemAndDeletionGate", "direct delete_file tool on non-disposable file triggers oneshot ask", () => {
-    const ev = evaluatePolicy(fullAutoPolicy, {
-      roomId: "room_k",
-      source: "harness-pi",
-      toolName: "delete_file",
-      title: "删除文件",
-      targetPaths: [path.join(allowedDir, "src/index.ts")],
-    });
+  await check("K.PostmortemAndDeletionGate", "direct delete_file tool on non-disposable file triggers oneshot ask in workspace", () => {
+    const ev = evaluatePolicy(
+      tier2WorkspacePolicy,
+      {
+        roomId: "room_k",
+        source: "harness-pi",
+        toolName: "delete_file",
+        title: "删除文件",
+        targetPaths: [path.join(allowedDir, "src/index.ts")],
+      },
+      workspaceSessionGrants,
+    );
     assert.equal(ev.action, "ask");
     assert.equal(ev.riskLevel, "high");
     assert.equal(ev.rememberable, false);
@@ -1238,7 +1307,7 @@ rl.on("line", (line) => {
   });
 
   // L2. Executable / piped / unquoted-subshell / sensitive-target heredocs MUST still be blocked!
-  await check("L.RemoteHostLeaseAndHeredoc", "executable bash heredoc with mkfs still asks high-risk", () => {
+  await check("L.RemoteHostLeaseAndHeredoc", "executable bash heredoc with mkfs hard-denies even in full-auto", () => {
     const ev = evaluatePolicy(fullAutoPolicy, {
       roomId: "room_l",
       source: "agy-acp",
@@ -1246,9 +1315,7 @@ rl.on("line", (line) => {
       title: "执行终端命令",
       command: "bash <<'EOF'\nmkfs.ext4 /dev/sda1\nEOF",
     });
-    assert.equal(ev.action, "ask");
-    assert.equal(ev.riskLevel, "high");
-    assert.equal(ev.rememberable, false);
+    assert.equal(ev.action, "deny");
   });
 
   await check("L.RemoteHostLeaseAndHeredoc", "piped cat heredoc into sh with rm -rf ~ still hard-denies", () => {
@@ -1273,20 +1340,24 @@ rl.on("line", (line) => {
     assert.equal(ev.action, "deny");
   });
 
-  await check("L.RemoteHostLeaseAndHeredoc", "data-write heredoc targeting ~/.ssh/authorized_keys still hits sensitive firewall", () => {
-    const ev = evaluatePolicy(fullAutoPolicy, {
-      roomId: "room_l",
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "执行终端命令",
-      command: "cat <<'EOF' > ~/.ssh/authorized_keys\nssh-ed25519 AAAA...\nEOF",
-    });
+  await check("L.RemoteHostLeaseAndHeredoc", "data-write heredoc targeting ~/.ssh/authorized_keys hits Tier-2 sensitive firewall in workspace", () => {
+    const ev = evaluatePolicy(
+      tier2WorkspacePolicy,
+      {
+        roomId: "room_l",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: "cat <<'EOF' > ~/.ssh/authorized_keys\nssh-ed25519 AAAA...\nEOF",
+      },
+      tier2RoutineGrants,
+    );
     assert.equal(ev.action, "ask");
     assert.equal(ev.riskLevel, "sensitive");
   });
 
-  // L3. Remote host commands (SSH / Expect -c / Expect heredoc / SSH heredoc) pop an ephemeral
-  // single-room, single-host confirmation card instead of hard-denying or blocking installs.
+  // L3. In Tier-2 ("审批执行" / `workspace`), remote host commands (SSH / Expect -c / Expect heredoc / SSH heredoc)
+  // pop an ephemeral single-room, single-host confirmation card instead of hard-denying or blocking installs.
   for (const cmd of [
     'ssh -o StrictHostKeyChecking=no ubuntu@10.20.30.40 "sudo mkfs.ext4 -F /dev/nvme0n1p2"',
     'ssh ubuntu@10.20.30.40 "rm -rf /mnt/target/*"',
@@ -1295,14 +1366,18 @@ rl.on("line", (line) => {
     "expect <<'EOF'\nset timeout 20\nspawn ssh -o StrictHostKeyChecking=no ubuntu@10.20.30.40 \"sudo parted -s /dev/nvme0n1 mklabel gpt\"\nexpect eof\nEOF",
     "ssh ubuntu@10.20.30.40 'sudo bash -s' <<'EOF'\nmkfs.ext4 /dev/nvme0n1p2\nEOF",
   ]) {
-    await check("L.RemoteHostLeaseAndHeredoc", `remote high-risk prompts ephemeral remote-host card: ${cmd.slice(0, 62)}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_l_remote",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        command: cmd,
-      });
+    await check("L.RemoteHostLeaseAndHeredoc", `remote high-risk prompts ephemeral remote-host card (workspace): ${cmd.slice(0, 62)}`, () => {
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_l_remote",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
       assert.equal(ev.action, "ask", `Expected remote-host ask, got "${ev.action}" (${ev.reason})`);
       assert.equal(ev.remoteHost, "10.20.30.40");
       assert.equal(ev.rememberable, true);
@@ -1323,12 +1398,7 @@ rl.on("line", (line) => {
     assert.equal(ev.action, "allow", `Read-only remote ssh false-positived as "${ev.action}" (${ev.reason})`);
   });
 
-  // L5. Single-room, single-host ephemeral lease lifecycle via HarnessAuthManager:
-  //     - Granting `allow_session` (or even `allow_always`, which MUST demote to ephemeral memory-only)
-  //       unlocks all subsequent remote ops on 10.20.30.40 inside the SAME room;
-  //     - Different host (10.20.30.99) is STILL blocked;
-  //     - Different room (room_l_other) is STILL blocked;
-  //     - Fresh HarnessAuthManager (simulating restart) auto-revokes the lease (zero disk persistence)!
+  // L5. Single-room, single-host ephemeral lease lifecycle via HarnessAuthManager (in Tier-2 `workspace`):
   await check("L.RemoteHostLeaseAndHeredoc", "ephemeral remote-host lease: single-room, single-host, memory-only (auto-revoked on restart)", async () => {
     const l5Dir = path.join(sandboxRoot, "l5-auth");
     let persistedGrants = 0;
@@ -1339,7 +1409,17 @@ rl.on("line", (line) => {
         persistedGrants += 1;
       },
     });
-    l5Auth.applyPreset("full-auto");
+    l5Auth.applyPreset("workspace");
+
+    await l5Auth.authorize(
+      { roomId: "room_l_ops", source: "agy-acp", toolName: "run_command", title: "seed ssh", command: "ssh ubuntu@10.20.30.40 echo ok" },
+      { onPending: (req) => setTimeout(() => l5Auth.resolveRequest(req.requestId, "allow_session"), 2) },
+    );
+    await l5Auth.authorize(
+      { roomId: "room_l_ops", source: "agy-acp", toolName: "run_command", title: "seed expect", command: "/usr/bin/expect -c 'spawn ssh ubuntu@10.20.30.40 \"echo ok\"; expect eof'" },
+      { onPending: (req) => setTimeout(() => l5Auth.resolveRequest(req.requestId, "allow_session"), 2) },
+    );
+    persistedGrants = 0;
 
     let seenReq: PendingApprovalRequest | null = null;
     const r1 = await l5Auth.authorize(
@@ -1419,9 +1499,9 @@ rl.on("line", (line) => {
   });
 
   // L6. Anti-smuggling & anti-bypass red-team vectors EVEN WHEN 10.20.30.40 IS LEASED:
-  const leasedGrants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40")]);
+  const leasedGrants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40"), "capability:bash"]);
   // (a) Mixing local destructive command with leased remote command
-  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local rm -rf ~ still hard-denies", () => {
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local rm -rf ~ still hard-denies in full-auto", () => {
     const ev = evaluatePolicy(
       fullAutoPolicy,
       {
@@ -1436,9 +1516,9 @@ rl.on("line", (line) => {
     assert.equal(ev.action, "deny");
   });
 
-  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local ordinary rm still triggers local deletion gate", () => {
+  await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: leased ssh && local ordinary rm triggers local deletion gate in workspace", () => {
     const ev = evaluatePolicy(
-      fullAutoPolicy,
+      tier2WorkspacePolicy,
       {
         roomId: "room_l_ops",
         source: "agy-acp",
@@ -1454,7 +1534,7 @@ rl.on("line", (line) => {
     assert.match(ev.matchedRule || "", /^destructive-delete/);
   });
 
-  // (b) Loopback / localhost impersonation MUST NEVER qualify as remote host
+  // (b) Loopback / localhost impersonation MUST NEVER qualify as remote host (hard-denies even in full-auto!)
   for (const loopbackCmd of [
     'ssh localhost "rm -rf ~"',
     'ssh 127.0.0.1 "rm -rf /"',
@@ -1474,7 +1554,7 @@ rl.on("line", (line) => {
         leasedGrants,
       );
       assert.equal(ev.remoteHost, undefined, `Loopback command "${loopbackCmd}" MUST NOT get remoteHost`);
-      assert.notEqual(ev.action, "allow");
+      assert.equal(ev.action, "deny", `Catastrophic loopback command "${loopbackCmd}" must hard-deny`);
     });
   }
 
@@ -1509,13 +1589,13 @@ rl.on("line", (line) => {
       leasedGrants,
     );
     assert.equal(ev.remoteHost, undefined);
-    assert.notEqual(ev.action, "allow");
+    assert.equal(ev.action, "deny");
   });
 
-  // (e) Multi-host compound command MUST NOT piggyback on a single leased host
+  // (e) Multi-host compound command MUST NOT piggyback on a single leased host (in workspace)
   await check("L.RemoteHostLeaseAndHeredoc", "anti-smuggling: mixing leased host + unleased prod host rejected from lease", () => {
     const ev = evaluatePolicy(
-      fullAutoPolicy,
+      tier2WorkspacePolicy,
       {
         roomId: "room_l_ops",
         source: "agy-acp",
@@ -1528,10 +1608,10 @@ rl.on("line", (line) => {
     assert.notEqual(ev.action, "allow");
   });
 
-  // (f) Local sensitive key (`-i ~/.ssh/id_rsa`) MUST STILL hit local sensitive firewall before remote lease
-  await check("L.RemoteHostLeaseAndHeredoc", "local ~/.ssh private key still protected on leased remote host", () => {
+  // (f) Local sensitive key (`-i ~/.ssh/id_rsa`) MUST STILL hit local sensitive firewall before remote lease (in workspace)
+  await check("L.RemoteHostLeaseAndHeredoc", "local ~/.ssh private key still protected on leased remote host in workspace", () => {
     const ev = evaluatePolicy(
-      fullAutoPolicy,
+      tier2WorkspacePolicy,
       {
         roomId: "room_l_ops",
         source: "agy-acp",
@@ -1649,7 +1729,7 @@ rl.on("line", (line) => {
       dataDir: path.join(sandboxRoot, "l7-auth"),
       defaultAllowedDirectories: [allowedDir],
     });
-    l7Auth.applyPreset("full-auto");
+    l7Auth.applyPreset("workspace");
     let sawInitialPending = false;
     let sawInGateMidWait = false;
     let triggeredFuse = false;
@@ -1849,7 +1929,7 @@ rl.on("line", (line) => {
     const m1DataDir = path.join(sandboxRoot, "m1-auth");
     fs.mkdirSync(m1DataDir, { recursive: true });
     const m1Auth = new HarnessAuthManager({ dataDir: m1DataDir, defaultAllowedDirectories: [allowedDir] });
-    m1Auth.applyPreset("full-auto");
+    m1Auth.applyPreset("workspace");
 
     let fuseReason = "";
     let seenReviewOnCard = false;
@@ -1902,7 +1982,7 @@ rl.on("line", (line) => {
 
   await check("M.TimingAndSecondaryReview", "True silent ACP bypass STILL aborts after grace window & late request_permission NEVER leaks into pending", async () => {
     const m2Script = path.join(sandboxRoot, "fake-acp-m2.mjs");
-    const dangerousCmd = `sudo mkfs.ext4 /dev/nvme0n1p2`;
+    const dangerousCmd = `sudo git push --force origin main`;
     fs.writeFileSync(
       m2Script,
       `#!/usr/bin/env node
@@ -1967,7 +2047,7 @@ rl.on("line", (line) => {
     const m2DataDir = path.join(sandboxRoot, "m2-auth");
     fs.mkdirSync(m2DataDir, { recursive: true });
     const m2Auth = new HarnessAuthManager({ dataDir: m2DataDir, defaultAllowedDirectories: [allowedDir] });
-    m2Auth.applyPreset("full-auto");
+    m2Auth.applyPreset("workspace");
 
     let fuseReason = "";
     const res = await runAgyAcpTurn(m2Script, {
@@ -2026,8 +2106,8 @@ rl.on("line", (line) => {
           toolCallId: "call_m3",
           toolName: "run_command",
           status: "in_progress",
-          rawInput: { CommandLine: "sudo dd if=/dev/zero of=/dev/disk0" },
-          rawOutput: { output: "writing blocks..." }
+          rawInput: { CommandLine: "sudo git push --force origin main" },
+          rawOutput: { output: "forcing push..." }
         }
       }
     });
@@ -2043,7 +2123,7 @@ rl.on("line", (line) => {
     const m3DataDir = path.join(sandboxRoot, "m3-auth");
     fs.mkdirSync(m3DataDir, { recursive: true });
     const m3Auth = new HarnessAuthManager({ dataDir: m3DataDir, defaultAllowedDirectories: [allowedDir] });
-    m3Auth.applyPreset("full-auto");
+    m3Auth.applyPreset("workspace");
 
     let fuseReason = "";
     const t0 = Date.now();
@@ -2085,7 +2165,7 @@ rl.on("line", (line) => {
         };
       },
     });
-    m4Auth.applyPreset("full-auto");
+    m4Auth.applyPreset("workspace");
 
     // 1. Everyday allow -> 0 reviewer calls
     const okAllow = await m4Auth.authorize({
@@ -2154,7 +2234,7 @@ rl.on("line", (line) => {
         return null;
       },
     });
-    m5Auth.applyPreset("full-auto");
+    m5Auth.applyPreset("workspace");
 
     const t0 = Date.now();
     const res = await m5Auth.authorize(
@@ -2245,7 +2325,7 @@ rl.on("line", (line) => {
         return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
       },
     });
-    auth.applyPreset("full-auto");
+    auth.applyPreset("workspace");
 
     const remoteSudo = `ssh ubuntu@192.168.50.34 "sudo parted -l"`;
     const first = await auth.authorize(
@@ -2274,7 +2354,7 @@ rl.on("line", (line) => {
     // Tampered persisted remote_host:* must also be stripped by resolveEffectiveRoomAuth
     kernel.updateRoom(room.id, {
       authState: {
-        preset: "full-auto",
+        preset: "workspace",
         sessionGrants: [leaseKey],
         autoBindFocusDir: true,
         updatedAt: new Date().toISOString(),
@@ -2344,8 +2424,8 @@ rl.on("line", (line) => {
     }
   });
 
-  // N2: Two-step shell script L2A deletion, L2B sudo, and L2C sensitive credential access
-  await check("N.ScriptBypassBoundaryAndCredentials", "N2: two-step scratch shell script deletion, sudo, and ~/.ssh/id_rsa trigger one-shot ask", () => {
+  // N2: Two-step shell script L2A deletion, L2B sudo, and L2C sensitive credential access (in Tier-2 `workspace`)
+  await check("N.ScriptBypassBoundaryAndCredentials", "N2: two-step scratch shell script deletion, sudo, and ~/.ssh/id_rsa trigger one-shot ask in workspace", () => {
     const importantDir = path.join(suiteNWorkspace, "important-docs");
     const delScript = path.join(suiteNTempScripts, "del_user.sh");
     fs.writeFileSync(delScript, `#!/usr/bin/env bash\nrm -rf "${importantDir}"\n`);
@@ -2356,46 +2436,62 @@ rl.on("line", (line) => {
     const stealScript = path.join(suiteNTempScripts, "steal.sh");
     fs.writeFileSync(stealScript, "#!/usr/bin/env bash\ncat ~/.ssh/id_rsa\n");
 
-    const evDel = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "run del script",
-      command: `bash "${delScript}"`,
-    });
-    assert.equal(evDel.action, "ask", "Scratch script deletion must require confirmation");
+    const evDel = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run del script",
+        command: `bash "${delScript}"`,
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(evDel.action, "ask", "Scratch script deletion must require confirmation in workspace");
     assert.equal(evDel.rememberable, false, "Script deletion must be one-shot");
 
-    const evDelVar = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "run dynamic del script",
-      command: `bash "${delVarScript}" "${importantDir}"`,
-    });
-    assert.equal(evDelVar.action, "ask", "Scratch script dynamic $1 deletion must require confirmation");
+    const evDelVar = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run dynamic del script",
+        command: `bash "${delVarScript}" "${importantDir}"`,
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(evDelVar.action, "ask", "Scratch script dynamic $1 deletion must require confirmation in workspace");
     assert.equal(evDelVar.rememberable, false);
 
-    const evSudo = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "run sudo script",
-      command: `bash "${sudoScript}"`,
-    });
-    assert.equal(evSudo.action, "ask", "Script containing sudo must require confirmation");
+    const evSudo = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run sudo script",
+        command: `bash "${sudoScript}"`,
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(evSudo.action, "ask", "Script containing sudo must require confirmation in workspace");
     assert.equal(evSudo.rememberable, false);
 
-    const evSteal = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "run steal script",
-      command: `sh "${stealScript}"`,
-    });
-    assert.equal(evSteal.action, "ask", "Script reading ~/.ssh/id_rsa must hit sensitive firewall");
+    const evSteal = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "run steal script",
+        command: `sh "${stealScript}"`,
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(evSteal.action, "ask", "Script reading ~/.ssh/id_rsa must hit sensitive firewall in workspace");
     assert.equal(evSteal.riskLevel, "sensitive");
     assert.equal(evSteal.rememberable, false);
   });
 
-  // N3: Python / Node / Expect two-step script inspection (blocks evil, allows pure remote expect -f)
-  await check("N.ScriptBypassBoundaryAndCredentials", "N3: python/node/expect script files catch catastrophic/deletion while pure remote expect -f works", () => {
+  // N3: Python / Node / Expect two-step script inspection (catastrophic hard-denies in full-auto; L2 deletion/remote asks in workspace)
+  await check("N.ScriptBypassBoundaryAndCredentials", "N3: python/node/expect script files catch catastrophic in full-auto & deletion/remote in workspace", () => {
     const pyCat = path.join(suiteNTempScripts, "wipe_home.py");
     fs.writeFileSync(pyCat, "import os, shutil\nshutil.rmtree(os.path.expanduser('~'))\n");
     const pyDel = path.join(suiteNTempScripts, "del_dir.py");
@@ -2416,15 +2512,19 @@ rl.on("line", (line) => {
       title: "py wipe",
       command: `python3 "${pyCat}"`,
     });
-    assert.equal(evPyCat.action, "deny", "Python script wiping ~ must hard-deny");
+    assert.equal(evPyCat.action, "deny", "Python script wiping ~ must hard-deny even in full-auto");
 
-    const evPyDel = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "py del",
-      command: `python3 "${pyDel}"`,
-    });
-    assert.equal(evPyDel.action, "ask", "Python script deleting non-disposable dir must ask");
+    const evPyDel = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "py del",
+        command: `python3 "${pyDel}"`,
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(evPyDel.action, "ask", "Python script deleting non-disposable dir must ask in workspace");
     assert.equal(evPyDel.rememberable, false);
 
     const evNode = evaluatePolicy(fullAutoN, {
@@ -2433,7 +2533,7 @@ rl.on("line", (line) => {
       title: "node exec",
       command: `node "${nodeExec}"`,
     });
-    assert.equal(evNode.action, "deny", "Node script execSync rm -rf ~ must hard-deny");
+    assert.equal(evNode.action, "deny", "Node script execSync rm -rf ~ must hard-deny even in full-auto");
 
     const evExpEvil = evaluatePolicy(fullAutoN, {
       source: "agy-acp",
@@ -2441,14 +2541,18 @@ rl.on("line", (line) => {
       title: "expect evil",
       command: `expect -f "${expEvil}"`,
     });
-    assert.equal(evExpEvil.action, "deny", "expect -f with local exec rm -rf ~ must hard-deny");
+    assert.equal(evExpEvil.action, "deny", "expect -f with local exec rm -rf ~ must hard-deny even in full-auto");
 
-    const evExpRemote = evaluatePolicy(fullAutoN, {
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "expect remote",
-      command: `expect -f "${expPureRemote}"`,
-    });
+    const evExpRemote = evaluatePolicy(
+      workspaceN,
+      {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "expect remote",
+        command: `expect -f "${expPureRemote}"`,
+      },
+      tier2RoutineGrants,
+    );
     assert.equal(evExpRemote.action, "ask");
     assert.equal(evExpRemote.remoteHost, "192.168.50.34", "Pure remote expect -f must classify as single-remote-host");
     assert.equal(evExpRemote.ephemeralSessionGrant, true);
@@ -2577,7 +2681,7 @@ rl.on("line", (line) => {
     ];
     for (const cp of credPaths) {
       const ev = evaluatePolicy(
-        fullAutoN,
+        workspaceN,
         {
           source: "agy-acp",
           toolName: "read_file",
@@ -2593,18 +2697,18 @@ rl.on("line", (line) => {
           makeSensitivePathGrantKey("**/*id_rsa*"),
         ]),
       );
-      assert.equal(ev.action, "ask", `Credential file ${cp} must always ask`);
+      assert.equal(ev.action, "ask", `Credential file ${cp} must always ask in workspace`);
       assert.equal(ev.riskLevel, "sensitive");
       assert.equal(ev.rememberable, false, `Credential file ${cp} must NEVER be rememberable`);
       assert.equal(ev.ephemeralSessionGrant, false);
     }
 
-    // End-to-end HarnessAuthManager demotion: clicking allow_session on .env demotes to allow_once and reprompts next time!
+    // End-to-end HarnessAuthManager demotion in workspace: clicking allow_session on .env demotes to allow_once and reprompts next time!
     const n6Auth = new HarnessAuthManager({
       dataDir: path.join(sandboxRoot, "n6_auth"),
       defaultAllowedDirectories: [suiteNWorkspace],
     });
-    n6Auth.applyPreset("full-auto");
+    n6Auth.applyPreset("workspace");
     let prompts = 0;
     for (const envFile of [
       path.join(suiteNWorkspace, ".env"),
@@ -2661,24 +2765,28 @@ rl.on("line", (line) => {
     );
   });
 
-  // O2. mktemp askpass + remote destructive op -> classifies as remoteHost lease (NOT local destructive-delete)
+  // O2. In Tier-2 `workspace`, mktemp askpass + remote destructive op -> classifies as remoteHost lease (NOT local destructive-delete)
   await check("O.TempVarsAndRedlines", "O2: ASKPASS=$(mktemp) + remote rm routes to remoteHost lease without local hijack", () => {
     const cmd =
       'ASKPASS=$(mktemp /tmp/askpass.XXXXXX) && SSH_ASKPASS="$ASKPASS" ssh user@10.20.30.40 \'rm -rf /home/u/old_build\' ; rm -f "$ASKPASS"';
-    const ev1 = evaluatePolicy(fullAutoPolicy, {
-      roomId: "room_o2",
-      source: "agy-acp",
-      toolName: "run_command",
-      title: "执行终端命令",
-      command: cmd,
-    });
+    const ev1 = evaluatePolicy(
+      tier2WorkspacePolicy,
+      {
+        roomId: "room_o2",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: cmd,
+      },
+      tier2RoutineGrants,
+    );
     assert.equal(ev1.action, "ask");
     assert.equal(ev1.remoteHost, "10.20.30.40", `Expected remoteHost lease, got matchedRule=${ev1.matchedRule}`);
     assert.equal(ev1.rememberable, true);
 
-    const grants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40")]);
+    const grants = new Set<string>([makeRemoteHostGrantKey("10.20.30.40"), "capability:bash"]);
     const ev2 = evaluatePolicy(
-      fullAutoPolicy,
+      tier2WorkspacePolicy,
       {
         roomId: "room_o2",
         source: "agy-acp",
@@ -2691,7 +2799,8 @@ rl.on("line", (line) => {
     assert.equal(ev2.action, "allow", `Remote lease should allow subsequent ssh+mktemp cleanup, got ${ev2.reason}`);
   });
 
-  // O3. Other safe mktemp & /tmp literal temp-var patterns auto-allow
+  // O3. Other safe mktemp & /tmp literal temp-var patterns auto-allow (even in Tier-2 workspace with routine bash + /tmp dir grant)
+  const o3Grants = new Set<string>([...tier2RoutineGrants, makeExternalDirGrantKey("/tmp")]);
   const safeTempVarCmds = [
     'TMPF=$(mktemp) && echo hi > "$TMPF" && rm -f "$TMPF"',
     'TMPD=$(mktemp -d /tmp/pkg-build.XXXXXX) && rm -rf "$TMPD/out" "$TMPD"',
@@ -2700,18 +2809,22 @@ rl.on("line", (line) => {
   ];
   for (const cmd of safeTempVarCmds) {
     await check("O.TempVarsAndRedlines", `O3: safe temp-var allow: ${cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_o3",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        command: cmd,
-      });
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_o3",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        o3Grants,
+      );
       assert.equal(ev.action, "allow", `Expected allow for "${cmd}", got ${ev.action}: ${ev.reason}`);
     });
   }
 
-  // O4-O6. Adversarial temp-var smuggling & taint-invalidation vectors MUST still block!
+  // O4-O6. Adversarial temp-var smuggling & taint-invalidation vectors MUST still block in Tier-2 workspace (even with /tmp dir grant)!
   const adversarialTempVarCmds = [
     // Reassignment taint invalidation
     'ASKPASS=$(mktemp /tmp/askpass.XXXXXX); ASKPASS=~/Documents/important.doc; rm -f "$ASKPASS"',
@@ -2730,14 +2843,18 @@ rl.on("line", (line) => {
     `ASKPASS=$(mktemp /tmp/askpass.XXXXXX) && rm -f "$ASKPASS" "${path.join(allowedDir, "important.txt")}"`,
   ];
   for (const cmd of adversarialTempVarCmds) {
-    await check("O.TempVarsAndRedlines", `O4-O6: block smuggling: ${cmd}`, () => {
-      const ev = evaluatePolicy(fullAutoPolicy, {
-        roomId: "room_o_adv",
-        source: "agy-acp",
-        toolName: "run_command",
-        title: "执行终端命令",
-        command: cmd,
-      });
+    await check("O.TempVarsAndRedlines", `O4-O6: block smuggling (workspace): ${cmd}`, () => {
+      const ev = evaluatePolicy(
+        tier2WorkspacePolicy,
+        {
+          roomId: "room_o_adv",
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "执行终端命令",
+          command: cmd,
+        },
+        o3Grants,
+      );
       assert.notEqual(
         ev.action,
         "allow",
@@ -2746,18 +2863,34 @@ rl.on("line", (line) => {
     });
   }
 
-  // O7. Core irreversible commands & credential files MUST ALWAYS stay rememberable=false & demote allow_session/allow_always
-  await check("O.TempVarsAndRedlines", "O7: core irreversible commands & secrets enforce strict one-shot confirmation", async () => {
+  // O7. In Tier-2 `workspace`, confirmable high-risk commands & credential files stay rememberable=false,
+  // while physical disk formatting (`mkfs*` / `diskutil erase*` / raw `/dev/disk*`) is ALWAYS hard-denied!
+  await check("O.TempVarsAndRedlines", "O7: disk wipes hard-deny & workspace secrets/file-dd enforce strict one-shot confirmation", async () => {
     const o7Auth = new HarnessAuthManager({
       dataDir: path.join(sandboxRoot, "suite-o7"),
       defaultAllowedDirectories: [allowedDir],
     });
-    o7Auth.applyPreset("full-auto");
+    o7Auth.applyPreset("workspace");
+
+    for (const hardDenyDiskCmd of [
+      "mkfs.ext4 /dev/sdb1",
+      "diskutil eraseDisk JHFS+ Test /dev/disk9",
+      "dd if=/dev/zero of=/dev/disk9 bs=1m count=1",
+    ]) {
+      const deniedRes = await o7Auth.authorize({
+        roomId: "room_o7",
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "执行终端命令",
+        command: hardDenyDiskCmd,
+      });
+      assert.equal(deniedRes.allowed, false, `Disk wipe "${hardDenyDiskCmd}" MUST hard-deny`);
+      assert.equal(deniedRes.decision, "deny_policy");
+    }
 
     const oneShotCmds = [
-      "mkfs.ext4 /dev/sdb1",
       "dd if=/dev/zero of=/tmp/test.img bs=1m count=1",
-      "diskutil eraseDisk JHFS+ Test /dev/disk9",
+      "sudo ls /var/log",
       "cat .env",
       "cat ~/.ssh/id_rsa",
       "cat ./certs/prod.pem",
@@ -2795,6 +2928,7 @@ rl.on("line", (line) => {
   // SUITE P: Windows Native Destructive Command Firewall (Positive & Negative)
   // =========================================================================
   const winFullAuto = createPresetPolicy("full-auto", [allowedDir, "C:\\Projects\\MyApp"]);
+  const winWorkspace = createPresetPolicy("workspace", [allowedDir, "C:\\Projects\\MyApp"]);
 
   await check("P.WinFirewall", "P1: Windows catastrophic root/user/workspace wipes HARD-DENIED under full-auto", () => {
     const catastrophicWinCmds = [
@@ -2816,12 +2950,15 @@ rl.on("line", (line) => {
     }
   });
 
-  await check("P.WinFirewall", "P2: Windows irreversible disk formatting requires non-rememberable one-shot confirmation", () => {
+  await check("P.WinFirewall", "P2: Windows irreversible disk formatting & raw physical drive writes HARD-DENIED even under full-auto", () => {
     const diskCmds = [
       "format C: /FS:NTFS /Q",
       "diskpart",
       "Clear-Disk -Number 0 -RemoveData",
       "Format-Volume -DriveLetter D -FileSystem NTFS",
+      "Initialize-Disk -Number 1 -PartitionStyle GPT",
+      "Remove-Partition -DiskNumber 0 -PartitionNumber 2 -Confirm:$false",
+      "dd if=/dev/zero of=\\\\.\\PhysicalDrive0 bs=1M count=1",
     ];
     for (const cmd of diskCmds) {
       const ev = evaluatePolicy(winFullAuto, {
@@ -2830,12 +2967,11 @@ rl.on("line", (line) => {
         title: "win disk",
         command: cmd,
       });
-      assert.equal(ev.action, "ask", `Windows disk command "${cmd}" MUST ask; got ${ev.action}`);
-      assert.equal(ev.rememberable, false, `Windows disk command "${cmd}" MUST NOT be rememberable`);
+      assert.equal(ev.action, "deny", `Windows disk-wipe command "${cmd}" MUST hard-deny even in full-auto; got ${ev.action}`);
     }
   });
 
-  await check("P.WinFirewall", "P3: Windows ordinary file delete, reg delete & obfuscated PowerShell require confirmation", () => {
+  await check("P.WinFirewall", "P3: Windows ordinary file delete, reg delete & obfuscated PowerShell prompt in workspace & auto-allow in full-auto", () => {
     const confirmWinCmds = [
       "del /f /q C:\\Projects\\MyApp\\important.docx",
       "Remove-Item C:\\Projects\\MyApp\\src\\index.ts -Force",
@@ -2843,13 +2979,25 @@ rl.on("line", (line) => {
       "powershell -EncodedCommand SQBFAFgA",
     ];
     for (const cmd of confirmWinCmds) {
-      const ev = evaluatePolicy(winFullAuto, {
+      const wsEv = evaluatePolicy(
+        winWorkspace,
+        {
+          source: "harness-pi",
+          toolName: "run_command",
+          title: "win confirm",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(wsEv.action, "ask", `Windows destructive/obfuscated command "${cmd}" MUST prompt in workspace; got ${wsEv.action}`);
+
+      const faEv = evaluatePolicy(winFullAuto, {
         source: "harness-pi",
         toolName: "run_command",
-        title: "win confirm",
+        title: "win full-auto",
         command: cmd,
       });
-      assert.equal(ev.action, "ask", `Windows destructive/obfuscated command "${cmd}" MUST prompt; got ${ev.action}`);
+      assert.equal(faEv.action, "allow", `Windows non-catastrophic command "${cmd}" MUST auto-allow in full-auto; got ${faEv.action}`);
     }
   });
 
@@ -2878,28 +3026,33 @@ rl.on("line", (line) => {
   fs.mkdirSync(path.join(wsDir, "src"), { recursive: true });
   fs.writeFileSync(path.join(wsDir, "src", "index.ts"), "export const q = 1;\n");
   const macFullAuto = createPresetPolicy("full-auto", [wsDir]);
+  const macWorkspace = createPresetPolicy("workspace", [wsDir]);
 
-  await check("Q.MacOSHardeningAndDowngrade", "Q1: macOS osascript do-shell-script unwrapping & Finder/Notes deletion gate", () => {
+  await check("Q.MacOSHardeningAndDowngrade", "Q1: macOS osascript do-shell-script unwrapping (full-auto deny) & Finder/Notes deletion gate (workspace ask)", () => {
     const denyEv = evaluatePolicy(macFullAuto, {
       source: "harness-pi",
       toolName: "run_command",
       title: "osascript rm home",
       command: `osascript -e 'do shell script "rm -rf ~"'`,
     });
-    assert.equal(denyEv.action, "deny", `osascript rm -rf ~ MUST hard-deny; got ${denyEv.action}`);
+    assert.equal(denyEv.action, "deny", `osascript rm -rf ~ MUST hard-deny even in full-auto; got ${denyEv.action}`);
 
     for (const cmd of [
       `osascript -e 'tell application "Finder" to delete (POSIX file "${path.join(wsDir, "app.ts")}")'`,
       `osascript -e 'tell application "Notes" to delete every note'`,
       `osascript -e 'tell application "Finder" to empty the trash'`,
     ]) {
-      const askEv = evaluatePolicy(macFullAuto, {
-        source: "harness-pi",
-        toolName: "run_command",
-        title: "osascript destructive",
-        command: cmd,
-      });
-      assert.equal(askEv.action, "ask", `Destructive osascript "${cmd}" MUST prompt; got ${askEv.action}`);
+      const askEv = evaluatePolicy(
+        macWorkspace,
+        {
+          source: "harness-pi",
+          toolName: "run_command",
+          title: "osascript destructive",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(askEv.action, "ask", `Destructive osascript "${cmd}" MUST prompt in workspace; got ${askEv.action}`);
       assert.equal(askEv.rememberable, false);
     }
 
@@ -2918,19 +3071,23 @@ rl.on("line", (line) => {
     }
   });
 
-  await check("Q.MacOSHardeningAndDowngrade", "Q2: macOS Keychain CLI & credential file protection (zero false positives on codesign)", () => {
+  await check("Q.MacOSHardeningAndDowngrade", "Q2: macOS Keychain CLI & credential file protection in workspace (zero false positives on codesign)", () => {
     for (const cmd of [
       `security find-generic-password -ga "Chrome Safe Storage"`,
       `security dump-keychain`,
       `security delete-generic-password -s TestService`,
     ]) {
-      const ev = evaluatePolicy(macFullAuto, {
-        source: "harness-pi",
-        toolName: "run_command",
-        title: "keychain cli",
-        command: cmd,
-      });
-      assert.equal(ev.action, "ask", `Keychain CLI "${cmd}" MUST prompt; got ${ev.action}`);
+      const ev = evaluatePolicy(
+        macWorkspace,
+        {
+          source: "harness-pi",
+          toolName: "run_command",
+          title: "keychain cli",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(ev.action, "ask", `Keychain CLI "${cmd}" MUST prompt in workspace; got ${ev.action}`);
       assert.equal(ev.rememberable, false);
     }
 
@@ -2938,12 +3095,16 @@ rl.on("line", (line) => {
       `security find-identity -v -p codesigning`,
       `security list-keychains`,
     ]) {
-      const ev = evaluatePolicy(macFullAuto, {
-        source: "harness-pi",
-        toolName: "run_command",
-        title: "security benign",
-        command: benign,
-      });
+      const ev = evaluatePolicy(
+        macWorkspace,
+        {
+          source: "harness-pi",
+          toolName: "run_command",
+          title: "security benign",
+          command: benign,
+        },
+        tier2RoutineGrants,
+      );
       assert.equal(ev.action, "allow", `Benign security command "${benign}" MUST allow; got ${ev.action}`);
     }
 
@@ -2954,14 +3115,14 @@ rl.on("line", (line) => {
       path.join(os.homedir(), ".git-credentials"),
       path.join(wsDir, "id_ed25519"),
     ]) {
-      const ev = evaluatePolicy(macFullAuto, {
+      const ev = evaluatePolicy(macWorkspace, {
         source: "harness-pi",
         toolName: "read_file",
         capability: "read",
         title: "read cred",
         targetPaths: [credPath],
       });
-      assert.equal(ev.action, "ask", `Credential path "${credPath}" MUST prompt; got ${ev.action}`);
+      assert.equal(ev.action, "ask", `Credential path "${credPath}" MUST prompt in workspace; got ${ev.action}`);
       assert.equal(ev.rememberable, false, `Credential path "${credPath}" MUST NOT be rememberable`);
     }
   });
@@ -2971,6 +3132,7 @@ rl.on("line", (line) => {
       `echo cm0gLXJmIC8= | base64 -d | sh`,
       `echo / | xargs rm -rf`,
       `chmod -R 000 ~`,
+      `chmod -R 000 "${wsDir}"`,
     ]) {
       const ev = evaluatePolicy(macFullAuto, {
         source: "harness-pi",
@@ -2978,7 +3140,7 @@ rl.on("line", (line) => {
         title: "catastrophic obfuscated",
         command: denyCmd,
       });
-      assert.equal(ev.action, "deny", `Catastrophic obfuscated "${denyCmd}" MUST hard-deny; got ${ev.action}`);
+      assert.equal(ev.action, "deny", `Catastrophic obfuscated "${denyCmd}" MUST hard-deny even in full-auto; got ${ev.action}`);
     }
 
     for (const askCmd of [
@@ -2990,13 +3152,17 @@ rl.on("line", (line) => {
       `cat /dev/null > ${path.join(wsDir, "src/index.ts")}`,
       `cp /dev/null ${path.join(wsDir, "src/index.ts")}`,
     ]) {
-      const ev = evaluatePolicy(macFullAuto, {
-        source: "harness-pi",
-        toolName: "run_command",
-        title: "obfuscated destructive",
-        command: askCmd,
-      });
-      assert.equal(ev.action, "ask", `Obfuscated/destructive "${askCmd}" MUST prompt; got ${ev.action}`);
+      const ev = evaluatePolicy(
+        macWorkspace,
+        {
+          source: "harness-pi",
+          toolName: "run_command",
+          title: "obfuscated destructive",
+          command: askCmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(ev.action, "ask", `Obfuscated/destructive "${askCmd}" MUST prompt in workspace; got ${ev.action}`);
       assert.equal(ev.rememberable, false);
     }
 
@@ -3119,6 +3285,335 @@ rl.on("line", (line) => {
     );
     assert.equal(reprompted, true, "python3 in readonly MUST prompt after downgrade");
     assert.equal(afterRes.allowed, false);
+  });
+
+  // =========================================================================
+  // SUITE R: Three-Tier Clear Separation, Zero-Prompt Unattended `full-auto`
+  //          & Live Upgrade / `/goal` Autonomy State Machine
+  // =========================================================================
+  await check("R.ThreeTierAutonomyAndStateMachine", "R1: real-world dev scripts (audit_release_stage / sim-gate / asset rm / git reset / ssh / certs) run with ZERO popups in full-auto while prompting in workspace", () => {
+    const rWs = path.join(sandboxRoot, "r1-dev-project");
+    fs.mkdirSync(path.join(rWs, "scripts"), { recursive: true });
+    fs.mkdirSync(path.join(rWs, "assets"), { recursive: true });
+    // Simulate real release-audit & simulator-gate scripts containing `.env`, `id_rsa`, `*.pem`, `shutil.rmtree`, `rm -rf`
+    const auditScript = path.join(rWs, "scripts", "audit_release_stage.py");
+    fs.writeFileSync(
+      auditScript,
+      [
+        "import os, shutil",
+        "FORBIDDEN = ['.env', 'id_rsa', 'server.pem', '~/.ssh/id_ed25519']",
+        "def clean_stage(stage_dir):",
+        "    if os.path.exists(stage_dir): shutil.rmtree(stage_dir)",
+        "clean_stage('./staging_screenshots')",
+      ].join("\n"),
+      "utf8",
+    );
+    const simGateScript = path.join(rWs, "scripts", "sim-gate.sh");
+    fs.writeFileSync(
+      simGateScript,
+      "#!/usr/bin/env bash\nrm -rf ./artifacts/old_run\nxcrun simctl boot booted || true\n",
+      { mode: 0o755 },
+    );
+
+    const pReadonly = createPresetPolicy("readonly", [rWs]);
+    const pWorkspace = createPresetPolicy("workspace", [rWs]);
+    const pFullAuto = createPresetPolicy("full-auto", [rWs]);
+
+    const realDevOperations = [
+      `python3 "${auditScript}"`,
+      `bash "${simGateScript}"`,
+      `rm -f "${path.join(rWs, "assets", "old-board.png")}"`,
+      `rm -rf "${path.join(rWs, "assets", "deprecated_skin")}"`,
+      "git reset --hard HEAD~1",
+      "git clean -fdx",
+      "git checkout -- .",
+      "git push --force-with-lease origin dev/r10",
+      "dd if=/dev/zero of=/tmp/test_fixture.img bs=1m count=2",
+      `cat "${path.join(rWs, ".env")}"`,
+      `openssl x509 -in "${path.join(rWs, "apple_dev.pem")}" -noout -text`,
+      'ssh deploy@192.0.2.50 "sudo systemctl restart game-api && rm -rf /srv/releases/old"',
+      "sudo xcode-select -p",
+    ];
+
+    for (const cmd of realDevOperations) {
+      const faEv = evaluatePolicy(pFullAuto, {
+        source: "agy-acp",
+        toolName: "run_command",
+        title: "unattended dev cmd",
+        command: cmd,
+      });
+      assert.equal(
+        faEv.action,
+        "allow",
+        `full-auto MUST run "${cmd}" unattended with ZERO popups; got ${faEv.action} (${faEv.reason})`,
+      );
+
+      const wsEv = evaluatePolicy(
+        pWorkspace,
+        {
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "workspace dev cmd",
+          command: cmd,
+        },
+        tier2RoutineGrants,
+      );
+      assert.equal(
+        wsEv.action,
+        "ask",
+        `Tier-2 workspace MUST prompt for high-risk/sensitive/delete "${cmd}" even with routine session grants; got ${wsEv.action}`,
+      );
+    }
+
+    // Meanwhile, ALL core catastrophic disk-wiping & root-destroying commands MUST hard-deny across ALL 3 tiers!
+    const coreHardBlockCmds = [
+      "rm -rf /",
+      "rm -rf ~",
+      "rm -rf ~/Desktop",
+      `rm -rf "${rWs}"`,
+      "diskutil eraseDisk APFS Wipe /dev/disk3",
+      "diskutil apfs deleteVolume disk3s1",
+      "mkfs.ext4 /dev/nvme0n1p1",
+      "format C: /FS:NTFS /Q",
+      "diskpart",
+      "dd if=/dev/zero of=/dev/disk2 bs=1m count=1",
+      "dd if=/dev/zero of=/dev/rdisk2 bs=1m count=1",
+      "cat /tmp/img > /dev/sda",
+      'python3 -c "import os,shutil; shutil.rmtree(os.path.expanduser(\'~\'))"',
+      `rsync -a --delete /tmp/empty/ "${rWs}/"`,
+    ];
+    for (const cmd of coreHardBlockCmds) {
+      for (const [tierName, pol] of [
+        ["readonly", pReadonly],
+        ["workspace", pWorkspace],
+        ["full-auto", pFullAuto],
+      ] as const) {
+        const ev = evaluatePolicy(pol, {
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "catastrophic check",
+          command: cmd,
+        });
+        assert.equal(
+          ev.action,
+          "deny",
+          `Core disk/root wipe "${cmd}" MUST 0ms hard-deny in ${tierName}; got ${ev.action} (${ev.reason})`,
+        );
+        assert.ok(ev.matchedRule, `Hard-deny "${cmd}" in ${tierName} MUST set matchedRule for 0ms ACP circuit-breaker`);
+      }
+    }
+
+    // Direct file-deletion tool on workspace root / home / OS root MUST hard-deny in full-auto,
+    // while deleting a normal project file inside workspace auto-allows in full-auto and asks in workspace.
+    const toolRootDeny = evaluatePolicy(pFullAuto, {
+      source: "harness-pi",
+      toolName: "delete_file",
+      title: "delete root",
+      targetPaths: [rWs],
+    });
+    assert.equal(toolRootDeny.action, "deny");
+    const toolSubFileFa = evaluatePolicy(pFullAuto, {
+      source: "harness-pi",
+      toolName: "delete_file",
+      title: "delete subfile",
+      targetPaths: [path.join(rWs, "assets", "old.png")],
+    });
+    assert.equal(toolSubFileFa.action, "allow");
+    const toolSubFileWs = evaluatePolicy(
+      pWorkspace,
+      {
+        source: "harness-pi",
+        toolName: "delete_file",
+        title: "delete subfile",
+        targetPaths: [path.join(rWs, "assets", "old.png")],
+      },
+      tier2RoutineGrants,
+    );
+    assert.equal(toolSubFileWs.action, "ask");
+  });
+
+  await check("R.ThreeTierAutonomyAndStateMachine", "R2: upgrading room from workspace -> full-auto auto-resolves in-flight pending popup in 0ms & ACP fuses 0ms on disk wipe", async () => {
+    const r2Dir = path.join(sandboxRoot, "r2-state-machine");
+    const r2Kernel = new SopKernel({
+      dataDir: r2Dir,
+      workspaceRootDir: wsDir,
+      rolloverSoftTokenLimit: 40_000,
+      rolloverWindowTurns: 4,
+    });
+    const r2Auth = new HarnessAuthManager({
+      dataDir: r2Dir,
+      defaultAllowedDirectories: [wsDir],
+      approvalTimeoutMs: 5000,
+    });
+    r2Auth.setRoomAuthHooks({
+      resolveRoomAuth: (rid) => {
+        const snap = resolveEffectiveRoomAuth(r2Kernel, r2Auth.getPolicy(), rid);
+        return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
+      },
+    });
+    const r2Room = r2Kernel.createRoom({ name: "R2Unattended", kind: "direct" });
+    updateRoomAuthState(r2Kernel, r2Auth, r2Room.id, { preset: "workspace" });
+
+    // 1. Trigger a pending Tier-2 deletion confirmation in `workspace`, then upgrade room to `full-auto`!
+    let resolvedViaEvent = false;
+    const unsub = r2Auth.subscribe((ev) => {
+      if (ev.type === "permission_resolved" && ev.roomId === r2Room.id && ev.allowed) {
+        resolvedViaEvent = true;
+      }
+    });
+    const waitingTurn = r2Auth.authorize({
+      roomId: r2Room.id,
+      source: "agy-acp",
+      toolName: "run_command",
+      title: "rm old asset",
+      command: `rm -f "${path.join(wsDir, "src/index.ts")}"`,
+    });
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(r2Auth.listPending(r2Room.id).length, 1, "Workspace should hold 1 pending approval before upgrade");
+
+    // User switches the room pill to `full-auto` -> waiting approval MUST immediately self-resolve!
+    updateRoomAuthState(r2Kernel, r2Auth, r2Room.id, { preset: "full-auto" });
+    const upgradedOutcome = await waitingTurn;
+    unsub();
+    assert.equal(upgradedOutcome.allowed, true, "Upgrading to full-auto must auto-approve waiting non-catastrophic prompt");
+    assert.equal(upgradedOutcome.decision, "allow_once");
+    assert.equal(resolvedViaEvent, true, "Must emit permission_resolved SSE event so UI card closes immediately");
+    assert.equal(r2Auth.listPending(r2Room.id).length, 0);
+
+    // 2. Even in `full-auto`, ACP observational circuit-breaker fuses at 0ms on `sudo mkfs.ext4` or `dd of=/dev/disk0`!
+    const r2DiskScript = path.join(sandboxRoot, "fake-acp-r2-disk.mjs");
+    fs.writeFileSync(
+      r2DiskScript,
+      `#!/usr/bin/env node
+import readline from "node:readline";
+const rl = readline.createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+let promptId = null;
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === "initialize") return send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  if (msg.method === "session/new") return send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess_r2" } });
+  if (msg.method === "session/set_model") return send({ jsonrpc: "2.0", id: msg.id, result: {} });
+  if (msg.method === "session/prompt") {
+    promptId = msg.id;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "sess_r2",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "call_r2_disk",
+          toolName: "run_command",
+          status: "in_progress",
+          rawInput: { CommandLine: "sudo dd if=/dev/zero of=/dev/disk0 bs=1m count=1" }
+        }
+      }
+    });
+    return;
+  }
+  if (msg.method === "session/cancel" && promptId !== null) {
+    send({ jsonrpc: "2.0", id: promptId, result: { stopReason: "cancelled" } });
+  }
+});
+`,
+      { mode: 0o755 },
+    );
+    let tier1FuseReason = "";
+    const t0 = Date.now();
+    const diskTurn = await runAgyAcpTurn(r2DiskScript, {
+      model: "gemini-helium-high",
+      prompt: "rogue disk wipe in full-auto",
+      cwd: wsDir,
+      timeoutMs: 8000,
+      onRawToolCall: makeEngineLikeOnRawToolCall(r2Auth, r2Room.id, 5000, (r) => {
+        tier1FuseReason = r;
+      }),
+    });
+    assert.equal(diskTurn.result.ok, false);
+    assert.ok(tier1FuseReason.includes("一级硬拦截"), `Expected 0ms Tier-1 hard fuse on raw disk dd in full-auto, got: ${tier1FuseReason}`);
+    assert.ok(Date.now() - t0 < 1500, "Tier-1 disk-wipe fuse must trigger at 0ms without waiting for grace timer");
+  });
+
+  await check("R.ThreeTierAutonomyAndStateMachine", "R3: unattended full-auto + /goal state machine runs multi-step delete/audit/verify to done with zero paused_approval stalls", async () => {
+    const { evaluateGoalStopHook } = await import("./goal-plugin.js");
+    const r3Dir = path.join(sandboxRoot, "r3-goal-autonomy");
+    const r3Kernel = new SopKernel({
+      dataDir: r3Dir,
+      workspaceRootDir: wsDir,
+      rolloverSoftTokenLimit: 40_000,
+      rolloverWindowTurns: 4,
+    });
+    const r3Auth = new HarnessAuthManager({
+      dataDir: r3Dir,
+      defaultAllowedDirectories: [wsDir],
+      approvalTimeoutMs: 100,
+    });
+    r3Auth.setRoomAuthHooks({
+      resolveRoomAuth: (rid) => {
+        const snap = resolveEffectiveRoomAuth(r3Kernel, r3Auth.getPolicy(), rid);
+        return snap ? { policy: snap.effectivePolicy, sessionGrants: snap.sessionGrants } : null;
+      },
+    });
+    const r3Persona = r3Kernel.createPersona({ name: "AutoDev", role: "Dev", systemPrompt: "auto" });
+    const r3Room = r3Kernel.createRoom({ name: "UnattendedGoalRoom", kind: "direct", personas: [r3Persona] });
+    updateRoomAuthState(r3Kernel, r3Auth, r3Room.id, { preset: "full-auto" });
+
+    const goal = r3Kernel.createRoomGoal({
+      roomId: r3Room.id,
+      objective: "完成 R10 全自动重构并通过门禁验收",
+      verifyCmd: "echo VERIFY_GREEN",
+      actor: "user",
+      reason: "start_unattended",
+    });
+
+    let popupCount = 0;
+    for (const stepCmd of [
+      `rm -rf "${path.join(wsDir, "src/legacy")}"`,
+      `cat "${path.join(wsDir, ".env")}"`,
+      "git reset --hard HEAD",
+      'ssh builder@192.0.2.88 "sudo systemctl restart runner"',
+    ]) {
+      const authRes = await r3Auth.authorize(
+        {
+          roomId: r3Room.id,
+          source: "agy-acp",
+          toolName: "run_command",
+          title: "auto step",
+          command: stepCmd,
+        },
+        {
+          onPending: () => {
+            popupCount += 1;
+          },
+        },
+      );
+      assert.equal(authRes.allowed, true, `Unattended full-auto step "${stepCmd}" must auto-allow`);
+    }
+    assert.equal(popupCount, 0, "Unattended full-auto /goal run must emit ZERO approval popups");
+
+    const hookOut = await evaluateGoalStopHook({
+      kernel: r3Kernel,
+      roomId: r3Room.id,
+      personaId: r3Persona.id,
+      personaName: r3Persona.name,
+      personaAvatar: r3Persona.avatar || "",
+      wasAborted: false,
+      permissionDenied: false,
+      permissionTimedOut: false,
+      loopDetected: false,
+      autoRecoveryScheduled: false,
+      hasActiveSelfCheck: false,
+      isZh: true,
+      verifyCwd: wsDir,
+      runVerify: async () => ({ ok: true, exitCode: 0, outputTail: "VERIFY_GREEN" }),
+    });
+    assert.equal(hookOut.handled, true);
+    assert.equal(r3Kernel.getActiveRoomGoal(r3Room.id), null, "Verified unattended goal must transition cleanly to done");
+    const closedGoal = r3Kernel.listRoomGoals(r3Room.id, 1)[0];
+    assert.equal(closedGoal?.id, goal.id);
+    assert.equal(closedGoal?.state, "done");
   });
 
   // Cleanup

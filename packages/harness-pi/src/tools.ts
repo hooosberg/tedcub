@@ -15,6 +15,7 @@ import { normalizePlanPayload } from "./plan-parser.js";
 import type { WorkspaceHost } from "./workspace-tool.js";
 import type { RuntimeHost } from "./host-tools.js";
 import type { IosSimulatorPluginManager } from "./ios-simulator-plugin.js";
+import type { StudioExtensionRuntime } from "./studio-extension.js";
 import type { CoreCapabilitiesManager } from "./core-capabilities.js";
 import { callTedcubTool, listTedcubToolSurface, type TedcubToolSurfaceContext } from "./mcp-bridge.js";
 import { getCapabilitiesPlatformAdapter } from "./platform/index.js";
@@ -172,6 +173,8 @@ export interface NativeSopToolHooks {
   enableScheduler?: boolean;
   /** Optional external iOS Simulator plugin manager (0 tools added when disabled/absent). */
   iosSimulatorPlugin?: IosSimulatorPluginManager;
+  /** Optional opt-in downstream Studio extensions (0 tools added when absent). */
+  studioExtensions?: StudioExtensionRuntime[];
   coreCapabilities?: CoreCapabilitiesManager;
   /** Host callbacks for the manager-only tedcub_workspace tool (absent → tool never exists). */
   workspaceHost?: WorkspaceHost;
@@ -591,6 +594,7 @@ export function createNativeSopTools(
     defaultRoomId: roomId,
     defaultPersonaId: hooks?.personaId,
     iosSimulatorPlugin: hooks?.iosSimulatorPlugin ?? null,
+    studioExtensions: hooks?.studioExtensions ?? null,
     coreCapabilities: hooks?.coreCapabilities ?? null,
     workspaceHost: hooks?.workspaceHost ?? null,
     runtimeHost: hooks?.runtimeHost ?? null,

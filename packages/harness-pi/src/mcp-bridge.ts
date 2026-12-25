@@ -19,6 +19,7 @@ import type {
   IosSimScreenshotToolParams,
   IosSimulatorPluginManager,
 } from "./ios-simulator-plugin.js";
+import type { StudioExtensionRuntime } from "./studio-extension.js";
 import {
   CORE_CAPABILITY_MCP_TOOLS,
   type CoreCapabilitiesManager,
@@ -989,6 +990,7 @@ export interface TedcubToolSurfaceContext {
   defaultRoomId?: string;
   defaultPersonaId?: string;
   iosSimulatorPlugin?: IosSimulatorPluginManager | null;
+  studioExtensions?: StudioExtensionRuntime[] | null;
   coreCapabilities?: CoreCapabilitiesManager | null;
   /** Host callbacks for tedcub_workspace (manager-only tool; hidden from every other room). */
   workspaceHost?: WorkspaceHost | null;
@@ -1019,6 +1021,11 @@ export function listTedcubToolSurface(
   if (coreCaps?.isDesktopEnabled()) {
     const def = CORE_CAPABILITY_MCP_TOOLS.find((t) => t.name === "tedcub_desktop_control");
     if (def) base.push(def);
+  }
+  for (const ext of context?.studioExtensions || []) {
+    if (ext?.isEnabled() && ext.getMcpTools) {
+      base.push(...ext.getMcpTools());
+    }
   }
   // Zero extra tokens for everyone who is not a manager: the tool simply does not exist for them.
   const withManager = isManagerCaller ? [...base, TEDCUB_WORKSPACE_TOOL] : base;
@@ -1164,6 +1171,20 @@ export async function handleTedcubMcpRequestAsync(
           args as unknown as IosSimScreenshotToolParams,
         );
         return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
+      } catch (err) {
+        return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
+      }
+    }
+    const extArgs = (params.arguments && typeof params.arguments === "object"
+      ? params.arguments
+      : {}) as Record<string, unknown>;
+    for (const ext of context?.studioExtensions || []) {
+      if (!ext?.isEnabled() || !ext.handleMcpToolCall) continue;
+      try {
+        const extRes = await ext.handleMcpToolCall(toolName, extArgs);
+        if (extRes) {
+          return jsonRpcResult(req.id, extRes.ok ? toolOk(extRes.text) : toolErr(extRes.text));
+        }
       } catch (err) {
         return jsonRpcResult(req.id, toolErr((err as Error).message || String(err)));
       }
