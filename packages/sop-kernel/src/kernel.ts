@@ -2199,6 +2199,9 @@ export class SopKernel {
       currentSeg.closedAt = now;
       currentSeg.rolloverReason = "chat_cleared";
     }
+    // Dead prompt-cache snapshots on sealed segments are never read again; drop them immediately.
+    delete currentSeg.hotContextSnapshot;
+    delete currentSeg.hotContextDigest;
     const nextIdx = (room.segments[room.segments.length - 1]?.index || room.segments.length) + 1;
     const nextSegId = `seg_${String(nextIdx).padStart(3, "0")}`;
     room.segments.push({
@@ -4288,6 +4291,9 @@ export class SopKernel {
     prevSeg.rolloverReason = reason;
     prevSeg.topicSummary = topicSummary;
     prevSeg.previewText = previewText;
+    // Dead prompt-cache snapshots on sealed segments are never read again (active segment freezes its own).
+    delete prevSeg.hotContextSnapshot;
+    delete prevSeg.hotContextDigest;
 
     const nextIndex = room.segments.length + 1;
     const nextSegId = `seg_${String(nextIndex).padStart(3, "0")}`;

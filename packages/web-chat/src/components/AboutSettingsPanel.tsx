@@ -22,8 +22,8 @@ import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bri
 import { triggerDevReload } from "../utils/dev-reload";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.49";
-const APP_FALLBACK_BUILD = "057";
+const APP_FALLBACK_VERSION = "0.1.50";
+const APP_FALLBACK_BUILD = "058";
 
 const CONTRIBUTORS = [
   "xin",

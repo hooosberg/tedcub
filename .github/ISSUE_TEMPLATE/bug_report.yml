@@ -17,7 +17,7 @@ body:
     id: version
     attributes:
       label: Tedcub Version / 版本号
-      placeholder: "e.g. v0.1.49 (build 057)"
+      placeholder: "e.g. v0.1.50 (build 058)"
     validations:
       required: true
   - type: dropdown

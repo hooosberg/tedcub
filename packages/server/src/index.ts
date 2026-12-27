@@ -79,6 +79,13 @@ import {
   normalizeCustomRemoteUrl,
 } from "./lan-access.js";
 import { StaticCompressionCache } from "./static-compression.js";
+import { createApiCompressionMiddleware } from "./http-compression.js";
+import {
+  projectRoomForDetail,
+  projectRoomForList,
+  projectRoomsForList,
+  projectTurnWirePayload,
+} from "./room-projection.js";
 import { createStudioExtensions } from "./studio-extensions.js";
 import type { StudioServerRouteContext } from "@chat-sop/harness-pi";
 
@@ -96,8 +103,8 @@ function readAppVersionMeta(): {
   repoUrl?: string;
 } {
   let name = "Tedcub";
-  let version = "0.1.49";
-  let build = "057";
+  let version = "0.1.50";
+  let build = "058";
   let coreVersion: string | undefined;
   let extensionVersion: string | undefined;
   let avatarUrl: string | undefined;
@@ -566,6 +573,7 @@ app.use(
     credentials: true,
   }),
 );
+app.use("/api/*", createApiCompressionMiddleware());
 
 function getRemoteAddressFromContext(c: Context): string {
   const envObj = c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined;
@@ -854,7 +862,7 @@ function streamAttachedRunResponse(
           enqueue(() =>
             stream.writeSSE({
               event: "turn_snapshot",
-              data: JSON.stringify(snap),
+              data: JSON.stringify(projectTurnWirePayload(snap)),
             }),
           );
         }
@@ -865,7 +873,7 @@ function streamAttachedRunResponse(
             enqueue(() =>
               stream.writeSSE({
                 event: term.type,
-                data: JSON.stringify(term),
+                data: JSON.stringify(projectTurnWirePayload(term)),
               }),
             );
           }
@@ -875,7 +883,7 @@ function streamAttachedRunResponse(
             enqueue(() =>
               stream.writeSSE({
                 event: ev.type,
-                data: JSON.stringify(ev),
+                data: JSON.stringify(projectTurnWirePayload(ev)),
               }),
             );
             if (
@@ -1284,7 +1292,12 @@ app.patch("/api/personas/:id", async (c) => {
     for (const updatedRoom of updatedRooms) {
       emitRoomUpdated(updatedRoom);
     }
-    return c.json({ persona, updatedRooms, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+    return c.json({
+      persona,
+      updatedRooms: projectRoomsForList(updatedRooms),
+      rooms: projectRoomsForList(kernel.listRooms()),
+      personas: kernel.listPersonas(),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -1296,7 +1309,7 @@ app.post("/api/personas/:id/contacts", async (c) => {
   const inContacts = typeof body.inContacts === "boolean" ? body.inContacts : true;
   try {
     const res = kernel.setPersonaInContacts(personaId, inContacts);
-    return c.json(res);
+    return c.json({ ...res, rooms: projectRoomsForList(res.rooms) });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -1313,7 +1326,12 @@ app.post("/api/personas/:id/open-direct", async (c) => {
       observeOnly: Boolean(body?.observeOnly),
       groupRoomId: typeof body?.groupRoomId === "string" ? body.groupRoomId : undefined,
     });
-    return c.json({ ...res, personas: kernel.listPersonas() });
+    return c.json({
+      ...res,
+      room: projectRoomForList(res.room),
+      rooms: projectRoomsForList(res.rooms),
+      personas: kernel.listPersonas(),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -1337,7 +1355,7 @@ app.post("/api/personas/:id/unfollow", (c) => {
     emitRoomDeleted(rid);
   }
   reconcileAllWithWhitelist("persona_unfollowed");
-  return c.json(res);
+  return c.json({ ...res, rooms: projectRoomsForList(res.rooms) });
 });
 
 // ==================== Uploads (Images & Files) ====================
@@ -1949,7 +1967,10 @@ app.get("/api/archive/deleted", (c) => {
     beforeTs: beforeTs !== undefined && Number.isFinite(beforeTs) ? beforeTs : undefined,
     limit: Number.isFinite(limitRaw) ? limitRaw : 50,
   });
-  return c.json(page);
+  return c.json({
+    ...page,
+    deletedRooms: projectRoomsForList(page.deletedRooms),
+  });
 });
 
 app.post("/api/archive/rooms/:id/restore", (c) => {
@@ -1960,7 +1981,10 @@ app.post("/api/archive/rooms/:id/restore", (c) => {
   const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
   return c.json({
     ...res,
+    room: projectRoomForList(res.room),
+    rooms: projectRoomsForList(res.rooms),
     ...trashPage,
+    deletedRooms: projectRoomsForList(trashPage.deletedRooms),
     stats: kernel.getArchiveStats(),
   });
 });
@@ -1974,6 +1998,7 @@ app.delete("/api/archive/rooms/:id", (c) => {
   return c.json({
     purged: res.purged,
     ...trashPage,
+    deletedRooms: projectRoomsForList(trashPage.deletedRooms),
     stats: kernel.getArchiveStats(),
   });
 });
@@ -2022,6 +2047,7 @@ app.post("/api/archive/trash/purge-batch", async (c) => {
   return c.json({
     purgedCount,
     ...trashPage,
+    deletedRooms: projectRoomsForList(trashPage.deletedRooms),
     stats: kernel.getArchiveStats(),
   });
 });
@@ -2062,9 +2088,10 @@ app.post("/api/archive/clear-all-chats", (c) => {
   const trashPage = kernel.listRecoverableTrashPaged({ limit: 50 });
   return c.json({
     clearedCount,
-    rooms: kernel.listRooms(),
+    rooms: projectRoomsForList(kernel.listRooms()),
     personas: kernel.listPersonas(),
     ...trashPage,
+    deletedRooms: projectRoomsForList(trashPage.deletedRooms),
     stats: kernel.getArchiveStats(),
   });
 });
@@ -2109,7 +2136,7 @@ app.get("/api/dataset/query", (c) => {
 
 app.get("/api/rooms", (c) => {
   c.header("Cache-Control", "no-store");
-  return c.json({ rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+  return c.json({ rooms: projectRoomsForList(kernel.listRooms()), personas: kernel.listPersonas() });
 });
 
 app.post("/api/rooms", async (c) => {
@@ -2127,7 +2154,7 @@ app.post("/api/rooms", async (c) => {
     },
   });
   emitRoomUpdated(room);
-  return c.json({ room }, 201);
+  return c.json({ room: projectRoomForList(room) }, 201);
 });
 
 app.post("/api/groups", async (c) => {
@@ -2147,7 +2174,7 @@ app.post("/api/groups", async (c) => {
       },
     });
     emitRoomUpdated(room);
-    return c.json({ room, rooms: kernel.listRooms() }, 201);
+    return c.json({ room: projectRoomForList(room), rooms: projectRoomsForList(kernel.listRooms()) }, 201);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -2270,7 +2297,7 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "turn_status",
-              data: JSON.stringify(ev),
+              data: JSON.stringify(projectTurnWirePayload(ev)),
             }),
           );
         });
@@ -2321,7 +2348,7 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "room_updated",
-              data: JSON.stringify({ type: "room_updated", room }),
+              data: JSON.stringify({ type: "room_updated", room: projectRoomForList(room) }),
             }),
           );
         };
@@ -2345,7 +2372,11 @@ app.get("/api/rooms/turn-events", (c) => {
           enqueue(() =>
             stream.writeSSE({
               event: "room_messages_updated",
-              data: JSON.stringify({ type: "room_messages_updated", roomId: ev.roomId, room: ev.room }),
+              data: JSON.stringify({
+                type: "room_messages_updated",
+                roomId: ev.roomId,
+                room: ev.room ? projectRoomForList(ev.room) : undefined,
+              }),
             }),
           );
         };
@@ -2571,7 +2602,7 @@ app.post("/api/squads/stop", async (c) => {
     followUpText: typeof body.followUpText === "string" ? body.followUpText : undefined,
     locale: normalizeAppLocale(body.locale),
   });
-  return c.json({ ...res, rooms: kernel.listRooms() });
+  return c.json({ ...res, rooms: projectRoomsForList(kernel.listRooms()) });
 });
 
 app.post("/api/squads/abandon", async (c) => {
@@ -2579,7 +2610,7 @@ app.post("/api/squads/abandon", async (c) => {
   const groupRoomId = String(body.groupRoomId || "");
   if (!groupRoomId) return c.json({ error: "groupRoomId is required" }, 400);
   await squadRunner.abandonFlow(groupRoomId, normalizeAppLocale(body.locale));
-  return c.json({ ok: true, rooms: kernel.listRooms() });
+  return c.json({ ok: true, rooms: projectRoomsForList(kernel.listRooms()) });
 });
 
 app.post("/api/squads/follow-up", async (c) => {
@@ -2590,13 +2621,16 @@ app.post("/api/squads/follow-up", async (c) => {
     return c.json({ error: "groupRoomId and text are required" }, 400);
   }
   const room = squadRunner.recordFollowUp(groupRoomId, text);
-  return c.json({ room, rooms: kernel.listRooms() });
+  return c.json({
+    room: room ? projectRoomForList(room) : room,
+    rooms: projectRoomsForList(kernel.listRooms()),
+  });
 });
 
 app.get("/api/rooms/:id", (c) => {
   const room = kernel.getRoom(c.req.param("id"));
   if (!room) return c.json({ error: "Room not found" }, 404);
-  return c.json({ room });
+  return c.json({ room: projectRoomForDetail(room) });
 });
 
 app.patch("/api/rooms/:id", async (c) => {
@@ -2647,7 +2681,11 @@ app.patch("/api/rooms/:id", async (c) => {
         : undefined,
     );
     emitRoomUpdated(room);
-    return c.json({ room, rooms: kernel.listRooms(), personas: kernel.listPersonas() });
+    return c.json({
+      room: projectRoomForList(room),
+      rooms: projectRoomsForList(kernel.listRooms()),
+      personas: kernel.listPersonas(),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -2665,7 +2703,11 @@ app.post("/api/rooms/:id/clear-chat", (c) => {
   });
   if (res.room) emitRoomUpdated(res.room);
   else emitRoomDeleted(roomId);
-  return c.json(res);
+  return c.json({
+    ...res,
+    room: res.room ? projectRoomForList(res.room) : res.room,
+    rooms: projectRoomsForList(res.rooms),
+  });
 });
 
 app.delete("/api/rooms/:id", (c) => {
@@ -2679,7 +2721,10 @@ app.delete("/api/rooms/:id", (c) => {
     clearSessionGrants: true,
   });
   emitRoomDeleted(roomId);
-  return c.json(res);
+  return c.json({
+    ...res,
+    rooms: projectRoomsForList(res.rooms),
+  });
 });
 
 app.post("/api/groups/:id/dissolve", (c) => {
@@ -2695,7 +2740,11 @@ app.post("/api/groups/:id/dissolve", (c) => {
       const released = res.rooms.find((r) => r.id === rid);
       if (released) emitRoomUpdated(released);
     }
-    return c.json({ ...res, personas: kernel.listPersonas() });
+    return c.json({
+      ...res,
+      rooms: projectRoomsForList(res.rooms),
+      personas: kernel.listPersonas(),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -2705,7 +2754,13 @@ app.get("/api/groups/:id/member-rooms", (c) => {
   const groupId = c.req.param("id");
   try {
     const memberRooms = kernel.getGroupMemberDirectRooms(groupId);
-    return c.json({ memberRooms, rooms: kernel.listRooms() });
+    const projectedMemberRooms = Object.fromEntries(
+      Object.entries(memberRooms).map(([pid, r]) => [pid, projectRoomForList(r)]),
+    );
+    return c.json({
+      memberRooms: projectedMemberRooms,
+      rooms: projectRoomsForList(kernel.listRooms()),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -2825,7 +2880,8 @@ app.post("/api/rooms/:id/members", async (c) => {
     emitRoomUpdated(res.room);
     return c.json({
       ...res,
-      rooms: kernel.listRooms(),
+      room: projectRoomForList(res.room),
+      rooms: projectRoomsForList(kernel.listRooms()),
     });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -2838,7 +2894,10 @@ app.delete("/api/rooms/:id/members/:personaId", (c) => {
   try {
     const room = kernel.removePersonaFromGroup(roomId, personaId);
     emitRoomUpdated(room);
-    return c.json({ room, rooms: kernel.listRooms() });
+    return c.json({
+      room: projectRoomForList(room),
+      rooms: projectRoomsForList(kernel.listRooms()),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -3034,7 +3093,11 @@ app.post("/api/rooms/:id/messages/record", async (c) => {
   }
   try {
     const res = kernel.recordRoomMessage(roomId, { role, content, personaId, meta });
-    return c.json({ ...res, rooms: kernel.listRooms() });
+    return c.json({
+      ...res,
+      room: res.room ? projectRoomForList(res.room) : res.room,
+      rooms: projectRoomsForList(kernel.listRooms()),
+    });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -3262,7 +3325,7 @@ app.post("/api/rooms/:id/rewind", async (c) => {
     return c.json({
       rewind,
       segment,
-      rooms: kernel.listRooms(),
+      rooms: projectRoomsForList(kernel.listRooms()),
     });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -3289,7 +3352,7 @@ app.post("/api/rooms/:id/rewind/undo", async (c) => {
     return c.json({
       undo,
       segment,
-      rooms: kernel.listRooms(),
+      rooms: projectRoomsForList(kernel.listRooms()),
     });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
@@ -3385,7 +3448,7 @@ app.post("/api/rooms/:id/rollover", async (c) => {
     const rollover = await engine.attachRolloverBatonIfEnabled(roomId, rawRollover);
     const room = kernel.getRoom(roomId);
     const segment = kernel.getSegmentMessages(roomId);
-    return c.json({ rollover, room, segment });
+    return c.json({ rollover, room: room ? projectRoomForList(room) : room, segment });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -3405,7 +3468,15 @@ app.post("/api/rooms/:id/personas", async (c) => {
       accentColor: body.accentColor ? String(body.accentColor) : undefined,
     });
     const room = kernel.getRoom(roomId);
-    return c.json({ persona, room, rooms: kernel.listRooms(), personas: kernel.listPersonas() }, 201);
+    return c.json(
+      {
+        persona,
+        room: room ? projectRoomForList(room) : room,
+        rooms: projectRoomsForList(kernel.listRooms()),
+        personas: kernel.listPersonas(),
+      },
+      201,
+    );
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -3416,7 +3487,7 @@ app.post("/api/rooms/:id/active-persona", async (c) => {
   const body = await c.req.json();
   try {
     const room = kernel.setActivePersona(roomId, String(body.personaId || ""));
-    return c.json({ room });
+    return c.json({ room: projectRoomForList(room) });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -3427,7 +3498,7 @@ app.patch("/api/rooms/:id/sop", async (c) => {
   const body = await c.req.json();
   try {
     const room = kernel.updateRunState(roomId, body);
-    return c.json({ room });
+    return c.json({ room: projectRoomForList(room) });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -3443,7 +3514,7 @@ app.post("/api/rooms/:id/assets", async (c) => {
       kind: body.kind || "note",
     });
     const room = kernel.getRoom(roomId);
-    return c.json({ asset, room }, 201);
+    return c.json({ asset, room: room ? projectRoomForList(room) : room }, 201);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 400);
   }
@@ -4748,8 +4819,8 @@ app.post("/api/token-optimization/open-calibrator", async (c) => {
 
   return c.json({
     ok: true,
-    room: opened.room,
-    rooms: opened.rooms,
+    room: projectRoomForList(opened.room),
+    rooms: projectRoomsForList(opened.rooms),
     personas: kernel.listPersonas(),
     prompt,
     tokenOptimization,
@@ -4988,7 +5059,7 @@ app.post("/api/rooms/:id/auth/directories", async (c) => {
   try {
     const { room, snapshot } = engine.updateRoomAuth(roomId, { addDirectory: dirPath });
     emitRoomUpdated(room);
-    return c.json({ room, snapshot }, 201);
+    return c.json({ room: projectRoomForList(room), snapshot }, 201);
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
@@ -5005,7 +5076,7 @@ app.delete("/api/rooms/:id/auth/directories", async (c) => {
   try {
     const { room, snapshot } = engine.updateRoomAuth(roomId, { removeDirectory: dirPath });
     emitRoomUpdated(room);
-    return c.json({ room, snapshot });
+    return c.json({ room: projectRoomForList(room), snapshot });
   } catch (err) {
     return c.json({ error: (err as Error).message }, 404);
   }
