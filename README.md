@@ -205,6 +205,18 @@
 
 ---
 
+## Remote Access & Mobile Companion (Host-to-Phone Setup)
+
+Control your home Mac/Windows coding workspace from your phone over 5G without buying a public IP, exposing router ports, or running a separate 24/7 Linux server:
+
+- **On Home Wi-Fi (30 seconds)**: Open **Settings → LAN & Mobile Access**, enable **LAN Access**, set **Prevent Sleep** to **AC Only** (stays awake while plugged in, sleeps normally on battery), scan the QR code on iPhone/Android, enter the **6-digit code**, and tap **Add to Home Screen** for a full-screen PWA.
+- **Away From Home Over 5G (Zero Public IP, ~22 MB RAM, 0.0% Idle CPU)**: Run open-source [**EasyTier**](https://github.com/EasyTier/EasyTier) directly on your main Mac in user-space subnet-proxy mode (`no_tun = true` — no virtual NIC, no routing table changes, no `sudo`, zero conflict with system proxy rules) and export both your home subnet (e.g. `192.168.1.0/24`) and an anti-collision alias (`10.126.1.55/32 -> 192.168.1.55/32`) for hotels/cafes that share `192.168.1.x`.
+- **Built for Cellular Networks (`v0.1.50+`)**: Dynamic Brotli/Gzip API compression + list/detail wire projection + closed-segment compaction cut real 155-room `/api/rooms` payloads from **12.51 MB → 102.9 KB Brotli (-99.2%)**, paired with EasyTier `Zstd` + `enable_kcp_proxy = true` + `mtu = 1280`.
+- **Optional Full Desktop Control**: Enable built-in **macOS Screen Sharing (VNC port 5900)** to handle rare OS dialogs from RealVNC Viewer over the same encrypted mesh.
+- **Step-by-Step Host & Phone Guide (Copy-Paste Configs)**: Read [**`docs/REMOTE_ACCESS.md`**](./docs/REMOTE_ACCESS.md) ([简体中文教程](./docs/REMOTE_ACCESS.zh-CN.md) · [Full Blog Walkthrough](https://hooosberg.com/en/blog/tedcub-remote-access-easytier-guide/)).
+
+---
+
 ## How Tedcub Connects to SOP.md
 
 ```mermaid
