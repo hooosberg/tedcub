@@ -51,6 +51,12 @@ jobs:
       - name: Typecheck
         run: npm run typecheck
 
+      - name: Run Windows native security red-team suite
+        run: npm run test:security-redteam
+
+      - name: Run Windows external CLI invocation tests
+        run: npm run test:clis
+
       - name: Stage & SHA-256-verify Windows core capabilities (AgentLimb + cua-driver)
         run: npm run stage:windows:vendor
 

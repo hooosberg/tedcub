@@ -25,7 +25,7 @@ function makeTask(overrides: Partial<ScheduledTask>): ScheduledTask {
     mode: "notify",
     purpose: "user_task",
     roomId: "room_1",
-    roomName: "林致远",
+    roomName: "Dev Partner",
     prompt: "记得检查版本",
     kind: "once",
     status: "active",
@@ -516,7 +516,7 @@ test("formatElapsedStopwatch and computeRoomResourceActivityByRoom distinguish b
           source: "detached",
           kind: "heavy",
           roomId: "room_renderer",
-          ownerName: "Tedcub · 宣传片制作",
+          ownerName: "Tedcub · Promo Video",
           label: "assemble_master.py",
           pid: 98765,
           startedAt: "2026-12-13T09:57:00.000Z",
@@ -525,9 +525,9 @@ test("formatElapsedStopwatch and computeRoomResourceActivityByRoom distinguish b
       ],
     },
     [
-      { id: "room_renderer", name: "Tedcub · 宣传片制作", kind: "direct" },
-      { id: "room_q1", name: "齐衡", kind: "direct" },
-      { id: "room_q2", name: "苏砚秋", kind: "direct" },
+      { id: "room_renderer", name: "Tedcub · Promo Video", kind: "direct" },
+      { id: "room_q1", name: "Partner A", kind: "direct" },
+      { id: "room_q2", name: "Partner B", kind: "direct" },
     ],
   );
 
@@ -537,7 +537,7 @@ test("formatElapsedStopwatch and computeRoomResourceActivityByRoom distinguish b
   // Queued rooms preserve FIFO queue positions & blocker name
   assert.equal(activity.room_q1?.kind, "resource_queued");
   assert.equal(activity.room_q1?.queuePosition, 1);
-  assert.deepEqual(activity.room_q1?.blockerNames, ["Tedcub · 宣传片制作"]);
+  assert.deepEqual(activity.room_q1?.blockerNames, ["Tedcub · Promo Video"]);
   assert.equal(activity.room_q2?.kind, "resource_queued");
   assert.equal(activity.room_q2?.queuePosition, 2);
 });

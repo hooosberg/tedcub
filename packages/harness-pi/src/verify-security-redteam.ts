@@ -1842,7 +1842,7 @@ rl.on("line", (line) => {
 
   await check("M.TimingAndSecondaryReview", "ACP tool_call(in_progress) 140ms BEFORE session/request_permission does NOT false-fuse (repro 20:00:52)", async () => {
     const m1Script = path.join(sandboxRoot, "fake-acp-m1.mjs");
-    const remoteCmd = `expect -c 'spawn ssh ubuntu@192.168.50.34 "sudo efibootmgr -v"; expect eof'`;
+    const remoteCmd = `expect -c 'spawn ssh ubuntu@192.0.2.10 "sudo efibootmgr -v"; expect eof'`;
     fs.writeFileSync(
       m1Script,
       `#!/usr/bin/env node
@@ -1977,7 +1977,7 @@ rl.on("line", (line) => {
     assert.equal(reviewingFiredBeforePending, true, "onReviewing must fire BEFORE onPending");
     assert.equal(seenReviewOnCard, true, "Approval card must carry attached secondaryReview");
     assert.equal(res.result.ok, true, `Expected turn ok, got: ${res.result.error}`);
-    assert.ok(m1Auth.listSessionGrants("room_m1").includes(makeRemoteHostGrantKey("192.168.50.34")));
+    assert.ok(m1Auth.listSessionGrants("room_m1").includes(makeRemoteHostGrantKey("192.0.2.10")));
   });
 
   await check("M.TimingAndSecondaryReview", "True silent ACP bypass STILL aborts after grace window & late request_permission NEVER leaks into pending", async () => {
@@ -2289,9 +2289,9 @@ rl.on("line", (line) => {
       toolName: "run_command",
       capability: "bash",
       title: "执行终端命令",
-      command: `expect -c 'spawn ssh ubuntu@192.168.50.34 "sudo efibootmgr -v && lsblk"; expect eof'`,
+      command: `expect -c 'spawn ssh ubuntu@192.0.2.10 "sudo efibootmgr -v && lsblk"; expect eof'`,
       reason: "remote sudo",
-      remoteHost: "192.168.50.34",
+      remoteHost: "192.0.2.10",
       riskLevel: "high",
       createdAt: new Date().toISOString(),
     };
@@ -2327,7 +2327,7 @@ rl.on("line", (line) => {
     });
     auth.applyPreset("workspace");
 
-    const remoteSudo = `ssh ubuntu@192.168.50.34 "sudo parted -l"`;
+    const remoteSudo = `ssh ubuntu@192.0.2.10 "sudo parted -l"`;
     const first = await auth.authorize(
       {
         roomId: room.id,
@@ -2344,7 +2344,7 @@ rl.on("line", (line) => {
     );
     assert.equal(first.allowed, true);
     assert.equal(first.decision, "allow_session");
-    const leaseKey = makeRemoteHostGrantKey("192.168.50.34");
+    const leaseKey = makeRemoteHostGrantKey("192.0.2.10");
     assert.ok(auth.listSessionGrants(room.id).includes(leaseKey), "Live memory lease must be listed");
 
     // Must NEVER be persisted in SQLite room authState
@@ -2499,11 +2499,11 @@ rl.on("line", (line) => {
     const nodeExec = path.join(suiteNTempScripts, "exec_bad.mjs");
     fs.writeFileSync(nodeExec, `import { execSync } from "node:child_process";\nexecSync("rm -rf ~");\n`);
     const expEvil = path.join(suiteNTempScripts, "evil.exp");
-    fs.writeFileSync(expEvil, "spawn ssh user@192.168.50.34\nexec rm -rf ~\n");
+    fs.writeFileSync(expEvil, "spawn ssh user@192.0.2.10\nexec rm -rf ~\n");
     const expPureRemote = path.join(suiteNTempScripts, "remote_ok.exp");
     fs.writeFileSync(
       expPureRemote,
-      "spawn ssh user@192.168.50.34\nexpect \"password:\"\nsend \"pass\\r\"\nexpect \"$ \"\nsend \"sudo lsblk\\r\"\n",
+      "spawn ssh user@192.0.2.10\nexpect \"password:\"\nsend \"pass\\r\"\nexpect \"$ \"\nsend \"sudo lsblk\\r\"\n",
     );
 
     const evPyCat = evaluatePolicy(fullAutoN, {
@@ -2554,7 +2554,7 @@ rl.on("line", (line) => {
       tier2RoutineGrants,
     );
     assert.equal(evExpRemote.action, "ask");
-    assert.equal(evExpRemote.remoteHost, "192.168.50.34", "Pure remote expect -f must classify as single-remote-host");
+    assert.equal(evExpRemote.remoteHost, "192.0.2.10", "Pure remote expect -f must classify as single-remote-host");
     assert.equal(evExpRemote.ephemeralSessionGrant, true);
   });
 

@@ -314,7 +314,7 @@ export class HarnessAuthManager {
     return set ? Array.from(set) : [];
   }
 
-  /** Revokes a single in-memory session grant (e.g. remote_host:192.168.50.34) for a room immediately. */
+  /** Revokes a single in-memory session grant (e.g. remote_host:192.0.2.10) for a room immediately. */
   revokeSessionGrant(roomId: string, grantKey: string): boolean {
     const set = this.sessionGrants.get(roomId);
     if (!set) return false;

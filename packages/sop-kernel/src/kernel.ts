@@ -130,12 +130,18 @@ import type {
 
 const MAX_ROOM_ASSETS_LRU = 12;
 
-export function isNoisyAssetPath(rawPath: string): boolean {
+export function isNoisyAssetPath(rawPath: string, allowedMountRoots: string[] = []): boolean {
   const norm = (rawPath || "").replace(/\\/g, "/").trim();
   if (!norm) return true;
   if (/[*?<>|;`${}()[\]"'\r\n]|%0?\d+[dsx]|\\$/.test(rawPath.trim())) return true;
   const trimmedNoTrail = norm.length > 1 ? norm.replace(/\/+$/, "") : norm;
   const homeNorm = path.resolve(os.homedir()).replace(/\\/g, "/").replace(/\/+$/, "");
+  const normCmp = process.platform === "win32" ? norm.toLowerCase() : norm;
+  const inAllowedMount = allowedMountRoots.some((m) => {
+    const mNorm = path.resolve(m).replace(/\\/g, "/").replace(/\/+$/, "");
+    const mCmp = process.platform === "win32" ? mNorm.toLowerCase() : mNorm;
+    return normCmp === mCmp || normCmp.startsWith(mCmp + "/");
+  });
   if (
     trimmedNoTrail === "/" ||
     trimmedNoTrail === "/Users" ||
@@ -155,7 +161,7 @@ export function isNoisyAssetPath(rawPath: string): boolean {
     norm.startsWith("/usr/") ||
     norm.startsWith("/bin/") ||
     norm.startsWith("/sbin/") ||
-    norm.startsWith("/private/tmp/") ||
+    (!inAllowedMount && norm.startsWith("/private/tmp/")) ||
     trimmedNoTrail === `${homeNorm}/.tedcub` ||
     trimmedNoTrail === `${homeNorm}/.gemini` ||
     trimmedNoTrail === `${homeNorm}/.antigravity` ||
@@ -175,10 +181,12 @@ export function isNoisyAssetPath(rawPath: string): boolean {
     norm.includes("/.tedcub/") ||
     norm.includes("/node_modules/") ||
     norm.includes("/.git/") ||
-    norm.includes("/_tmp") ||
-    norm.includes("/tmp/") ||
-    norm.startsWith("/tmp/") ||
-    /\/(?:_?tmp|temp|cache|frames?)[-_/.]/i.test(norm) ||
+    (!inAllowedMount && (
+      norm.includes("/_tmp") ||
+      norm.includes("/tmp/") ||
+      norm.startsWith("/tmp/") ||
+      /\/(?:_?tmp|temp|cache|frames?)[-_/.]/i.test(norm)
+    )) ||
     /\.(?:tmp|part|crdownload|lock|log|pyc)$/i.test(norm) ||
     /(?:^|\/)(?:frame|chunk|seg|L\d+)[_-]\d+\.(?:png|jpg|jpeg|webp|mp3|wav|pcm|mp4)$/i.test(norm)
   );
@@ -2853,7 +2861,10 @@ export class SopKernel {
       kind: input.kind,
       addedAt: new Date().toISOString(),
     };
-    if ((input.kind === "file" || input.kind === "folder") && isNoisyAssetPath(input.location)) {
+    if (
+      (input.kind === "file" || input.kind === "folder") &&
+      isNoisyAssetPath(input.location, this.getProjectInferenceMountRoots())
+    ) {
       return asset;
     }
     room.assets.push(asset);

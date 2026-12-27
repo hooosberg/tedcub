@@ -253,7 +253,7 @@ function buildReviewerPrompt(ctx: SecondarySecurityReviewContext): string {
     '  "riskScore": 1到10的整数,',
     '  "riskTier": "low" | "medium" | "high" | "critical",',
     '  "targetScope": "local" | "remote" | "mixed" | "unknown",',
-    '  "targetLabel": "例如：远程主机 192.168.50.34 或 本机 macOS",',
+    '  "targetLabel": "例如：远程主机 192.0.2.10 或 本机 macOS",',
     '  "readOnly": true或false,',
     '  "reversible": true或false,',
     '  "plainSummary": "1-2句极简大白话，说清这条命令到底要干什么",',
