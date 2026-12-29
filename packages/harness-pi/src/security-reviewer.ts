@@ -11,6 +11,11 @@ import {
 import type { ProviderPluginId } from "@chat-sop/provider-plugins";
 import { resolveFastAgyModel, runAgyCliTurn } from "./gemini-cli.js";
 import { runExternalCliTurn } from "./external-cli.js";
+import {
+  createGeminiRoboticsStreamFn,
+  normalizeGeminiBaseUrl,
+  resolveGeminiApiKey,
+} from "./gemini-robotics.js";
 
 export interface SecurityReviewerLlmConfig {
   mode: ProviderPluginId;
@@ -420,16 +425,26 @@ async function runIsolatedReviewLlm(
       return null;
     }
 
+    const isGeminiNative = llmConfig.mode === "gemini-robotics";
+    const resolvedApiKey = isGeminiNative
+      ? resolveGeminiApiKey(llmConfig.apiKey)
+      : llmConfig.apiKey;
     const useLiveApi =
-      (llmConfig.mode === "ninerouter" ||
-        llmConfig.mode === "zengate" ||
-        llmConfig.mode === "ollama" ||
-        llmConfig.mode === "openai-compatible") &&
-      Boolean(llmConfig.baseUrl) &&
-      Boolean(llmConfig.apiKey);
+      isGeminiNative
+        ? Boolean(resolvedApiKey)
+        : (llmConfig.mode === "ninerouter" ||
+            llmConfig.mode === "zengate" ||
+            llmConfig.mode === "ollama" ||
+            llmConfig.mode === "openai-compatible") &&
+          Boolean(llmConfig.baseUrl) &&
+          Boolean(resolvedApiKey);
     if (!useLiveApi) return null;
 
-    const model = buildPiModelForReviewer(llmConfig);
+    const model = buildPiModelForReviewer({
+      ...llmConfig,
+      baseUrl: isGeminiNative ? normalizeGeminiBaseUrl(llmConfig.baseUrl) : llmConfig.baseUrl,
+      apiKey: resolvedApiKey,
+    });
     const agent = new Agent({
       sessionId: `sec-review:${Date.now()}`,
       initialState: {
@@ -440,7 +455,15 @@ async function runIsolatedReviewLlm(
         tools: [],
         messages: [],
       },
-      getApiKey: () => llmConfig.apiKey,
+      ...(isGeminiNative
+        ? {
+            streamFn: createGeminiRoboticsStreamFn({
+              apiKey: resolvedApiKey,
+              baseUrl: normalizeGeminiBaseUrl(llmConfig.baseUrl),
+            }),
+          }
+        : {}),
+      getApiKey: () => resolvedApiKey,
     });
     const onInnerAbort = () => {
       try {

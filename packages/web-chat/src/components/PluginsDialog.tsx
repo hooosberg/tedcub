@@ -19,6 +19,7 @@ import {
 import {
   api,
   type CoreCapabilitiesStatusSnapshot,
+  type HealthInfo,
   type IosSimulatorPluginStatus,
 } from "../api";
 import { useAppPreferences } from "../preferences";
@@ -34,10 +35,13 @@ const CHROME_STORE_URL =
 const AGENTLIMB_GITHUB_URL = "https://github.com/hooosberg/AgentLimb";
 const CUA_DRIVER_GITHUB_URL = "https://github.com/trycua/cua/tree/main/libs/cua-driver/rust";
 const IOS_SIMULATOR_GITHUB_URL = "https://github.com/hooosberg/antigravity-ios-simulator";
+const APPDOM_EXTENSION_PRODUCT_URL_ZH = "https://hooosberg.com/apps/appdom-driver/";
+const APPDOM_EXTENSION_PRODUCT_URL_EN = "https://hooosberg.com/en/apps/appdom-driver/";
 
 export function PluginsDialog({
   open,
   onOpenChange,
+  health,
   pluginStates,
   onTogglePlugin,
   embedded = false,
@@ -49,6 +53,7 @@ export function PluginsDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  health?: HealthInfo | null;
   pluginStates: UiPluginStateMap;
   onTogglePlugin: (id: UiPluginId) => void;
   embedded?: boolean;
@@ -73,6 +78,14 @@ export function PluginsDialog({
   const [iosSimBusy, setIosSimBusy] = useState(false);
   const [iosSimError, setIosSimError] = useState<string | null>(null);
   const [iosSimNotice, setIosSimNotice] = useState<string | null>(null);
+
+  const isMacPlatform =
+    typeof navigator !== "undefined" &&
+    /mac/i.test(navigator.platform || navigator.userAgent || "");
+  const isWinPlatform =
+    typeof navigator !== "undefined" &&
+    !isMacPlatform &&
+    /win/i.test(navigator.platform || navigator.userAgent || "");
 
   const loadCoreStatus = useCallback(async (probe = true) => {
     try {
@@ -117,7 +130,10 @@ export function PluginsDialog({
     };
   }, [open, loadCoreStatus, loadIosSim]);
 
-  const handleToggleCore = async (id: "desktop-control" | "browser-control", enabled: boolean) => {
+  const handleToggleCore = async (
+    id: "desktop-control" | "browser-control" | "appdom-control",
+    enabled: boolean,
+  ) => {
     setCoreBusy((prev) => ({ ...prev, [id]: true }));
     setCoreError(null);
     setCoreNotice(null);
@@ -128,6 +144,50 @@ export function PluginsDialog({
       setCoreError((err as Error).message || (isZh ? "切换失败" : "Toggle failed"));
     } finally {
       setCoreBusy((prev) => ({ ...prev, [id]: false }));
+    }
+  };
+
+  const handleRevealAppDomFolder = async () => {
+    setCoreBusy((prev) => ({ ...prev, revealAppDom: true }));
+    setCoreError(null);
+    setCoreNotice(null);
+    try {
+      const res = await api.revealAppDomExtensionFolder();
+      if (res.status) setCoreStatus(res.status);
+      if (res.ok && res.openedPath) {
+        setCoreNotice(
+          isZh
+            ? `已打开扩展目录：${res.openedPath}`
+            : `Opened extension directory: ${res.openedPath}`,
+        );
+      } else if (res.error) {
+        setCoreError(res.error);
+      }
+    } catch (err) {
+      setCoreError((err as Error).message || (isZh ? "打开扩展目录失败" : "Failed to open extension folder"));
+    } finally {
+      setCoreBusy((prev) => ({ ...prev, revealAppDom: false }));
+    }
+  };
+
+  const handleRescanAppDom = async () => {
+    setCoreBusy((prev) => ({ ...prev, rescanAppDom: true }));
+    setCoreError(null);
+    setCoreNotice(null);
+    try {
+      const res = await api.getCoreCapabilitiesStatus(true);
+      setCoreStatus(res.status);
+      if (res.status.appdom?.installed) {
+        setCoreNotice(
+          isZh
+            ? `已检测到本地 AppDOM 扩展包${res.status.appdom.version ? `（v${res.status.appdom.version}）` : ""}`
+            : `Detected local AppDOM extension pack${res.status.appdom.version ? ` (v${res.status.appdom.version})` : ""}`,
+        );
+      }
+    } catch (err) {
+      setCoreError((err as Error).message || (isZh ? "刷新检测失败" : "Rescan failed"));
+    } finally {
+      setCoreBusy((prev) => ({ ...prev, rescanAppDom: false }));
     }
   };
 
@@ -160,14 +220,6 @@ export function PluginsDialog({
       setCoreBusy((prev) => ({ ...prev, revealExt: false }));
     }
   };
-
-  const isMacPlatform =
-    typeof navigator !== "undefined" &&
-    /mac/i.test(navigator.platform || navigator.userAgent || "");
-  const isWinPlatform =
-    typeof navigator !== "undefined" &&
-    !isMacPlatform &&
-    /win/i.test(navigator.platform || navigator.userAgent || "");
 
   const buildChromeGuidePrompt = (extensionDir?: string) => {
     const normalizedPath = extensionDir ? extensionDir.replace(/\\/g, "/") : "";
@@ -349,6 +401,26 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
   const iosSimGithubUrl =
     (iosSimStatus?.repoUrl ? iosSimStatus.repoUrl.replace(/\.git$/i, "") : "") ||
     IOS_SIMULATOR_GITHUB_URL;
+  const appdomStatus = coreStatus?.appdom ?? null;
+  const appdomBackendPendingReload = Boolean(coreStatus && coreStatus.appdom === undefined);
+  const appdomInstalled = Boolean(appdomStatus?.installed || appdomStatus?.externalConfigured);
+  const appdomEnabled = appdomStatus?.enabled ?? true;
+  const appdomDocsUrl =
+    appdomStatus?.docsUrl ||
+    (isZh ? APPDOM_EXTENSION_PRODUCT_URL_ZH : APPDOM_EXTENSION_PRODUCT_URL_EN);
+
+  const tedcubCoreVersionLabel = health?.app?.displayVersion
+    ? health.app.displayVersion.replace(/^v/i, "")
+    : health?.app?.version || null;
+  const sopCoreVersionLabel = health?.sopCore?.version || null;
+  const desktopVersionLabel = coreStatus?.desktop.version || null;
+  const browserVersionLabel =
+    coreStatus?.browser.versionLabel || coreStatus?.browser.version || null;
+  const iosSimVersionLabel = iosSimStatus?.installed
+    ? iosSimStatus.version ||
+      (iosSimStatus.commitSha ? iosSimStatus.commitSha.slice(0, 7) : null)
+    : null;
+  const appdomVersionLabel = appdomStatus?.version || null;
 
   const missingMacDesktopPerms = osPermItems.some(
     (item) =>
@@ -361,6 +433,52 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
 
   const innerContent = (
     <div className="flex-1 space-y-6 overflow-y-auto p-6 text-xs">
+      {/* 0. At-a-Glance Module & Protocol Version Alignment Strip */}
+      <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 px-3.5 py-2.5">
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
+          <span className="mr-1 font-semibold text-slate-800">
+            {isZh ? "已装模块版本对齐：" : "Installed Versions:"}
+          </span>
+          {tedcubCoreVersionLabel && (
+            <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-700 ring-1 ring-slate-200/80">
+              Tedcub v{tedcubCoreVersionLabel}
+            </span>
+          )}
+          {sopCoreVersionLabel && (
+            <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-700 ring-1 ring-slate-200/80">
+              SOP.md v{sopCoreVersionLabel}
+            </span>
+          )}
+          <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-700 ring-1 ring-slate-200/80">
+            cua-driver {desktopVersionLabel ? `v${desktopVersionLabel}` : isZh ? "检测中" : "..."}
+          </span>
+          <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-700 ring-1 ring-slate-200/80">
+            AgentLimb {browserVersionLabel ? `v${browserVersionLabel}` : isZh ? "检测中" : "..."}
+          </span>
+          <span className="rounded-md bg-white px-2 py-0.5 font-mono text-[10.5px] text-slate-600 ring-1 ring-slate-200/80">
+            iOS Sim {iosSimVersionLabel ? `v${iosSimVersionLabel}` : isZh ? "未安装" : "Not installed"}
+          </span>
+          <span
+            className={`rounded-md px-2 py-0.5 font-mono text-[10.5px] ring-1 ${
+              appdomInstalled
+                ? "bg-violet-50/70 text-violet-800 ring-violet-200/80"
+                : "bg-white text-slate-500 ring-slate-200/80"
+            }`}
+          >
+            AppDOM{" "}
+            {appdomBackendPendingReload
+              ? isZh
+                ? "待核心热重启"
+                : "Reload core"
+              : appdomInstalled
+                ? `${appdomVersionLabel ? `v${appdomVersionLabel}` : "OK"} · ${isZh ? "外置专有" : "External"}`
+                : isZh
+                  ? "未安装"
+                  : "Not installed"}
+          </span>
+        </div>
+      </div>
+
       {/* 1. Core Built-in Control Capabilities */}
       <section className="space-y-2.5">
         <div>
@@ -395,6 +513,11 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                     <Monitor className="h-4 w-4 text-indigo-600" />
                     <span>{isZh ? "电脑桌面控制" : "Desktop Control"}</span>
                   </span>
+                  {desktopVersionLabel && (
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                      cua-driver v{desktopVersionLabel}
+                    </span>
+                  )}
                   {!desktopEnabled ? (
                     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
                       {isZh ? "已关闭" : "Off"}
@@ -512,13 +635,18 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                     <span>
                       {isZh
                         ? isWinPlatform
-                          ? "浏览器控制（Edge / Chrome）"
-                          : "Chrome 浏览器控制"
+                          ? "AgentLimb 浏览器控制（Edge / Chrome）"
+                          : "AgentLimb 浏览器控制"
                         : isWinPlatform
-                          ? "Browser Control (Edge / Chrome)"
-                          : "Chrome Browser Control"}
+                          ? "AgentLimb Browser Control (Edge / Chrome)"
+                          : "AgentLimb Browser Control"}
                     </span>
                   </span>
+                  {browserVersionLabel && (
+                    <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                      v{browserVersionLabel}
+                    </span>
+                  )}
                   {!browserEnabled ? (
                     <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
                       {isZh ? "已关闭" : "Off"}
@@ -565,8 +693,8 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                         : "Let partners read pages, inspect tabs, and fill forms. Checking extension connection…"
                       : browserConnected
                         ? isZh
-                          ? "已连接 Chrome 扩展，搭档可直接读写当前网页、多标签巡检与表单交互。"
-                          : "Chrome extension connected. Partners can read pages, inspect tabs, and interact with forms."
+                          ? "已连接自研 AgentLimb 扩展，搭档可直接读写当前网页、多标签巡检与表单交互。"
+                          : "Connected via AgentLimb extension. Partners can read pages, inspect tabs, and interact with forms."
                         : browserDisconnectedAfterPair
                           ? isZh
                             ? "曾配对过 Chrome 扩展，但当前未检测到浏览器连接（若已在 Chrome 删除或停用扩展，可通过下方商店 / GitHub 重新安装，或点「AI 引导安装」恢复）。"
@@ -698,8 +826,15 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                 className="flex items-center justify-between gap-4 rounded-xl border border-slate-200/90 bg-white px-4 py-3"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="text-[13px] font-semibold text-slate-900">
-                    {isZh ? plugin.nameZh : plugin.name}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[13px] font-semibold text-slate-900">
+                      {isZh ? plugin.nameZh : plugin.name}
+                    </span>
+                    {health?.app?.version && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] text-slate-500">
+                        {isZh ? `内置 · v${health.app.version}` : `Built-in · v${health.app.version}`}
+                      </span>
+                    )}
                   </div>
                   <div className="mt-0.5 text-[11.5px] leading-snug text-slate-500">
                     {isZh ? plugin.descriptionZh : plugin.description}
@@ -749,6 +884,13 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                   <Smartphone className="h-4 w-4 text-sky-600" />
                   <span>{isZh ? "iOS 模拟器" : "iOS Simulator"}</span>
                 </span>
+                {iosSimStatus?.installed && (iosSimStatus.version || iosSimStatus.commitSha) && (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                    {iosSimStatus.version ? `v${iosSimStatus.version}` : ""}
+                    {iosSimStatus.version && iosSimStatus.commitSha ? " · " : ""}
+                    {iosSimStatus.commitSha ? iosSimStatus.commitSha.slice(0, 7) : ""}
+                  </span>
+                )}
                 <span
                   className={`rounded-full px-2 py-0.5 text-[10.5px] font-medium ${
                     !iosSimStatus
@@ -924,6 +1066,181 @@ Walk me through in 3 short, plain steps (no need to pop up a folder window autom
                   </button>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+
+        {/* External Drop-in Visual Desktop Driver Slot (AppDOM Driver) */}
+        <div className="rounded-xl border border-slate-200/90 bg-white p-4">
+          <div className="flex items-start justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-slate-900">
+                  <Puzzle className="h-4 w-4 text-violet-600" />
+                  <span>{isZh ? "AppDOM 视觉桌面驱动" : "AppDOM Visual Desktop Driver"}</span>
+                </span>
+                {appdomStatus?.version && (
+                  <span className="rounded-full bg-violet-50 px-2 py-0.5 font-mono text-[10px] font-medium text-violet-700">
+                    v{appdomStatus.version}
+                  </span>
+                )}
+                {!coreStatus ? (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
+                    {isZh ? "检测中…" : "Checking…"}
+                  </span>
+                ) : appdomBackendPendingReload ? (
+                  <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700">
+                    {isZh ? "待核心热重启刷新" : "Pending Core Reload"}
+                  </span>
+                ) : appdomStatus && !appdomStatus.platformSupported ? (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
+                    {isZh ? "仅支持 macOS 14+" : "macOS 14+ Only"}
+                  </span>
+                ) : !appdomInstalled ? (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
+                    {isZh ? "扩展插槽 · 未安装" : "Extension Slot · Not Installed"}
+                  </span>
+                ) : !appdomEnabled ? (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-medium text-slate-500">
+                    {isZh ? "已关闭" : "Off"}
+                  </span>
+                ) : missingMacDesktopPerms ? (
+                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700">
+                    <ShieldAlert className="h-3 w-3" />
+                    <span>{isZh ? "需开启辅助功能 / 屏幕录制" : "Needs macOS Permissions"}</span>
+                  </span>
+                ) : appdomStatus?.installed && (appdomStatus.profileCount ?? 0) === 0 ? (
+                  <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[10.5px] font-medium text-amber-700">
+                    {isZh ? "已安装 · 待放入布局配置" : "Installed · Layout Profile Needed"}
+                  </span>
+                ) : (
+                  <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+                    {isZh
+                      ? appdomStatus?.profileCount
+                        ? `已就绪 · ${appdomStatus.profileCount} 个布局配置`
+                        : "已就绪"
+                      : appdomStatus?.profileCount
+                        ? `Ready · ${appdomStatus.profileCount} profile(s)`
+                        : "Ready"}
+                  </span>
+                )}
+                {appdomInstalled && (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-500">
+                    {isZh ? "外置专有 · 不随包分发" : "External Proprietary · Unbundled"}
+                  </span>
+                )}
+                {appdomStatus?.externalConfigured && appdomStatus.installed && appdomEnabled && (
+                  <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] text-slate-500">
+                    {isZh ? "CLI + 直连 API 双通道已对齐" : "CLI + Direct API Ready"}
+                  </span>
+                )}
+              </div>
+              <p className="mt-1 text-[11.5px] leading-snug text-slate-500">
+                {appdomStatus && !appdomStatus.platformSupported
+                  ? isZh
+                    ? "面向无障碍树缺失桌面软件的端侧离线 OCR 视觉语义与零抢焦点操控扩展（当前支持 macOS 14+ 外部扩展包）。"
+                    : "Local offline OCR & zero-focus-steal automation extension for AX-deficient desktop apps (currently supports macOS 14+ external pack)."
+                  : !appdomInstalled
+                    ? isZh
+                      ? "面向无障碍树缺失（自绘 / Qt / 跨端）桌面软件的端侧离线 OCR 视觉语义与零抢焦点操控扩展。默认不随公开安装包分发，装入本地扩展包后自动激活。"
+                      : "Local offline OCR & zero-focus-steal extension for custom-rendered / AX-deficient desktop apps. Not bundled in public builds; activates automatically once installed."
+                    : !appdomEnabled
+                      ? isZh
+                        ? "已关闭 AppDOM 视觉桌面驱动。重新开启后可由外接 CLI 与直连大模型 API 统一调用。"
+                        : "AppDOM visual desktop driver is turned off. Turn on to expose across both external CLIs and direct model APIs."
+                      : appdomStatus?.installed && (appdomStatus.profileCount ?? 0) === 0
+                        ? isZh
+                          ? "已检测到本地 AppDOM 运行态，请将目标软件的 .layout.json 布局配置文件放入扩展配置目录。"
+                          : "Local AppDOM runtime detected. Drop your target app .layout.json file into the profiles directory."
+                        : isZh
+                          ? "已激活本地 AppDOM 视觉语义驱动，外接 CLI 与直连模型 API 均可零视觉 Token 操控已配置桌面应用。"
+                          : "Local AppDOM visual driver active across external CLIs and direct model APIs with zero vision-token overhead."}
+              </p>
+            </div>
+
+            {appdomInstalled && appdomStatus?.platformSupported && (
+              <button
+                type="button"
+                role="switch"
+                disabled={Boolean(coreBusy["appdom-control"])}
+                aria-checked={appdomEnabled}
+                onClick={() => void handleToggleCore("appdom-control", !appdomEnabled)}
+                className={`relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition disabled:opacity-50 ${
+                  appdomEnabled ? "bg-emerald-600" : "bg-slate-300"
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition ${
+                    appdomEnabled ? "translate-x-4.5" : "translate-x-1"
+                  }`}
+                />
+              </button>
+            )}
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={appdomDocsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 hover:text-slate-900"
+              >
+                <ExternalLink className="h-3 w-3" />
+                <span>
+                  {appdomInstalled
+                    ? isZh
+                      ? "扩展说明"
+                      : "Extension Info"
+                    : isZh
+                      ? "扩展说明与获取"
+                      : "Learn More"}
+                </span>
+              </a>
+
+              {appdomStatus?.installDir && (
+                <button
+                  type="button"
+                  disabled={Boolean(coreBusy.revealAppDom)}
+                  onClick={() => void handleRevealAppDomFolder()}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+                >
+                  {coreBusy.revealAppDom ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <FolderOpen className="h-3 w-3" />
+                  )}
+                  <span>{isZh ? "打开配置目录" : "Open Folder"}</span>
+                </button>
+              )}
+
+              {!appdomInstalled && (
+                <span className="text-[11px] text-slate-400">
+                  {isZh ? "独立专有扩展包 · 按需私下安装" : "Optional external extension pack"}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5">
+              {appdomInstalled && appdomEnabled && missingMacDesktopPerms && onOpenPermissionsTab && (
+                <button
+                  type="button"
+                  onClick={onOpenPermissionsTab}
+                  className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-slate-800"
+                >
+                  <span>{isZh ? "去授权" : "Grant Access"}</span>
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={Boolean(coreBusy.rescanAppDom)}
+                onClick={() => void handleRescanAppDom()}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] text-slate-600 transition hover:bg-slate-50 hover:text-slate-900 disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${coreBusy.rescanAppDom ? "animate-spin" : ""}`} />
+                <span>{isZh ? "刷新检测" : "Rescan"}</span>
+              </button>
             </div>
           </div>
         </div>

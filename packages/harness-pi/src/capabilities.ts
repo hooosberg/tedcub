@@ -36,6 +36,7 @@ export interface PiMcpServerDescriptor {
   transport: "stdio" | "http" | "sse" | "unknown";
   commandOrUrl: string;
   source: "tedcub" | "pi" | "external";
+  version?: string | null;
   disabled?: boolean;
   configPath: string;
   description?: string;
@@ -367,6 +368,9 @@ export function listBuiltinSkills(): PiSkillDescriptor[] {
 export function getPiCapabilitiesSnapshot(opts?: {
   sopHubDir?: string;
   localMcpUrl?: string;
+  appVersion?: string | null;
+  sopCoreVersion?: string | null;
+  iosSimulatorVersion?: string | null;
   iosSimulatorEnabled?: boolean;
   coreCapabilitiesStatus?: CoreCapabilitiesStatusSnapshot | null;
   contextPlugins?: PiContextPluginDescriptor[];
@@ -409,6 +413,9 @@ export function getPiCapabilitiesSnapshot(opts?: {
     ...(coreStatus?.desktop.enabled
       ? CORE_CAPABILITY_MCP_TOOLS.filter((t) => t.name === "tedcub_desktop_control")
       : []),
+    ...(coreStatus?.appdom?.enabled && coreStatus?.appdom?.installed && coreStatus?.appdom?.platformSupported
+      ? CORE_CAPABILITY_MCP_TOOLS.filter((t) => t.name === "tedcub_appdom_control")
+      : []),
   ];
   const tedcubMcpTools = [
     ...TEDCUB_MCP_TOOLS,
@@ -421,6 +428,7 @@ export function getPiCapabilitiesSnapshot(opts?: {
       transport: "http",
       commandOrUrl: opts?.localMcpUrl || "http://127.0.0.1:3789/api/mcp",
       source: "tedcub",
+      version: opts?.appVersion || null,
       disabled: false,
       runtimeInjected: true,
       configPath: "Tedcub Runtime (mcp-bridge)",
@@ -438,6 +446,7 @@ export function getPiCapabilitiesSnapshot(opts?: {
       transport: "stdio",
       commandOrUrl: `node ${path.basename(coreStatus.browser.hostScriptPath)}`,
       source: "tedcub",
+      version: coreStatus.browser.versionLabel || coreStatus.browser.version || null,
       disabled: !coreStatus.browser.enabled,
       runtimeInjected: coreStatus.browser.enabled,
       configPath: "Tedcub Bundled (vendor/agentlimb)",
@@ -451,12 +460,27 @@ export function getPiCapabilitiesSnapshot(opts?: {
       transport: "stdio",
       commandOrUrl: path.basename(coreStatus.desktop.binaryPath),
       source: "tedcub",
+      version: coreStatus.desktop.version || null,
       disabled: !coreStatus.desktop.enabled,
       runtimeInjected: coreStatus.desktop.enabled,
       configPath: "Tedcub Bundled (vendor/cua-driver)",
       description: "Tedcub 内置电脑桌面操控驱动（cua-driver），支持窗口读取与鼠键自动化",
     });
     seenMcp.add("cua-driver");
+  }
+  if (coreStatus?.appdom?.owner === "tedcub" && coreStatus.appdom.mcpScriptPath) {
+    mcpServers.push({
+      name: "appdom-driver",
+      transport: "stdio",
+      commandOrUrl: `node ${path.basename(coreStatus.appdom.mcpScriptPath)}`,
+      source: "external",
+      version: coreStatus.appdom.version || null,
+      disabled: !coreStatus.appdom.enabled,
+      runtimeInjected: coreStatus.appdom.enabled,
+      configPath: "External Extension Slot (~/.appdom-driver)",
+      description: "外部按需扩展槽：面向无障碍树缺失桌面软件的本地离线 OCR 视觉语义操控驱动",
+    });
+    seenMcp.add("appdom-driver");
   }
   scanMcpConfigFile(path.join(home, ".pi", "agent", "mcp.json"), "pi", home, seenMcp, mcpServers);
   scanMcpConfigFile(
@@ -481,6 +505,21 @@ export function getPiCapabilitiesSnapshot(opts?: {
     seenMcp,
     mcpServers,
   );
+
+  // Backfill known versions on externally configured MCP entries so version alignment is uniform
+  const knownVersions: Record<string, string | null | undefined> = {
+    agentlimb: coreStatus?.browser.versionLabel || coreStatus?.browser.version,
+    "cua-driver": coreStatus?.desktop.version,
+    "appdom-driver": coreStatus?.appdom?.version,
+    "sop-md": opts?.sopCoreVersion,
+    "ios-simulator": opts?.iosSimulatorVersion,
+  };
+  for (const srv of mcpServers) {
+    if (!srv.version) {
+      const v = knownVersions[srv.name.toLowerCase()];
+      if (v) srv.version = v;
+    }
+  }
 
   const contextPlugins: PiContextPluginDescriptor[] = (opts?.contextPlugins || []).map((cp) => {
     const meta = CONTEXT_PLUGIN_META[cp.id];

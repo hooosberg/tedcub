@@ -39,8 +39,9 @@ const SURFACE_LABELS: Record<string, string> = {
   tedcub_ios_sim_device: "iOS 模拟器设备管理",
   tedcub_ios_sim_control: "iOS 模拟器交互控制",
   tedcub_ios_sim_screenshot: "iOS 模拟器截屏",
-  tedcub_browser_control: "Chrome 浏览器操控",
+  tedcub_browser_control: "AgentLimb 浏览器操控",
   tedcub_desktop_control: "电脑桌面操控",
+  tedcub_appdom_control: "AppDOM 视觉桌面操控",
 };
 /** "chat" tier keeps only the lightest surface tools. */
 const CHAT_SURFACE = new Set(["tedcub_search_chat_history", "tedcub_update_sop_state"]);

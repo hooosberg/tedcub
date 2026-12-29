@@ -545,6 +545,11 @@ export interface HealthInfo {
   };
   runtime?: {
     pid?: number;
+    parentPid?: number;
+    shellPid?: number | null;
+    shellSupervised?: boolean;
+    loginSessionId?: string | null;
+    healthAlert?: CoreHealthAlert | null;
     startedAtMs?: number;
     prototypeRoot?: string;
     isDevMode?: boolean;
@@ -930,6 +935,7 @@ export interface BrowserControlStatus {
   extensionDir: string;
   extensionReady: boolean;
   version: string | null;
+  versionLabel?: string | null;
   connected: boolean;
   bridgeRunning?: boolean;
   liveConnected?: boolean;
@@ -940,10 +946,29 @@ export interface BrowserControlStatus {
   extensionAutoSyncedFrom?: string | null;
 }
 
+export interface AppDomControlStatus {
+  id: "appdom-control";
+  enabled: boolean;
+  installed: boolean;
+  bundled: false;
+  externalConfigured: boolean;
+  owner: "tedcub" | "external" | "none";
+  installDir: string | null;
+  mcpScriptPath: string | null;
+  probeBinaryPath: string | null;
+  version: string | null;
+  profileCount: number;
+  platformSupported: boolean;
+  docsUrl: string | null;
+  ready: boolean;
+  reason?: string;
+}
+
 export interface CoreCapabilitiesStatusSnapshot {
   checkedAt: string;
   desktop: DesktopControlStatus;
   browser: BrowserControlStatus;
+  appdom?: AppDomControlStatus;
 }
 
 export interface PrepareExtensionResult {
@@ -971,8 +996,33 @@ export interface IosSimulatorPluginStatus {
   installing: boolean;
   installStage: string;
   installError: string | null;
+  version?: string | null;
   commitSha: string | null;
   installedAt: string | null;
+}
+
+export interface CoreHealthAlert {
+  id: string;
+  kind: "security_session_stale" | "provider_auth_required" | "provider_tls_broken";
+  severity: "warning" | "error";
+  provider?: LlmProviderMode;
+  model?: string;
+  title: string;
+  detail: string;
+  actionHint: string;
+  canRestartCore: boolean;
+  autoRestartScheduled: boolean;
+  detectedAtMs: number;
+  updatedAtMs: number;
+  occurrences: number;
+  dismissed: boolean;
+  diagnostics?: {
+    runningLoginSessionId?: string | null;
+    observedLoginSessionId?: string | null;
+    shellPidAlive?: boolean;
+    keychainProbeOk?: boolean;
+    keychainProbeError?: string;
+  };
 }
 
 export interface GlobalTurnEventsHandlers {
@@ -992,6 +1042,7 @@ export interface GlobalTurnEventsHandlers {
   onPermissionRequest?: (request: PendingApprovalRequest) => void;
   onPermissionResolved?: (ev: { requestId: string; roomId?: string }) => void;
   onTrafficLightUpdated?: (snapshot: TrafficLightSnapshot) => void;
+  onCoreHealthAlert?: (alert: CoreHealthAlert | null) => void;
 }
 
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
@@ -1247,6 +1298,7 @@ export interface PiMcpServerDescriptor {
   transport: "stdio" | "http" | "sse" | "unknown";
   commandOrUrl: string;
   source: "tedcub" | "pi" | "external";
+  version?: string | null;
   disabled?: boolean;
   configPath: string;
   description?: string;
@@ -1343,6 +1395,26 @@ export const api = {
     }>("/api/dev/reload-core", {
       method: "POST",
     }),
+  recoverCore: (opts?: { force?: boolean; reason?: string }) =>
+    jsonFetch<{
+      ok: boolean;
+      restarting?: boolean;
+      forced?: boolean;
+      busy?: boolean;
+      activeTurnCount?: number;
+      error?: string;
+    }>("/api/runtime/recover-core", {
+      method: "POST",
+      body: JSON.stringify(opts || {}),
+    }),
+  dismissCoreHealthAlert: (alertId?: string) =>
+    jsonFetch<{ ok: boolean; dismissed: boolean; alert: CoreHealthAlert | null }>(
+      "/api/runtime/health-alert/dismiss",
+      {
+        method: "POST",
+        body: JSON.stringify(alertId ? { alertId } : {}),
+      },
+    ),
   getHub: () => jsonFetch<{ hub: SopHubSnapshot; sopCore: UpstreamCoreStatus }>("/api/hub"),
   syncSopCore: (source: "local" | "upstream") =>
     jsonFetch<{ ok: boolean; status: UpstreamCoreStatus; message: string }>("/api/sop/sync", {
@@ -1928,6 +2000,14 @@ export const api = {
         // Ignore malformed frame
       }
     };
+    const onCoreHealthAlert = (e: MessageEvent) => {
+      try {
+        const data = JSON.parse(e.data) as { alert?: CoreHealthAlert | null };
+        handlers.onCoreHealthAlert?.(data?.alert ?? null);
+      } catch {
+        // Ignore malformed frame
+      }
+    };
     es.addEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
     es.addEventListener("turn_status", onTurnStatus as EventListener);
     es.addEventListener("scheduler_updated", onSchedulerUpdated as EventListener);
@@ -1940,6 +2020,7 @@ export const api = {
     es.addEventListener("permission_request", onPermissionRequest as EventListener);
     es.addEventListener("permission_resolved", onPermissionResolved as EventListener);
     es.addEventListener("traffic_light_updated", onTrafficLightUpdated as EventListener);
+    es.addEventListener("core_health_alert", onCoreHealthAlert as EventListener);
     return () => {
       es.removeEventListener("turn_statuses_snapshot", onSnapshot as EventListener);
       es.removeEventListener("turn_status", onTurnStatus as EventListener);
@@ -1953,6 +2034,7 @@ export const api = {
       es.removeEventListener("permission_request", onPermissionRequest as EventListener);
       es.removeEventListener("permission_resolved", onPermissionResolved as EventListener);
       es.removeEventListener("traffic_light_updated", onTrafficLightUpdated as EventListener);
+      es.removeEventListener("core_health_alert", onCoreHealthAlert as EventListener);
       es.close();
     };
   },
@@ -2787,7 +2869,10 @@ export const api = {
       `/api/capabilities/status${probe ? "?probe=1" : ""}`,
     ),
 
-  toggleCoreCapability: (id: "desktop-control" | "browser-control", enabled: boolean) =>
+  toggleCoreCapability: (
+    id: "desktop-control" | "browser-control" | "appdom-control",
+    enabled: boolean,
+  ) =>
     jsonFetch<{ ok: boolean; status: CoreCapabilitiesStatusSnapshot; error?: string }>(
       "/api/capabilities/toggle",
       {
@@ -2795,6 +2880,17 @@ export const api = {
         body: JSON.stringify({ id, enabled }),
       },
     ),
+
+  revealAppDomExtensionFolder: () =>
+    jsonFetch<{
+      ok: boolean;
+      openedPath?: string;
+      status: CoreCapabilitiesStatusSnapshot;
+      error?: string;
+    }>("/api/capabilities/appdom/reveal", {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
 
   prepareAgentLimbExtension: (reveal = false) =>
     jsonFetch<PrepareExtensionResult>("/api/capabilities/agentlimb/prepare-extension", {

@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -11,11 +11,12 @@ import {
   type CapabilitiesPlatformAdapter,
 } from "./platform/index.js";
 
-export type CoreCapabilityId = "desktop-control" | "browser-control";
+export type CoreCapabilityId = "desktop-control" | "browser-control" | "appdom-control";
 
 export interface CoreCapabilityPersistedConfig {
   desktopControlEnabled: boolean;
   browserControlEnabled: boolean;
+  appdomControlEnabled: boolean;
   updatedAt: string;
 }
 
@@ -43,6 +44,7 @@ export interface BrowserControlStatus {
   extensionDir: string;
   extensionReady: boolean;
   version: string | null;
+  versionLabel?: string | null;
   connected: boolean;
   bridgeRunning?: boolean;
   liveConnected?: boolean;
@@ -51,6 +53,24 @@ export interface BrowserControlStatus {
   reason?: string;
   extensionReloadNeeded?: boolean;
   extensionAutoSyncedFrom?: string | null;
+}
+
+export interface AppDomControlStatus {
+  id: "appdom-control";
+  enabled: boolean;
+  installed: boolean;
+  bundled: false;
+  externalConfigured: boolean;
+  owner: "tedcub" | "external" | "none";
+  installDir: string | null;
+  mcpScriptPath: string | null;
+  probeBinaryPath: string | null;
+  version: string | null;
+  profileCount: number;
+  platformSupported: boolean;
+  docsUrl: string | null;
+  ready: boolean;
+  reason?: string;
 }
 
 export interface AutoSyncExtensionResult {
@@ -64,6 +84,7 @@ export interface CoreCapabilitiesStatusSnapshot {
   checkedAt: string;
   desktop: DesktopControlStatus;
   browser: BrowserControlStatus;
+  appdom: AppDomControlStatus;
 }
 
 export interface PrepareExtensionResult {
@@ -108,6 +129,25 @@ export const CORE_CAPABILITY_MCP_TOOLS: McpToolDefinition[] = [
         args: {
           type: "object",
           description: "JSON arguments forwarded to cua-driver",
+        },
+      },
+      required: ["tool"],
+    },
+  },
+  {
+    name: "tedcub_appdom_control",
+    description:
+      "External drop-in AppDOM visual desktop automation driver (appdom-driver) for custom-rendered / AX-deficient desktop applications via local offline OCR, zero-focus-steal interaction, and SQLite semantic vault. Exposed only when the external extension pack is installed locally. ALWAYS call tool=\"list_tools\" first to inspect available tools, then call a specific tool with args.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        tool: {
+          type: "string",
+          description: "appdom-driver tool name returned by \"list_tools\" (e.g. channel_status, list_chats, open_chat, read_messages, send_message, vault_query) or \"list_tools\"",
+        },
+        args: {
+          type: "object",
+          description: "JSON arguments forwarded to appdom-driver",
         },
       },
       required: ["tool"],
@@ -160,6 +200,61 @@ function readJsonSafe(filePath: string): Record<string, any> | null {
   } catch {
     return null;
   }
+}
+
+function formatAgentLimbVersionLabel(
+  version: string | null,
+  rawVersionName?: string | null,
+  buildTag?: string | null,
+): string | null {
+  const cleanVer = version ? version.replace(/^v/i, "").trim() : "";
+  const rawName = rawVersionName ? rawVersionName.replace(/^v/i, "").trim() : "";
+  if (rawName) {
+    const dashBuild = rawName.match(/^(\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?)-([a-z]\d+)$/i);
+    if (dashBuild) {
+      return `${dashBuild[1]} (${dashBuild[2]})`;
+    }
+    return rawName;
+  }
+  const cleanBuild = buildTag ? buildTag.trim() : "";
+  if (cleanVer && cleanBuild) {
+    return `${cleanVer} (${cleanBuild})`;
+  }
+  return cleanVer || null;
+}
+
+const cuaBinaryVersionCache = new Map<string, string | null>();
+
+function probeCuaBinaryVersion(binPath: string, windowsHide: boolean): string | null {
+  let cacheKey = binPath;
+  try {
+    const st = fs.statSync(binPath);
+    cacheKey = `${binPath}::${Math.trunc(st.mtimeMs)}::${st.size}`;
+  } catch {
+    return null;
+  }
+  if (cuaBinaryVersionCache.has(cacheKey)) {
+    return cuaBinaryVersionCache.get(cacheKey) ?? null;
+  }
+  for (const flag of ["-V", "--version"]) {
+    try {
+      const out = execFileSync(binPath, [flag], {
+        encoding: "utf8",
+        timeout: 1500,
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide,
+      }).trim();
+      const m = out.match(/(\d+\.\d+\.\d+)/);
+      if (m) {
+        cuaBinaryVersionCache.set(cacheKey, m[1]);
+        return m[1];
+      }
+    } catch {
+      // try next flag or non-executable stub
+    }
+  }
+  cuaBinaryVersionCache.set(cacheKey, null);
+  return null;
 }
 
 export function detectExternalMcpConfigured(serverName: string, homeDir = os.homedir()): boolean {
@@ -459,6 +554,7 @@ export class CoreCapabilitiesManager {
   private config: CoreCapabilityPersistedConfig;
   private browserClient: StdioMcpProxyClient | null = null;
   private desktopClient: StdioMcpProxyClient | null = null;
+  private appdomClient: StdioMcpProxyClient | null = null;
   private extensionAutoSyncedFrom: string | null = null;
 
   constructor(opts: {
@@ -487,12 +583,14 @@ export class CoreCapabilitiesManager {
       return {
         desktopControlEnabled: raw.desktopControlEnabled !== false,
         browserControlEnabled: raw.browserControlEnabled !== false,
+        appdomControlEnabled: raw.appdomControlEnabled !== false,
         updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : new Date().toISOString(),
       };
     }
     return {
       desktopControlEnabled: true,
       browserControlEnabled: true,
+      appdomControlEnabled: true,
       updatedAt: new Date().toISOString(),
     };
   }
@@ -514,6 +612,23 @@ export class CoreCapabilitiesManager {
     return this.config.browserControlEnabled;
   }
 
+  isAppDomEnabled(): boolean {
+    return this.config.appdomControlEnabled;
+  }
+
+  /**
+   * Zero-token guard for the optional drop-in AppDOM slot:
+   * Only exposes `tedcub_appdom_control` when enabled, supported on the current OS,
+   * and an external drop-in runtime pack is actually installed locally.
+   */
+  isAppDomToolActive(): boolean {
+    if (!this.config.appdomControlEnabled || !this.adapter.appdomSupported) {
+      return false;
+    }
+    const resolved = this.resolveInstalledAppDomDriver();
+    return resolved.installed && Boolean(resolved.mcpScriptPath);
+  }
+
   setEnabled(id: CoreCapabilityId, enabled: boolean): CoreCapabilityPersistedConfig {
     if (id === "desktop-control") {
       this.config.desktopControlEnabled = enabled;
@@ -527,6 +642,12 @@ export class CoreCapabilitiesManager {
         this.browserClient?.dispose();
         this.browserClient = null;
       }
+    } else if (id === "appdom-control") {
+      this.config.appdomControlEnabled = enabled;
+      if (!enabled) {
+        this.appdomClient?.dispose();
+        this.appdomClient = null;
+      }
     }
     this.config.updatedAt = new Date().toISOString();
     this.saveConfig();
@@ -537,6 +658,7 @@ export class CoreCapabilitiesManager {
     hostScriptPath: string | null;
     extensionSourceDir: string | null;
     version: string | null;
+    versionLabel: string | null;
     bundled: boolean;
   } {
     for (const vendorRoot of this.getVendorDirs()) {
@@ -546,10 +668,24 @@ export class CoreCapabilitiesManager {
         const extDir = path.join(dir, "extension");
         const manifest = readJsonSafe(path.join(dir, "tedcub-vendor-manifest.json"));
         const pkg = readJsonSafe(path.join(dir, "package.json"));
+        const extManifest =
+          readJsonSafe(path.join(extDir, "manifest.json")) ||
+          readJsonSafe(path.join(dir, "manifest.json"));
+        const version = String(manifest?.version || pkg?.version || extManifest?.version || "").trim() || null;
+        const versionLabel = formatAgentLimbVersionLabel(
+          version,
+          typeof manifest?.versionName === "string"
+            ? manifest.versionName
+            : typeof extManifest?.version_name === "string"
+              ? extManifest.version_name
+              : null,
+          typeof pkg?.agentlimbBuild === "string" ? pkg.agentlimbBuild : null,
+        );
         return {
           hostScriptPath: hostScript,
           extensionSourceDir: fs.existsSync(path.join(extDir, "manifest.json")) ? extDir : null,
-          version: String(manifest?.version || pkg?.version || "").trim() || null,
+          version,
+          versionLabel,
           bundled: true,
         };
       }
@@ -565,15 +701,29 @@ export class CoreCapabilitiesManager {
           : fs.existsSync(path.join(fallbackDir, "manifest.json"))
             ? fallbackDir
             : null;
+        const extManifest = extSource ? readJsonSafe(path.join(extSource, "manifest.json")) : null;
+        const version = String(pkg?.version || extManifest?.version || "").trim() || null;
+        const versionLabel = formatAgentLimbVersionLabel(
+          version,
+          typeof extManifest?.version_name === "string" ? extManifest.version_name : null,
+          typeof pkg?.agentlimbBuild === "string" ? pkg.agentlimbBuild : null,
+        );
         return {
           hostScriptPath: hostScript,
           extensionSourceDir: extSource,
-          version: String(pkg?.version || "").trim() || null,
+          version,
+          versionLabel,
           bundled: false,
         };
       }
     }
-    return { hostScriptPath: null, extensionSourceDir: null, version: null, bundled: false };
+    return {
+      hostScriptPath: null,
+      extensionSourceDir: null,
+      version: null,
+      versionLabel: null,
+      bundled: false,
+    };
   }
 
   resolveBundledCuaDriver(): {
@@ -594,9 +744,13 @@ export class CoreCapabilitiesManager {
           continue;
         }
         const manifest = readJsonSafe(path.join(dir, "tedcub-vendor-manifest.json"));
+        const manifestVersion =
+          manifest?.version && manifest.version !== "unknown" ? String(manifest.version) : null;
         return {
           binaryPath: bin,
-          version: manifest?.version && manifest.version !== "unknown" ? String(manifest.version) : null,
+          version:
+            manifestVersion ||
+            probeCuaBinaryVersion(bin, this.adapter.hideChildConsoleWindow),
           bundled: true,
         };
       }
@@ -610,7 +764,11 @@ export class CoreCapabilitiesManager {
           incompleteVendorMissing = incompleteVendorMissing ?? validation.missing;
           continue;
         }
-        return { binaryPath: bin, version: null, bundled: false };
+        return {
+          binaryPath: bin,
+          version: probeCuaBinaryVersion(bin, this.adapter.hideChildConsoleWindow),
+          bundled: false,
+        };
       }
     }
     return {
@@ -618,6 +776,87 @@ export class CoreCapabilitiesManager {
       version: null,
       bundled: false,
       ...(incompleteVendorMissing ? { missingCompanions: incompleteVendorMissing } : {}),
+    };
+  }
+
+  /**
+   * Resolves the optional external drop-in AppDOM visual desktop extension slot
+   * (`~/.appdom-driver` or OS App Support extension dir). Never bundled inside public builds.
+   */
+  resolveInstalledAppDomDriver(): {
+    installed: boolean;
+    installDir: string | null;
+    mcpScriptPath: string | null;
+    probeBinaryPath: string | null;
+    version: string | null;
+    profileCount: number;
+    docsUrl: string | null;
+    missing?: string[];
+  } {
+    let partialDir: string | null = null;
+    let partialMissing: string[] | undefined;
+
+    const countProfiles = (rootDir: string): number => {
+      const seen = new Set<string>();
+      for (const sub of [path.join(rootDir, "profiles"), path.join(rootDir, "runtime", "profiles")]) {
+        try {
+          if (!fs.existsSync(sub)) continue;
+          for (const name of fs.readdirSync(sub)) {
+            if (!name.endsWith(".layout.json") || name.startsWith("_") || name.startsWith(".")) {
+              continue;
+            }
+            seen.add(name);
+          }
+        } catch {
+          // ignore unreadable profile directory
+        }
+      }
+      return seen.size;
+    };
+
+    for (const candidateDir of this.adapter.getAppDomExtensionDirs(this.homeDir, this.env)) {
+      if (!fs.existsSync(candidateDir)) continue;
+      const extManifest = readJsonSafe(path.join(candidateDir, "extension-manifest.json"));
+      const validation = this.adapter.validateAppDomRuntimeDir(candidateDir, {
+        mcpEntry: typeof extManifest?.mcpEntry === "string" ? extManifest.mcpEntry : undefined,
+        probeBinary:
+          typeof extManifest?.probeBinary === "string" ? extManifest.probeBinary : undefined,
+      });
+      if (validation.ok) {
+        const runtimePkg =
+          readJsonSafe(path.join(candidateDir, "runtime", "package.json")) ||
+          readJsonSafe(path.join(candidateDir, "package.json"));
+        const version =
+          String(extManifest?.version || runtimePkg?.version || "").trim() || null;
+        const docsUrl =
+          typeof extManifest?.docsUrl === "string" && extManifest.docsUrl.trim()
+            ? extManifest.docsUrl.trim()
+            : null;
+        return {
+          installed: true,
+          installDir: candidateDir,
+          mcpScriptPath: validation.mcpScriptPath,
+          probeBinaryPath: validation.probeBinaryPath,
+          version,
+          profileCount: countProfiles(candidateDir),
+          docsUrl,
+        };
+      }
+      if (!partialDir && (validation.mcpScriptPath || validation.probeBinaryPath)) {
+        partialDir = candidateDir;
+        partialMissing = validation.missing;
+      }
+    }
+
+    return {
+      installed: false,
+      installDir: partialDir,
+      mcpScriptPath: null,
+      probeBinaryPath: null,
+      version: null,
+      profileCount: partialDir ? countProfiles(partialDir) : 0,
+      docsUrl: null,
+      ...(partialMissing ? { missing: partialMissing } : {}),
     };
   }
 
@@ -650,8 +889,10 @@ export class CoreCapabilitiesManager {
     const dstManifest = readJsonSafe(path.join(targetDir, "manifest.json"));
     const srcVer = srcManifest?.version ? String(srcManifest.version) : resolved.version;
     const dstVer = dstManifest?.version ? String(dstManifest.version) : null;
+    const srcVerName = srcManifest?.version_name ? String(srcManifest.version_name) : srcVer;
+    const dstVerName = dstManifest?.version_name ? String(dstManifest.version_name) : dstVer;
 
-    if (!dstManifest || (srcVer && dstVer !== srcVer)) {
+    if (!dstManifest || (srcVer && dstVer !== srcVer) || (srcVerName && dstVerName !== srcVerName)) {
       fs.rmSync(targetDir, { recursive: true, force: true });
       copyDirRecursive(resolved.extensionSourceDir, targetDir);
       return {
@@ -702,7 +943,11 @@ export class CoreCapabilitiesManager {
 
     const srcManifest = readJsonSafe(path.join(resolved.extensionSourceDir, "manifest.json"));
     const srcVer = srcManifest?.version ? String(srcManifest.version) : resolved.version;
-    if (!srcVer || (dstVer && compareSemver(srcVer, dstVer) <= 0)) {
+    const srcVerName = srcManifest?.version_name ? String(srcManifest.version_name) : null;
+    const dstVerName = dstManifest.version_name ? String(dstManifest.version_name) : null;
+    const semverCmp = srcVer && dstVer ? compareSemver(srcVer, dstVer) : 0;
+    const sameVerBuildChanged = semverCmp === 0 && Boolean(srcVerName && dstVerName && srcVerName !== dstVerName);
+    if (!srcVer || (dstVer && semverCmp < 0) || (dstVer && semverCmp === 0 && !sameVerBuildChanged)) {
       return {
         synced: false,
         previousVersion: dstVer,
@@ -778,8 +1023,10 @@ export class CoreCapabilitiesManager {
   async getStatus(probe = false, probePorts?: number[]): Promise<CoreCapabilitiesStatusSnapshot> {
     const extDesktop = detectExternalMcpConfigured("cua-driver", this.homeDir);
     const extBrowser = detectExternalMcpConfigured("agentlimb", this.homeDir);
+    const extAppDom = detectExternalMcpConfigured("appdom-driver", this.homeDir);
     const cua = this.resolveBundledCuaDriver();
     const limb = this.resolveBundledAgentLimb();
+    const appdom = this.resolveInstalledAppDomDriver();
 
     const extensionDir = getUserExtensionStableDir(this.homeDir, this.platform, this.env);
     const extensionReady = fs.existsSync(path.join(extensionDir, "manifest.json")) || Boolean(limb.extensionSourceDir);
@@ -808,6 +1055,18 @@ export class CoreCapabilitiesManager {
       : limb.hostScriptPath
         ? "tedcub"
         : "none";
+    const appdomPlatformSupported = this.adapter.appdomSupported;
+    const appdomOwner: AppDomControlStatus["owner"] = !appdomPlatformSupported
+      ? "none"
+      : extAppDom
+        ? "external"
+        : appdom.installed
+          ? "tedcub"
+          : "none";
+    const appdomReady =
+      this.config.appdomControlEnabled &&
+      appdomPlatformSupported &&
+      (appdom.installed || extAppDom);
 
     return {
       checkedAt: new Date().toISOString(),
@@ -840,6 +1099,7 @@ export class CoreCapabilitiesManager {
         extensionDir,
         extensionReady,
         version: limb.version,
+        versionLabel: limb.versionLabel,
         connected: browserConnected,
         bridgeRunning,
         liveConnected,
@@ -851,6 +1111,29 @@ export class CoreCapabilitiesManager {
             : undefined,
         extensionReloadNeeded: Boolean(this.extensionAutoSyncedFrom),
         extensionAutoSyncedFrom: this.extensionAutoSyncedFrom,
+      },
+      appdom: {
+        id: "appdom-control",
+        enabled: this.config.appdomControlEnabled,
+        installed: appdom.installed,
+        bundled: false,
+        externalConfigured: extAppDom,
+        owner: appdomOwner,
+        installDir: appdom.installDir,
+        mcpScriptPath: appdom.mcpScriptPath,
+        probeBinaryPath: appdom.probeBinaryPath,
+        version: appdom.version,
+        profileCount: appdom.profileCount,
+        platformSupported: appdomPlatformSupported,
+        docsUrl: appdom.docsUrl,
+        ready: appdomReady,
+        reason: !appdomPlatformSupported
+          ? "当前操作系统暂不支持 AppDOM 原生视觉探针（需 macOS 14+）"
+          : appdomOwner === "none"
+            ? appdom.missing?.length
+              ? `检测到不完整的 AppDOM 扩展目录（缺少组件：${appdom.missing.join(", ")}）`
+              : "本地未安装外部 AppDOM 视觉桌面扩展包"
+            : undefined,
       },
     };
   }
@@ -886,6 +1169,25 @@ export class CoreCapabilitiesManager {
           name: "cua-driver",
           command: cua.binaryPath,
           args: this.adapter.getCuaMcpArgs(),
+        });
+      }
+    }
+
+    if (
+      this.config.appdomControlEnabled &&
+      this.adapter.appdomSupported &&
+      !detectExternalMcpConfigured("appdom-driver", this.homeDir)
+    ) {
+      const appdom = this.resolveInstalledAppDomDriver();
+      if (appdom.installed && appdom.mcpScriptPath) {
+        servers.push({
+          type: "stdio",
+          name: "appdom-driver",
+          command: process.execPath,
+          args: ["--no-warnings=ExperimentalWarning", appdom.mcpScriptPath],
+          ...(appdom.installDir
+            ? { env: [{ name: "APPDOM_HOME", value: appdom.installDir }] }
+            : {}),
         });
       }
     }
@@ -975,10 +1277,59 @@ export class CoreCapabilitiesManager {
     }
   }
 
+  async callAppDomTool(tool: string, args: Record<string, unknown> = {}): Promise<{ ok: boolean; text: string }> {
+    if (!this.adapter.appdomSupported) {
+      return {
+        ok: false,
+        text: "当前操作系统暂不支持 AppDOM 视觉桌面驱动（需 macOS 14+）。",
+      };
+    }
+    if (!this.config.appdomControlEnabled) {
+      return {
+        ok: false,
+        text: "AppDOM 视觉桌面驱动当前已关闭，请先在「设置 → 能力与扩展」中开启。",
+      };
+    }
+    const appdom = this.resolveInstalledAppDomDriver();
+    if (!appdom.installed || !appdom.mcpScriptPath) {
+      return {
+        ok: false,
+        text: "本机尚未安装 AppDOM 外部专有扩展包（未在 ~/.appdom-driver 检测到完整运行态）。",
+      };
+    }
+    if (!this.appdomClient) {
+      this.appdomClient = new StdioMcpProxyClient(
+        "appdom-driver",
+        process.execPath,
+        ["--no-warnings=ExperimentalWarning", appdom.mcpScriptPath],
+        appdom.installDir ? { APPDOM_HOME: appdom.installDir } : undefined,
+        this.adapter.hideChildConsoleWindow,
+      );
+    }
+    try {
+      if (!tool || tool === "list_tools") {
+        const tools = await this.appdomClient.listTools();
+        return {
+          ok: true,
+          text: JSON.stringify(
+            tools.map((t) => ({ name: t.name, description: (t.description || "").slice(0, 140) })),
+            null,
+            2,
+          ),
+        };
+      }
+      return await this.appdomClient.callTool(tool, args);
+    } catch (err) {
+      return { ok: false, text: `AppDOM 驱动调用失败: ${(err as Error).message}` };
+    }
+  }
+
   dispose(): void {
     this.browserClient?.dispose();
     this.desktopClient?.dispose();
+    this.appdomClient?.dispose();
     this.browserClient = null;
     this.desktopClient = null;
+    this.appdomClient = null;
   }
 }

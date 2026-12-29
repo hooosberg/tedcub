@@ -1267,7 +1267,7 @@ export function classifyChannelError(input: {
   if (alreadyTagged && KNOWN_CHANNEL_ERROR_CODES.has(alreadyTagged[1] as ChannelErrorCode)) {
     return alreadyTagged[1] as ChannelErrorCode;
   }
-  if (/not logged in|please run \/login|未登录|invalid[_\s-]?api[_\s-]?key|未配置\s*api\s*key|密钥无效/i.test(msg)) {
+  if (/not logged in|not logged into|authentication required|auth_required|silent sign-in failed|missing keychain unlock entry|please run \/login|未登录|invalid[_\s-]?api[_\s-]?key|未配置\s*api\s*key|密钥无效/i.test(msg)) {
     return "AUTH_REQUIRED";
   }
   // Only classify certificate/trust verification failures as permanent TLS_ERROR;

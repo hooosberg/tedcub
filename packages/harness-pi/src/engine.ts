@@ -148,6 +148,7 @@ import {
   buildFinalRecoveryExhaustedWrapUp,
   classifyAutoRecoveryDecision,
   isPermanentNonRecoverableError,
+  shouldPreserveCliSessionOnChannelFailure,
 } from "./turn-recovery.js";
 import {
   evaluateGoalStopHook,
@@ -188,8 +189,10 @@ import {
 import {
   ChannelHealthMonitor,
   formatStructuredChannelError,
+  type ChannelErrorCode,
   type ChannelHealthStatus,
 } from "./channel-health.js";
+import type { CoreHealthAlert } from "./runtime-health.js";
 
 export type EngineMode = ProviderPluginId;
 export type ApiProtocol = "anthropic-messages" | "openai-completions" | "gemini-native";
@@ -640,6 +643,7 @@ export class ChatSopEngine {
       retryBackoffMs?: number;
     },
   ) {
+    this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     const isLoopbackUrl = (url?: string) =>
       Boolean(url && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(\/|$)/i.test(url.trim()));
     const normalizedBaseUrl = (initialLlmConfig.baseUrl || "").trim();
@@ -655,7 +659,7 @@ export class ChatSopEngine {
         (resolvedMode === "openai-compatible" ? "openai-completions" : "anthropic-messages"),
       baseUrl: normalizedBaseUrl,
       apiKey: resolvedApiKey,
-      model: initialLlmConfig.model || "oc/muse-ember-1.1-free",
+      model: initialLlmConfig.model || this.getDefaultModelForMode(resolvedMode),
       nineRouterRunning: false,
       zenGateRunning: false,
       availableModels: [],
@@ -717,7 +721,6 @@ export class ChatSopEngine {
         },
         secondaryReviewTimeoutMs: 6_500,
       });
-    this.providerRegistry = deps?.providerRegistry || createDefaultProviderRegistry();
     this.resourceGate = deps?.resourceGate || defaultResourceGate;
     if (deps?.contextPlugins) {
       this.contextPlugins = deps.contextPlugins;
@@ -773,7 +776,7 @@ export class ChatSopEngine {
       case "opencode-cli":
         return "default";
       case "ninerouter":
-        return "oc/muse-ember-1.1-free";
+        return "oc/deepseek-v4.1-flash-free";
       case "zengate":
         return "nvidia/nemotron-3-ultra-550b-a55b:free";
       case "ollama":
@@ -1320,7 +1323,7 @@ export class ChatSopEngine {
             defaultModel:
               this.moduleConfigs.ninerouter?.defaultModel ||
               this.nineRouterState.models[0]?.id ||
-              "oc/muse-ember-1.1-free",
+              this.getDefaultModelForMode("ninerouter"),
           };
         }
       }
@@ -1515,7 +1518,7 @@ export class ChatSopEngine {
       const resolvedModel =
         desiredModel && (models.length === 0 || models.some((m) => m.id === desiredModel))
           ? desiredModel
-          : models[0]?.id || "oc/muse-ember-1.1-free";
+          : models[0]?.id || this.getDefaultModelForMode("ninerouter");
       return {
         mode: "ninerouter",
         apiProtocol: "openai-completions",
@@ -2767,10 +2770,33 @@ export class ChatSopEngine {
   }
 
   private runtimeHost: RuntimeHost | null = null;
+  private channelHealthReporter: {
+    onAuthOrTlsFailure?: (input: {
+      provider: ProviderPluginId;
+      model: string;
+      code: ChannelErrorCode;
+      detail: string;
+    }) => Promise<CoreHealthAlert | null> | CoreHealthAlert | null;
+    onRecovered?: (provider: ProviderPluginId) => void;
+  } | null = null;
 
   /** Host runtime callbacks for registry host tools; shared by MCP (external agents) and pi (model APIs). */
   setRuntimeHost(host: RuntimeHost | null): void {
     this.runtimeHost = host;
+  }
+
+  setChannelHealthReporter(
+    reporter: {
+      onAuthOrTlsFailure?: (input: {
+        provider: ProviderPluginId;
+        model: string;
+        code: ChannelErrorCode;
+        detail: string;
+      }) => Promise<CoreHealthAlert | null> | CoreHealthAlert | null;
+      onRecovered?: (provider: ProviderPluginId) => void;
+    } | null,
+  ): void {
+    this.channelHealthReporter = reporter;
   }
 
   getRuntimeHost(): RuntimeHost | null {
@@ -2844,7 +2870,7 @@ export class ChatSopEngine {
         preferredModel &&
         (info.models.length === 0 || info.models.some((m) => m.id === preferredModel))
           ? preferredModel
-          : info.defaultModel || "oc/muse-ember-1.1-free";
+          : info.defaultModel || this.getDefaultModelForMode("ninerouter");
       this.moduleConfigs.ninerouter = {
         ...this.moduleConfigs.ninerouter,
         enabled: true,
@@ -5310,6 +5336,7 @@ export class ChatSopEngine {
         /\b(?:429|500|502|503|504|52\d)\b|upstream|connect error|disconnect|reset before headers|econnreset|etimedout|enotfound|econnrefused|socket hang up|fetch failed|network|tls|ssl|rate.?limit|overloaded|temporarily unavailable/i.test(
           cliErrLower,
         );
+      const preserveCliSessionOnChannelError = shouldPreserveCliSessionOnChannelFailure(cliRes.error);
 
       // Universal terminal-failure 0-tool wrap-up synthesis:
       // Whenever a long turn stops on timeout (`idle`/`tool_idle`/`max`/`loop_detected`) or non-network
@@ -5344,20 +5371,25 @@ export class ChatSopEngine {
           mode: "force_wrapup",
           abortReason: stopReason,
         });
-        this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+        if (cliRes.timedOut || !preserveCliSessionOnChannelError) {
+          this.kernel.clearSegmentCliSessionId(roomId, context.segmentId);
+        }
         const prevRes = cliRes;
         let wrapText = "";
         let wrapDurationMs = 0;
         let wrapOutputTokens = 0;
         let wrapCacheReadTokens = 0;
-        try {
-          const wrapRes = await runSelectedCli(`${buildFreshCliPrompt()}\n\n${wrapUpBaton}`, undefined, 0);
-          wrapText = (wrapRes.text || "").trim();
-          wrapDurationMs = wrapRes.durationMs || 0;
-          wrapOutputTokens = wrapRes.outputTokens || 0;
-          wrapCacheReadTokens = wrapRes.cacheReadTokens || 0;
-        } catch {
-          // Fall through to deterministic local progress report
+        // Skip extra LLM wrap-up RPC when the channel itself failed with permanent auth/TLS/binary/model error.
+        if (!preserveCliSessionOnChannelError) {
+          try {
+            const wrapRes = await runSelectedCli(`${buildFreshCliPrompt()}\n\n${wrapUpBaton}`, undefined, 0);
+            wrapText = (wrapRes.text || "").trim();
+            wrapDurationMs = wrapRes.durationMs || 0;
+            wrapOutputTokens = wrapRes.outputTokens || 0;
+            wrapCacheReadTokens = wrapRes.cacheReadTokens || 0;
+          } catch {
+            // Fall through to deterministic local progress report
+          }
         }
         if (!wrapText && !prevRes.text.trim()) {
           wrapText = buildDeterministicFailureProgressReport({
@@ -5384,6 +5416,7 @@ export class ChatSopEngine {
         !cliRes.timedOut &&
         !cliRes.permissionDenied &&
         !isUpstreamNetworkBlip &&
+        !preserveCliSessionOnChannelError &&
         !turnSignal.aborted &&
         !cliRes.text.trim() &&
         !streamedRawText.trim()
@@ -5489,12 +5522,31 @@ export class ChatSopEngine {
             ? !turnLlmConfig.baseUrl
               ? "未配置 Base URL（请先在「设置 → 模型与渠道」填写 Base URL 与 API Key）"
               : "未配置 API Key（请先在「设置 → 模型与渠道」填写 API Key）"
-            : `${this.getProviderDisplayLabel(turnLlmConfig.mode, isZhTurn)} 本地服务未运行或未就绪，请先在「设置 → 模型与渠道」开启该渠道`;
+            : turnLlmConfig.mode === "gemini-robotics"
+              ? "未配置 API Key（请先在「设置 → 模型与渠道」填写 Google AI Studio API Key 或设置 GEMINI_API_KEY）"
+              : `${this.getProviderDisplayLabel(turnLlmConfig.mode, isZhTurn)} 本地服务未运行或未就绪，请先在「设置 → 模型与渠道」开启该渠道`;
         const formattedErr = formatStructuredChannelError({
           provider: turnLlmConfig.mode,
           model: turnLlmConfig.model,
           error: missingReason,
         });
+        if (
+          this.channelHealthReporter?.onAuthOrTlsFailure &&
+          (formattedErr.code === "AUTH_REQUIRED" ||
+            formattedErr.code === "UNAUTHORIZED_401" ||
+            formattedErr.code === "TLS_ERROR")
+        ) {
+          try {
+            await this.channelHealthReporter.onAuthOrTlsFailure({
+              provider: formattedErr.provider,
+              model: formattedErr.model,
+              code: formattedErr.code,
+              detail: missingReason,
+            });
+          } catch {
+            // Never mask primary channel error
+          }
+        }
         runError = formattedErr.detail;
         assistantText = `⚠️ ${runError}`;
         break;
@@ -6511,7 +6563,7 @@ export class ChatSopEngine {
       } else if (lastAssistant) {
         if (lastAssistant.errorMessage) {
           runError = lastAssistant.errorMessage;
-          assistantText = `⚠️ 模型接口返回错误：${lastAssistant.errorMessage}\n\n（可在左下角「设置 → 运行诊断与权限体检」查看详情，或切换模型引擎。）`;
+          assistantText = `⚠️ ${lastAssistant.errorMessage}`;
         } else {
           const finalText = lastAssistant.content
             .filter((c): c is { type: "text"; text: string } => c.type === "text")
@@ -6567,7 +6619,33 @@ export class ChatSopEngine {
           error: rawRunError,
           timedOut: turnTimedOut && turnTimeoutReason !== "loop_detected",
         });
-        runError = structured.detail;
+        let enrichedDetail = structured.detail;
+        if (
+          this.channelHealthReporter?.onAuthOrTlsFailure &&
+          (structured.code === "AUTH_REQUIRED" ||
+            structured.code === "UNAUTHORIZED_401" ||
+            structured.code === "TLS_ERROR")
+        ) {
+          try {
+            const alert = await this.channelHealthReporter.onAuthOrTlsFailure({
+              provider: structured.provider,
+              model: structured.model,
+              code: structured.code,
+              detail: rawRunError,
+            });
+            if (alert?.kind === "security_session_stale") {
+              const recoveryHint = alert.autoRestartScheduled
+                ? "（检测到系统安全会话变更导致钥匙串失联，已排期全房空闲后自动重启核心恢复；也可点顶部「立即重启核心恢复」）"
+                : "（检测到系统安全会话变更导致钥匙串失联，请点顶部「立即重启核心恢复」或重启 Tedcub）";
+              if (!enrichedDetail.includes("安全会话变更")) {
+                enrichedDetail = `${enrichedDetail} ${recoveryHint}`;
+              }
+            }
+          } catch {
+            // Never let health diagnostics mask the primary channel error
+          }
+        }
+        runError = enrichedDetail;
         if (assistantText.startsWith("⚠️ ")) {
           assistantText = `⚠️ ${runError}`;
         } else if (assistantText.endsWith(`\n\n---\n⚠️ ${rawRunError}`)) {
@@ -6605,6 +6683,7 @@ export class ChatSopEngine {
     }
     if (!runError && !wasAborted && assistantText.length > 0 && turnModelInfo.provider !== "demo") {
       this.recordLastWorkingRoute(turnModelInfo.provider, turnModelInfo.model);
+      this.channelHealthReporter?.onRecovered?.(turnModelInfo.provider);
     }
 
     // Ghost-Message Firewall: if the room was deleted, cleared, or hidden mid-turn,

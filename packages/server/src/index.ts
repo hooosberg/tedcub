@@ -33,6 +33,7 @@ import {
   ChatSopEngine,
   configureAgyAccountsStore,
   CoreCapabilitiesManager,
+  CoreHealthMonitor,
   countDispatchesToday,
   detectInstalledExternalClis,
   disposeAgyAcpDaemonsForAccount,
@@ -103,8 +104,8 @@ function readAppVersionMeta(): {
   repoUrl?: string;
 } {
   let name = "Tedcub";
-  let version = "0.1.50";
-  let build = "058";
+  let version = "0.1.51";
+  let build = "059";
   let coreVersion: string | undefined;
   let extensionVersion: string | undefined;
   let avatarUrl: string | undefined;
@@ -593,6 +594,16 @@ function isLocalDesktopRequest(c: Context): boolean {
   });
 }
 
+function isTrustedDesktopOrAuthenticatedRemote(c: Context): boolean {
+  if (isLocalDesktopRequest(c)) return true;
+  if (!lanAccess.getConfig().enabled) return false;
+  return lanAccess.isRequestAuthenticated({
+    cookieHeader: c.req.header("cookie"),
+    authorizationHeader: c.req.header("authorization"),
+    passcodeHeader: c.req.header("x-tedcub-lan-code"),
+  });
+}
+
 function isRequestHttps(c: Context): boolean {
   const fwdProto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim().toLowerCase();
   if (fwdProto === "https") return true;
@@ -633,6 +644,7 @@ app.use("/api/*", async (c, next) => {
     reqPath !== "/api/lan/logout" &&
     reqPath !== "/api/runtime/trim-idle" &&
     reqPath !== "/api/runtime/system-wake" &&
+    reqPath !== "/api/runtime/shell-session" &&
     reqPath !== "/api/plugins/ios-simulator/tab-closed" &&
     reqPath !== "/api/plugins/ios-simulator/sleep" &&
     reqPath !== "/api/mcp";
@@ -960,6 +972,47 @@ const runtimeShellPid = (() => {
 const runtimeLoginSessionId =
   process.env.TEDCUB_LOGIN_SESSION_ID?.trim() ||
   (process.env.SECURITYSESSIONID?.trim() ? `sec-${process.env.SECURITYSESSIONID.trim()}` : null);
+const CORE_RESTART_EXIT_CODE = 75;
+const coreShellSupervised = process.env.TEDCUB_SHELL_SUPERVISED === "1";
+let coreRestartTimer: NodeJS.Timeout | null = null;
+
+function scheduleIdleHealthRecoveryRestart(reason: string): boolean {
+  if (!coreShellSupervised) return false;
+  if (coreRestartTimer) return true;
+  let idleStreak = 0;
+  coreRestartTimer = setInterval(() => {
+    const busy = activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount();
+    idleStreak = busy === 0 ? idleStreak + 1 : 0;
+    if (idleStreak >= 2) {
+      if (coreRestartTimer) {
+        clearInterval(coreRestartTimer);
+        coreRestartTimer = null;
+      }
+      console.warn(`[CoreHealth] all rooms idle; auto-restarting core to recover (${reason})`);
+      handleGracefulShutdown(`health_recovery:${reason}`, CORE_RESTART_EXIT_CODE);
+    }
+  }, 1_000);
+  coreRestartTimer.unref();
+  return true;
+}
+
+const coreHealthMonitor = new CoreHealthMonitor({
+  runtimeLoginSessionId,
+  runtimeShellPid,
+  shellSupervised: coreShellSupervised,
+  onRequestAutoRestart: (reason) => scheduleIdleHealthRecoveryRestart(reason),
+});
+
+engine.setChannelHealthReporter({
+  onAuthOrTlsFailure: (input) => {
+    if (input.provider === "gemini-cli") {
+      // Immediately evict any idle warm `agy acp` daemons holding stale credentials/keychain state across rooms
+      disposeIdleAgyAcpDaemons(true);
+    }
+    return coreHealthMonitor.reportChannelAuthOrTlsFailure(input);
+  },
+  onRecovered: (provider) => coreHealthMonitor.reportChannelRecovered(provider),
+});
 
 app.get("/api/health", async (c) => {
   await engine.refreshOllamaStateIfStale(10_000);
@@ -967,14 +1020,29 @@ app.get("/api/health", async (c) => {
   const sopCore = kernel.getUpstreamCoreStatus();
   const authPolicy = engine.authManager.getPolicy();
   const tokenOptimization = getActiveTokenOptimizationState({ syncIfAuto: true });
+  const [coreCapSnap, iosSimSnap] = await Promise.all([
+    coreCapabilities.getStatus(false).catch(() => null),
+    iosSimulatorPlugin.getStatus({ probeEnv: false }).catch(() => null),
+  ]);
   return c.json({
     ok: true,
     app: appVersionMeta,
+    capabilityVersions: {
+      tedcub: appVersionMeta.displayVersion,
+      sopCore: sopCore.version,
+      piSdk: "0.73.1",
+      cuaDriver: coreCapSnap?.desktop.version ?? null,
+      agentlimb: coreCapSnap?.browser.versionLabel ?? coreCapSnap?.browser.version ?? null,
+      iosSimulator: iosSimSnap?.installed ? iosSimSnap.version : null,
+      appdomDriver: coreCapSnap?.appdom?.installed ? coreCapSnap.appdom.version : null,
+    },
     runtime: {
       pid: process.pid,
       parentPid: process.ppid,
       shellPid: runtimeShellPid,
+      shellSupervised: coreShellSupervised,
       loginSessionId: runtimeLoginSessionId,
+      healthAlert: coreHealthMonitor.getVisibleAlert(),
       startedAtMs: serverStartedAtMs,
       prototypeRoot,
       dataDir: defaultDataDir,
@@ -1728,6 +1796,9 @@ app.get("/api/pi/capabilities", async (c) => {
   const snapshot = getPiCapabilitiesSnapshot({
     sopHubDir: kernel.getConfig().sopHubDir || undefined,
     localMcpUrl: engine.getLocalMcpEndpoint()?.url,
+    appVersion: appVersionMeta.version,
+    sopCoreVersion: kernel.getUpstreamCoreStatus().version,
+    iosSimulatorVersion: iosStatus?.version ?? null,
     iosSimulatorEnabled: Boolean(iosStatus?.installed && iosStatus?.enabled),
     coreCapabilitiesStatus,
     contextPlugins: engine.listContextPlugins(),
@@ -2212,6 +2283,7 @@ app.get("/api/rooms/turn-events", (c) => {
     let unsubRoomMessagesUpdated: (() => void) | null = null;
     let unsubAuthEvents: (() => void) | null = null;
     let unsubTrafficLight: (() => void) | null = null;
+    let unsubCoreHealth: (() => void) | null = null;
     const closeSubscriber = () => {
       if (closed) return;
       closed = true;
@@ -2233,6 +2305,8 @@ app.get("/api/rooms/turn-events", (c) => {
       unsubAuthEvents = null;
       unsubTrafficLight?.();
       unsubTrafficLight = null;
+      unsubCoreHealth?.();
+      unsubCoreHealth = null;
       resolveDone();
     };
 
@@ -2283,6 +2357,15 @@ app.get("/api/rooms/turn-events", (c) => {
         data: JSON.stringify({
           type: "traffic_light_updated",
           trafficLight: resourceGate.getSnapshot(),
+        }),
+      }),
+    );
+    enqueue(() =>
+      stream.writeSSE({
+        event: "core_health_alert",
+        data: JSON.stringify({
+          type: "core_health_alert",
+          alert: coreHealthMonitor.getVisibleAlert(),
         }),
       }),
     );
@@ -2408,6 +2491,17 @@ app.get("/api/rooms/turn-events", (c) => {
               data: JSON.stringify({
                 type: "traffic_light_updated",
                 trafficLight: snapshot,
+              }),
+            }),
+          );
+        });
+        unsubCoreHealth = coreHealthMonitor.subscribe((alert) => {
+          enqueue(() =>
+            stream.writeSSE({
+              event: "core_health_alert",
+              data: JSON.stringify({
+                type: "core_health_alert",
+                alert,
               }),
             }),
           );
@@ -3418,6 +3512,8 @@ app.post("/api/runtime/system-wake", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     isDisplayAsleep?: boolean;
     hidIdleSeconds?: number;
+    loginSessionId?: string;
+    shellPid?: number;
   };
   const isGenuineUserWake =
     body.isDisplayAsleep === false ||
@@ -3427,11 +3523,103 @@ app.post("/api/runtime/system-wake", async (c) => {
   // DarkWake must never refresh idle sleep countdown; only sync existing scheduled work.
   const snapshot = isGenuineUserWake ? sleepGuard.recordActivity() : sleepGuard.sync();
   schedulerRunner.nudge();
+  let sessionCheck = null;
+  if (typeof body.loginSessionId === "string" && body.loginSessionId.trim()) {
+    sessionCheck = await coreHealthMonitor.reportShellSession({
+      observedLoginSessionId: body.loginSessionId.trim(),
+      observedShellPid:
+        typeof body.shellPid === "number" && Number.isInteger(body.shellPid)
+          ? body.shellPid
+          : undefined,
+      source: "system-wake",
+    });
+  }
   return c.json({
     ok: true,
     isGenuineUserWake,
     sleepGuard: snapshot,
+    sessionCheck,
   });
+});
+
+app.post("/api/runtime/shell-session", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Loopback only" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    loginSessionId?: string;
+    shellPid?: number;
+    source?: string;
+  };
+  const result = await coreHealthMonitor.reportShellSession({
+    observedLoginSessionId:
+      typeof body.loginSessionId === "string" ? body.loginSessionId.trim() : null,
+    observedShellPid:
+      typeof body.shellPid === "number" && Number.isInteger(body.shellPid) ? body.shellPid : null,
+    source: typeof body.source === "string" ? body.source : "shell",
+  });
+  return c.json({ ok: true, ...result });
+});
+
+app.post("/api/runtime/health-alert/dismiss", async (c) => {
+  if (!isTrustedDesktopOrAuthenticatedRemote(c)) {
+    return c.json({ ok: false, error: "Authentication required" }, 403);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { alertId?: string };
+  const dismissed = coreHealthMonitor.dismiss(
+    typeof body.alertId === "string" ? body.alertId.trim() : undefined,
+  );
+  return c.json({ ok: true, dismissed, alert: coreHealthMonitor.getVisibleAlert() });
+});
+
+// Universal supervised recovery restart (works on desktop localhost and authenticated remote sessions):
+// lets the user recover from a stale OS security session / broken keychain handle in one click.
+app.post("/api/runtime/recover-core", async (c) => {
+  if (!isTrustedDesktopOrAuthenticatedRemote(c)) {
+    return c.json({ ok: false, error: "Authentication required to trigger core recovery" }, 403);
+  }
+  if (!coreShellSupervised) {
+    return c.json(
+      {
+        ok: false,
+        error: "当前核心未由桌面壳托管启动，请手动退出并重启本地核心服务",
+      },
+      400,
+    );
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { force?: boolean; reason?: string };
+  const force = Boolean(body.force);
+  const runningRoomIds = activeTurnHub.listRunningRoomIds();
+  const activeCount = runningRoomIds.length + engine.getActiveTurnCount();
+  if (activeCount > 0 && !force) {
+    return c.json(
+      {
+        ok: false,
+        busy: true,
+        activeTurnCount: activeCount,
+        error: "当前仍有对话正在执行；可等待空闲后自动恢复，或强制重启内核恢复",
+      },
+      409,
+    );
+  }
+  if (force && runningRoomIds.length > 0) {
+    for (const rid of runningRoomIds) {
+      try {
+        terminateRoomBackgroundWork(rid, "core_health_recovery_restart", { force: true });
+      } catch {
+        // best-effort stop before restarting core
+      }
+    }
+  }
+  const reason = typeof body.reason === "string" && body.reason.trim() ? body.reason.trim() : "user_recovery";
+  if (coreRestartTimer) {
+    clearInterval(coreRestartTimer);
+    coreRestartTimer = null;
+  }
+  setTimeout(() => {
+    handleGracefulShutdown(`recover_core:${reason}`, CORE_RESTART_EXIT_CODE);
+  }, 150);
+  return c.json({ ok: true, restarting: true, forced: force });
 });
 
 app.post("/api/rooms/:id/rollover", async (c) => {
@@ -3725,9 +3913,6 @@ engine.setWorkspaceHost(workspaceHost);
 // An AI editing Tedcub's own backend must never kill/relaunch the app from inside its own turn.
 // Instead it asks for a deferred restart: pre-build first (refuse on errors → never brick the app),
 // then exit with code 75 once every room has been idle for 3s; the native shell respawns the core.
-const CORE_RESTART_EXIT_CODE = 75;
-const coreShellSupervised = process.env.TEDCUB_SHELL_SUPERVISED === "1";
-let coreRestartTimer: NodeJS.Timeout | null = null;
 
 function runServerPrebuild(): Promise<{ ok: boolean; output: string }> {
   const script = path.join(prototypeRoot, "scripts", "build-server.mjs");
@@ -3894,12 +4079,38 @@ app.post("/api/capabilities/toggle", async (c) => {
     enabled?: boolean;
   };
   const id = body.id;
-  if ((id !== "desktop-control" && id !== "browser-control") || typeof body.enabled !== "boolean") {
+  if (
+    (id !== "desktop-control" && id !== "browser-control" && id !== "appdom-control") ||
+    typeof body.enabled !== "boolean"
+  ) {
     return c.json({ ok: false, error: "Invalid capability id or enabled flag" }, 400);
   }
   coreCapabilities.setEnabled(id as CoreCapabilityId, body.enabled);
   const status = await coreCapabilities.getStatus(true);
   return c.json({ ok: true, status });
+});
+
+app.post("/api/capabilities/appdom/reveal", async (c) => {
+  const status = await coreCapabilities.getStatus(false);
+  const targetDir = status.appdom.installDir;
+  if (!targetDir || !fs.existsSync(targetDir)) {
+    return c.json(
+      {
+        ok: false,
+        error: "本机尚未安装 AppDOM 外部扩展包目录",
+        status,
+      },
+      404,
+    );
+  }
+  const profilesDir = path.join(targetDir, "profiles");
+  const openTarget = fs.existsSync(profilesDir) ? profilesDir : targetDir;
+  if (process.platform === "darwin") {
+    execFile("open", [openTarget], () => {});
+  } else if (process.platform === "win32") {
+    execFile("explorer.exe", [openTarget], () => {});
+  }
+  return c.json({ ok: true, openedPath: openTarget, status });
 });
 
 app.post("/api/capabilities/agentlimb/prepare-extension", async (c) => {
@@ -4128,6 +4339,14 @@ app.patch("/api/config/llm/modules/:id", async (c) => {
     modules: engine.getPersistedModulesSnapshot(),
     fallbackModule: fbCfg.fallbackModule,
   });
+  if (
+    result.applied &&
+    (typeof body.apiKey === "string" ||
+      typeof body.baseUrl === "string" ||
+      body.enabled === false)
+  ) {
+    coreHealthMonitor.clearProviderConfigAlert(id);
+  }
   return c.json({
     ok: result.applied,
     applied: result.applied,
@@ -4173,6 +4392,26 @@ app.get("/api/agy-accounts", async (c) => {
     const state = shouldRefresh
       ? await refreshAgyAccountUsage(accountId)
       : getAgyAccountsPublicState();
+    if (shouldRefresh) {
+      const activeAcct = state.accounts.find((a) => a.id === state.activeAccountId) || state.accounts[0];
+      if (activeAcct?.usage?.signedIn) {
+        if (coreHealthMonitor.getAlert()?.provider === "gemini-cli") {
+          disposeIdleAgyAcpDaemons(true);
+        }
+        coreHealthMonitor.reportChannelRecovered("gemini-cli");
+      } else if (activeAcct?.usage && activeAcct.usage.signedIn === false) {
+        const errText =
+          state.accounts.find((a) => a.usage?.error && /keychain/i.test(a.usage.error))?.usage?.error ||
+          activeAcct.usage.error ||
+          "Not signed in";
+        void coreHealthMonitor.reportChannelAuthOrTlsFailure({
+          provider: "gemini-cli",
+          model: engine.getLlmPublicConfig().model || "agy",
+          code: "AUTH_REQUIRED",
+          detail: errText,
+        });
+      }
+    }
     return c.json({ ok: true, state });
   } catch (err: any) {
     return c.json({ ok: false, error: String(err?.message || err) }, 400);
@@ -4185,6 +4424,24 @@ app.post("/api/agy-accounts/refresh", async (c) => {
     const state = await refreshAgyAccountUsage(
       typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : undefined,
     );
+    const activeAcct = state.accounts.find((a) => a.id === state.activeAccountId) || state.accounts[0];
+    if (activeAcct?.usage?.signedIn) {
+      if (coreHealthMonitor.getAlert()?.provider === "gemini-cli") {
+        disposeIdleAgyAcpDaemons(true);
+      }
+      coreHealthMonitor.reportChannelRecovered("gemini-cli");
+    } else if (activeAcct?.usage && activeAcct.usage.signedIn === false) {
+      const errText =
+        state.accounts.find((a) => a.usage?.error && /keychain/i.test(a.usage.error))?.usage?.error ||
+        activeAcct.usage.error ||
+        "Not signed in";
+      void coreHealthMonitor.reportChannelAuthOrTlsFailure({
+        provider: "gemini-cli",
+        model: engine.getLlmPublicConfig().model || "agy",
+        code: "AUTH_REQUIRED",
+        detail: errText,
+      });
+    }
     return c.json({ ok: true, state });
   } catch (err: any) {
     return c.json({ ok: false, error: String(err?.message || err) }, 400);
@@ -4202,6 +4459,10 @@ app.post("/api/agy-accounts/active", async (c) => {
   }
   try {
     const state = setActiveAgyAccount(targetId);
+    const switchedAcct = state.accounts.find((a) => a.id === state.activeAccountId);
+    if (switchedAcct?.usage?.signedIn) {
+      coreHealthMonitor.reportChannelRecovered("gemini-cli");
+    }
     const activeTurnCount = activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount();
     return c.json({
       ok: true,
@@ -4269,6 +4530,10 @@ app.post("/api/agy-accounts/login/submit", async (c) => {
       String(body.sessionId || ""),
       String(body.code || ""),
     );
+    disposeAgyAcpDaemonsForAccount(res.accountId, false);
+    if (res.state.activeAccountId === res.accountId) {
+      coreHealthMonitor.reportChannelRecovered("gemini-cli");
+    }
     return c.json(res);
   } catch (err: any) {
     return c.json(
@@ -4651,6 +4916,9 @@ app.post("/api/config/llm", async (c) => {
       model: effective.model,
       modules: engine.getPersistedModulesSnapshot(),
     });
+    if (apiKey || baseUrl) {
+      coreHealthMonitor.clearProviderConfigAlert(effective.mode);
+    }
     if (roomId && kernel.getRoom(roomId)) {
       updatedRoom = kernel.updateRoom(roomId, {
         preferredLlm: { mode: effective.mode, model: effective.model },

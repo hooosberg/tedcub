@@ -205,6 +205,9 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
     private var activePreviewSound: NSSound?
     private var activeNotificationSounds: [ObjectIdentifier: NSSound] = [:]
     private var lastActivityPingAt: Date = .distantPast
+    private var lastSessionReportAt: Date = .distantPast
+    private var deferredStaleRecoveryTimer: Timer?
+    private var deferredStaleRecoveryChecks = 0
     private var isEnsuringCore = false
     private var lastWebRecoveryAt: Date = .distantPast
     private var lastUnsupportedNodeFound: (path: String, version: String)? = nil
@@ -297,6 +300,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         permissionPanel.refreshStatusIfVisible()
         pushSystemAppearanceToWeb(force: false)
         notifyUserActivityIfNeeded()
+        reportCurrentSessionToCoreIfDue(source: "window_focus", minInterval: 30.0)
         webView?.evaluateJavaScript(
             "window.dispatchEvent(new CustomEvent('tedcub:window-focus'));",
             completionHandler: nil
@@ -494,12 +498,125 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 1.5
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "isDisplayAsleep": isDisplayAsleep,
             "hidIdleSeconds": hidIdleSeconds,
+            "shellPid": ProcessInfo.processInfo.processIdentifier,
         ]
+        if let sessionId = currentLoginSessionId() {
+            payload["loginSessionId"] = sessionId
+        }
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [])
         URLSession.shared.dataTask(with: req).resume()
+    }
+
+    private func isPidAlive(_ pid: pid_t) -> Bool {
+        guard pid > 1 else { return false }
+        if kill(pid, 0) == 0 {
+            return true
+        }
+        return errno == EPERM
+    }
+
+    private func reportCurrentSessionToCoreIfDue(source: String, minInterval: TimeInterval) {
+        let now = Date()
+        if minInterval > 0, now.timeIntervalSince(lastSessionReportAt) < minInterval {
+            return
+        }
+        lastSessionReportAt = now
+        guard let url = URL(string: "http://127.0.0.1:\(defaultPort)/api/runtime/shell-session") else {
+            return
+        }
+        var payload: [String: Any] = [
+            "source": source,
+            "shellPid": ProcessInfo.processInfo.processIdentifier,
+        ]
+        if let sessionId = currentLoginSessionId() {
+            payload["loginSessionId"] = sessionId
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 1.5
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload, options: [])
+        URLSession.shared.dataTask(with: req) { [weak self] _, _, error in
+            guard let self = self, let err = error as? URLError else { return }
+            if err.code == .cannotConnectToHost || err.code == .networkConnectionLost {
+                self.recoverCoreIfDisconnected()
+            }
+        }.resume()
+    }
+
+    private func cancelDeferredStaleRecovery() {
+        DispatchQueue.main.async { [weak self] in
+            self?.deferredStaleRecoveryTimer?.invalidate()
+            self?.deferredStaleRecoveryTimer = nil
+            self?.deferredStaleRecoveryChecks = 0
+        }
+    }
+
+    private func scheduleDeferredStaleCoreRecovery(staleReason: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, !self.isAppTerminating else { return }
+            self.deferredStaleRecoveryTimer?.invalidate()
+            self.deferredStaleRecoveryChecks = 0
+            self.deferredStaleRecoveryTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] timer in
+                guard let self = self, !self.isAppTerminating else {
+                    timer.invalidate()
+                    return
+                }
+                self.deferredStaleRecoveryChecks += 1
+                if self.deferredStaleRecoveryChecks > 120 {
+                    timer.invalidate()
+                    self.deferredStaleRecoveryTimer = nil
+                    return
+                }
+                if self.isEnsuringCore { return }
+                self.fetchCoreHealth { [weak self] health in
+                    guard let self = self else { return }
+                    guard let health = health else {
+                        // Old orphaned core already exited (e.g. exit 75) — respawn cleanly now.
+                        self.cancelDeferredStaleRecovery()
+                        self.recoverCoreIfDisconnected()
+                        return
+                    }
+                    guard let expectedRoot = self.findPrototypeRoot(),
+                          let stillStale = self.staleCoreReason(for: health, expectedRoot: expectedRoot),
+                          stillStale.hasPrefix("login_session_mismatch") || stillStale.hasPrefix("orphaned_core") else {
+                        self.cancelDeferredStaleRecovery()
+                        return
+                    }
+                    self.resolveActiveTurnCount(health: health) { activeCount in
+                        if activeCount == 0 {
+                            NSLog("[Tedcub] Deferred recovery: stale core (%@) is now idle; restarting cleanly.", staleReason)
+                            self.cancelDeferredStaleRecovery()
+                            self.ensureCoreAndLoad()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func restartCoreNowForRecovery(subtitle: String = "正在重启本地核心以恢复系统安全会话…") -> Bool {
+        cancelDeferredStaleRecovery()
+        if isEnsuringCore || isAppTerminating { return false }
+        isEnsuringCore = true
+        DispatchQueue.main.async { [weak self] in
+            self?.loadStartupSplash(subtitle: subtitle)
+        }
+        fetchCoreHealth { [weak self] health in
+            guard let self = self else { return }
+            if let proc = self.spawnedServerProcess, proc.isRunning {
+                self.terminateProcessTree(rootPid: proc.processIdentifier)
+            }
+            self.terminateStaleCoreProcess(pidHint: health?.runtimePid)
+            self.waitForHealthDown(attemptsLeft: 20) { _ in
+                self.spawnAndWaitForCore()
+            }
+        }
+        return true
     }
 
     private func notifyUserActivityIfNeeded() {
@@ -862,6 +979,7 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             checkForUpdates: () => invoke('checkForUpdates'),
             installUpdate: () => invoke('installUpdate'),
             reloadApp: () => invoke('reloadApp'),
+            restartCore: () => invoke('restartCore'),
             playNotificationSound: (payload) => invoke('playNotificationSound', payload || {}),
           };
           window.__tedcubNativeBridgeInstalled = true;
@@ -1014,6 +1132,10 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
                     self.resolveActiveTurnCount(health: health) { activeCount in
                         if activeCount > 0 {
                             NSLog("[Tedcub] Stale core (%@) has %d active turn(s); attaching without interrupting.", staleReason, activeCount)
+                            if staleReason.hasPrefix("login_session_mismatch") || staleReason.hasPrefix("orphaned_core") {
+                                self.reportCurrentSessionToCoreIfDue(source: "boot_busy", minInterval: 0)
+                                self.scheduleDeferredStaleCoreRecovery(staleReason: staleReason)
+                            }
                             self.isEnsuringCore = false
                             DispatchQueue.main.async {
                                 self.webView.load(URLRequest(url: self.targetAppURL))
@@ -1274,10 +1396,13 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
         guard health.runtimeStartedAtMs != nil else {
             return "missing_runtime_fingerprint"
         }
-        // Reject orphaned core processes surviving logout/crash (PPID=1) so child gateways never
-        // inherit a dead Mach bootstrap namespace (which breaks macOS trustd / TLS verification).
+        // Reject orphaned core processes surviving logout/crash (PPID=1 or owning shell dead) so
+        // child gateways never inherit a dead Mach bootstrap namespace (which breaks macOS trustd/Keychain).
         if let ppid = health.runtimeParentPid, ppid == 1 {
             return "orphaned_core"
+        }
+        if let shellPid = health.runtimeShellPid, shellPid > 1, !isPidAlive(shellPid) {
+            return "orphaned_core_dead_shell(\(shellPid))"
         }
         if let runningSession = health.runtimeLoginSessionId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !runningSession.isEmpty,
@@ -1843,6 +1968,12 @@ final class TedcubAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate
             DispatchQueue.main.async { [weak self] in
                 self?.reloadWebView()
                 self?.resolveBridge(id: id, ok: true, payload: true)
+            }
+
+        case "restartCore":
+            DispatchQueue.main.async { [weak self] in
+                let started = self?.restartCoreNowForRecovery() ?? false
+                self?.resolveBridge(id: id, ok: true, payload: started)
             }
 
         case "startWindowDrag":

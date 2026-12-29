@@ -8,6 +8,7 @@ import {
   type ApprovalDecision,
   type ChatAttachment,
   type ChatMessage,
+  type CoreHealthAlert,
   type ExecutionStep,
   type GroupOriginExcerpt,
   type HealthInfo,
@@ -34,6 +35,7 @@ import { ChatInfoSheet } from "./components/ChatInfoSheet";
 import { ChatStage } from "./components/ChatStage";
 import { ContactDetailStage } from "./components/ContactDetailStage";
 import { ContactsSidebar } from "./components/ContactsSidebar";
+import { CoreHealthAlertBanner } from "./components/CoreHealthAlertBanner";
 import { DraftStage } from "./components/DraftStage";
 import type { LiveReviewState } from "./components/GroupReviewStage";
 import { HistorySearchDialog } from "./components/HistorySearchDialog";
@@ -359,6 +361,33 @@ export default function App() {
 
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [liveTrafficLight, setLiveTrafficLight] = useState<HealthInfo["trafficLight"]>(undefined);
+  const [coreHealthAlert, setCoreHealthAlert] = useState<CoreHealthAlert | null>(null);
+  const [recoveringCore, setRecoveringCore] = useState<boolean>(false);
+  const lastToastedHealthAlertKeyRef = useRef<string>("");
+
+  useEffect(() => {
+    if (!coreHealthAlert || coreHealthAlert.dismissed) {
+      if (!coreHealthAlert) {
+        lastToastedHealthAlertKeyRef.current = "";
+      }
+      return;
+    }
+    const toastKey = `${coreHealthAlert.id}:${coreHealthAlert.kind}:${coreHealthAlert.occurrences}`;
+    if (lastToastedHealthAlertKeyRef.current === toastKey) return;
+    lastToastedHealthAlertKeyRef.current = toastKey;
+    const isErr = coreHealthAlert.severity === "error" || coreHealthAlert.kind === "security_session_stale";
+    if (isErr) {
+      toast.error(coreHealthAlert.title, {
+        description: coreHealthAlert.actionHint || coreHealthAlert.detail,
+        duration: 8000,
+      });
+    } else {
+      toast.warning(coreHealthAlert.title, {
+        description: coreHealthAlert.actionHint || coreHealthAlert.detail,
+        duration: 7000,
+      });
+    }
+  }, [coreHealthAlert]);
   const [hub, setHub] = useState<SopHubSnapshot | null>(null);
   const [rooms, setRooms] = useState<VirtualRoom[]>([]);
   const [personas, setPersonas] = useState<Persona[]>([]);
@@ -1275,6 +1304,7 @@ export default function App() {
     ]);
     setHealth(h);
     setLiveTrafficLight(h.trafficLight);
+    setCoreHealthAlert(h.runtime?.healthAlert ?? null);
     setHub(hubRes.hub);
     reconcileFreshRoomList(r.rooms);
     setPersonas(r.personas);
@@ -1291,6 +1321,7 @@ export default function App() {
       ]);
       setHealth(h);
       setLiveTrafficLight(h.trafficLight);
+      setCoreHealthAlert(h.runtime?.healthAlert ?? null);
       setHub(hubRes.hub);
       setTrails(trailsRes.trails);
     } catch {
@@ -2087,6 +2118,9 @@ export default function App() {
       },
       onTrafficLightUpdated: (snapshot) => {
         setLiveTrafficLight(snapshot);
+      },
+      onCoreHealthAlert: (alert) => {
+        setCoreHealthAlert(alert);
       },
       onStatus: (ev) => {
         if (ev.room) {
@@ -8935,6 +8969,88 @@ export default function App() {
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>
+
+      <CoreHealthAlertBanner
+        alert={coreHealthAlert}
+        recovering={recoveringCore}
+        onRestartCore={() => {
+          void (async () => {
+            if (recoveringCore) return;
+            setRecoveringCore(true);
+            try {
+              const prevStartedAtMs = health?.runtime?.startedAtMs;
+              let restartTriggered = false;
+              let lastError = "";
+
+              // Prefer backend graceful recovery (`handleGracefulShutdown` + exit 75 -> shell auto-respawn)
+              // so active SQLite writes flush cleanly and remote mobile companions work identically.
+              try {
+                const res = await api.recoverCore({ force: true, reason: "ui_health_alert_banner" });
+                if (res.ok) {
+                  restartTriggered = true;
+                } else {
+                  lastError = res.error || "";
+                }
+              } catch (httpErr) {
+                lastError = (httpErr as Error).message || "";
+              }
+
+              // Fallback to native desktop bridge hard respawn only if backend HTTP endpoint failed/unreachable
+              if (!restartTriggered && shellBridge.restartCore) {
+                const shellRestarted = await shellBridge.restartCore();
+                if (shellRestarted) {
+                  restartTriggered = true;
+                }
+              }
+
+              if (!restartTriggered) {
+                toast.error(
+                  lastError ||
+                    (language === "en"
+                      ? "Failed to restart local core; please restart Tedcub manually."
+                      : "无法自动重启核心，请手动完全退出并重开 Tedcub。"),
+                );
+                setRecoveringCore(false);
+                return;
+              }
+
+              toast.info(
+                language === "en"
+                  ? "Restarting local core (~3s)…"
+                  : "正在重启本地核心（约 3 秒），恢复后将自动刷新…",
+              );
+              const startedAt = Date.now();
+              window.setTimeout(async () => {
+                while (Date.now() - startedAt < 25_000) {
+                  try {
+                    const next = await api.health();
+                    if (next?.ok && (!prevStartedAtMs || next.runtime?.startedAtMs !== prevStartedAtMs)) {
+                      window.location.reload();
+                      return;
+                    }
+                  } catch {
+                    // Core is restarting; keep polling
+                  }
+                  await new Promise((r) => window.setTimeout(r, 500));
+                }
+                setRecoveringCore(false);
+                window.location.reload();
+              }, 900);
+            } catch (err) {
+              toast.error((err as Error).message || "重启核心失败");
+              setRecoveringCore(false);
+            }
+          })();
+        }}
+        onOpenModelSettings={() => {
+          openSettingsWindow("model");
+        }}
+        onDismiss={() => {
+          const alertId = coreHealthAlert?.id;
+          setCoreHealthAlert(null);
+          void api.dismissCoreHealthAlert(alertId).catch(() => {});
+        }}
+      />
 
       <Toaster theme={resolvedTheme} position="top-right" richColors closeButton />
     </>

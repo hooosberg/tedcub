@@ -24,5 +24,7 @@ Tedcub is built on top of outstanding open-source projects. We gratefully acknow
 | `Vite` & `TypeScript` | MIT / Apache-2.0 | Build toolchain & static typing | https://vite.dev |
 | `Microsoft.Web.WebView2` | Microsoft WebView2 SDK License | Native Windows WebView2 desktop shell host (`shells/windows`) | https://developer.microsoft.com/microsoft-edge/webview2/ |
 | Built-in Sound Effects | CC0 1.0 / Royalty-Free | Notification chimes & instrument icons (`public/sounds/LICENSES.md`) | https://freesound.org |
+| `AgentLimb` *(staged in binary releases)* | MIT | Built-in Chromium browser automation bridge & extension | https://github.com/hooosberg/AgentLimb |
+| `cua-driver` *(staged in binary releases)* | MIT | Built-in cross-platform native desktop GUI automation driver | https://github.com/trycua/cua |
 
-> External MCP tools (such as browser automation or desktop GUI automation servers) are **not** vendored in this repository; users configure them externally on demand via Tedcub's AI Setup Prompt.
+> Binary assets for `AgentLimb` and `cua-driver` are **not** committed into this Git source repository; standalone macOS (`.dmg`) and Windows (`.zip`) release workflows stage SHA-256-verified MIT releases per `packages/harness-pi/src/platform/capabilities-manifest.json`. Optional external user-space extension slots (such as `~/.appdom-driver`) are never bundled in this repository or in public installers.

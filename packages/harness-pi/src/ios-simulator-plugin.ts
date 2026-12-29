@@ -50,6 +50,7 @@ export interface IosSimulatorPluginStatus {
   installing: boolean;
   installStage: string;
   installError: string | null;
+  version: string | null;
   commitSha: string | null;
   installedAt: string | null;
 }
@@ -482,6 +483,22 @@ export class IosSimulatorPluginManager {
     }
   }
 
+  private readInstalledVersion(): string | null {
+    for (const rel of ["plugin.json", "package.json", path.join("sidecars", "ios_simulator", "package.json")]) {
+      try {
+        const p = path.join(this.repoDir, rel);
+        if (!fs.existsSync(p)) continue;
+        const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+        if (typeof parsed?.version === "string" && parsed.version.trim()) {
+          return parsed.version.trim();
+        }
+      } catch {
+        // ignore unreadable metadata file
+      }
+    }
+    return null;
+  }
+
   async getStatus(options?: { probeEnv?: boolean }): Promise<IosSimulatorPluginStatus> {
     const platformSupported = process.platform === "darwin";
     const xcodeAvailable = platformSupported
@@ -506,6 +523,7 @@ export class IosSimulatorPluginManager {
       installing: this.installing,
       installStage: this.installStage,
       installError: this.installError,
+      version: installed ? this.readInstalledVersion() : null,
       commitSha: this.state.commitSha ?? null,
       installedAt: this.state.installedAt ?? null,
     };

@@ -21,6 +21,13 @@ export interface CuaBundleValidationResult {
   missing: string[];
 }
 
+export interface AppDomRuntimeValidationResult {
+  ok: boolean;
+  mcpScriptPath: string | null;
+  probeBinaryPath: string | null;
+  missing: string[];
+}
+
 export interface ShellSpawnSpec {
   command: string;
   args: string[];
@@ -34,6 +41,7 @@ export interface CapabilitiesPlatformAdapter {
   readonly label: string;
   readonly cuaExecutableName: string;
   readonly cuaCompanionFiles: readonly string[];
+  readonly appdomSupported: boolean;
   readonly hideChildConsoleWindow: boolean;
   readonly defaultBrowserHint: {
     zh: string;
@@ -45,6 +53,11 @@ export interface CapabilitiesPlatformAdapter {
   getCuaDriverFallbackCandidates(homeDir: string, env?: NodeJS.ProcessEnv): string[];
   getCuaMcpArgs(): string[];
   validateCuaBundleDir(dir: string): CuaBundleValidationResult;
+  getAppDomExtensionDirs(homeDir: string, env?: NodeJS.ProcessEnv): string[];
+  validateAppDomRuntimeDir(
+    dir: string,
+    manifestOverrides?: { mcpEntry?: string; probeBinary?: string },
+  ): AppDomRuntimeValidationResult;
   buildShellSpawnSpec(command: string): ShellSpawnSpec;
 }
 

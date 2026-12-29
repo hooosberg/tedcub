@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   CORE_CAPABILITIES_MANIFEST,
+  type AppDomRuntimeValidationResult,
   type CapabilitiesPlatformAdapter,
   type CuaBundleValidationResult,
   type ShellSpawnSpec,
@@ -30,6 +31,7 @@ export const win32CapabilitiesPlatformAdapter: CapabilitiesPlatformAdapter = {
   label: "Windows",
   cuaExecutableName: "cua-driver.exe",
   cuaCompanionFiles: WIN32_CUA_COMPANION_FILES,
+  appdomSupported: false,
   hideChildConsoleWindow: true,
   defaultBrowserHint: {
     zh: "Microsoft Edge（edge://extensions）或 Chrome（chrome://extensions）",
@@ -71,6 +73,43 @@ export const win32CapabilitiesPlatformAdapter: CapabilitiesPlatformAdapter = {
     const required = ["cua-driver.exe", ...WIN32_CUA_COMPANION_FILES];
     const missing = required.filter((name) => !fs.existsSync(path.join(dir, name)));
     return { ok: missing.length === 0, missing };
+  },
+
+  getAppDomExtensionDirs(homeDir: string, env: NodeJS.ProcessEnv = process.env): string[] {
+    const custom = env.TEDCUB_APPDOM_DIR?.trim();
+    const localAppData = env.LOCALAPPDATA?.trim() || path.join(homeDir, "AppData", "Local");
+    const candidates = [
+      custom || "",
+      path.join(homeDir, ".appdom-driver"),
+      path.join(localAppData, "Tedcub", "extensions", "appdom-driver"),
+    ].filter(Boolean);
+    return Array.from(new Set(candidates));
+  },
+
+  validateAppDomRuntimeDir(
+    dir: string,
+    manifestOverrides?: { mcpEntry?: string; probeBinary?: string },
+  ): AppDomRuntimeValidationResult {
+    const mcpCandidates = manifestOverrides?.mcpEntry
+      ? [path.join(dir, manifestOverrides.mcpEntry)]
+      : [
+          path.join(dir, "runtime", "src", "mcp-server.mjs"),
+          path.join(dir, "src", "mcp-server.mjs"),
+        ];
+    const probeCandidates = manifestOverrides?.probeBinary
+      ? [path.join(dir, manifestOverrides.probeBinary)]
+      : [path.join(dir, "bin", "appdom-probe.exe")];
+    const mcpScriptPath = mcpCandidates.find((p) => fs.existsSync(p)) || null;
+    const probeBinaryPath = probeCandidates.find((p) => fs.existsSync(p)) || null;
+    const missing: string[] = [];
+    if (!mcpScriptPath) missing.push("mcp-server.mjs");
+    if (!probeBinaryPath) missing.push("appdom-probe.exe");
+    return {
+      ok: missing.length === 0,
+      mcpScriptPath,
+      probeBinaryPath,
+      missing,
+    };
   },
 
   buildShellSpawnSpec(command: string): ShellSpawnSpec {

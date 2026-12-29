@@ -248,6 +248,19 @@ export function DraftStage({
               >
                 {language === "en" ? "LeanTake (macOS Recorder)" : "恰录 LeanTake（macOS）"}
               </a>
+              <span aria-hidden="true">·</span>
+              <a
+                href={
+                  language === "en"
+                    ? "https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=welcome"
+                    : "https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=welcome"
+                }
+                target="_blank"
+                rel="noreferrer"
+                className="font-medium text-slate-500 underline decoration-slate-300 underline-offset-2 transition hover:text-slate-700"
+              >
+                {language === "en" ? "TrekReel (3D Map Studio)" : "途影 TrekReel（3D 地图）"}
+              </a>
             </div>
           </div>
         ) : (

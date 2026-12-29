@@ -58,7 +58,9 @@
 | **10 秒一键引导与测试级免费试玩通道（可选）** | 欢迎页点击 **「一键自动配置并启动」** 即可自动扫描本机 CLI，或按需一键装通内置**仅供测试与调试**的免费网关（**ZenGate** / **9Router**），没有付费 Key 也能 10 秒跑通体验（日常主力干活推荐使用自己的 CLI、API 或离线 Ollama）。 |
 
 <details>
-<summary><strong>近期重要版本演进（v0.1.1 – v0.1.50）</strong></summary>
+<summary><strong>近期重要版本演进（v0.1.1 – v0.1.51）</strong></summary>
+
+- **v0.1.51 — 内置 `AgentLimb v0.9.7` 与双端 `cua-driver v0.81.1` 对齐、跨平台 `exit 75` 安全会话自愈、零空载热插拔扩展槽与全模块版本号矩阵**：全面加固长驻会话自愈韧性、内置双核版本一致性与扩展物理隔离（`BUG-20261227-01`、`BUG-20261229-01`、`ARCH-20261229-02/03/04`）：① **内置双核升级与全界面模块版本号可视对齐**（`capabilities-manifest.json`、`core-capabilities.ts`、`capabilities.ts`、`PluginsDialog.tsx`、`SystemDashboardPanel.tsx`、`AboutSettingsPanel.tsx`）：内置浏览器操控升级至 **`AgentLimb v0.9.7 (l30)`**（长链条批处理提速 86.5%、闭影 Shadow DOM 穿透、富文本编辑器直写与 `read_page(mode:"diff")`），macOS Universal **`cua-driver`** 升级至 **`v0.81.1`** 与 Windows x64 同版对齐，并在「能力与扩展」「系统仪表盘」「关于」三处面板完整展示内核、内置能力与外置扩展精确版本号；② **安全会话/鉴权失联自愈 × 温池污染淘汰 × 双端壳层 `exit 75` 监督对齐**（`runtime-health.ts`、`agy-acp-client.ts`、`channel-health.ts`、`CoreHealthAlertBanner.tsx`、`shells/macos/Sources/main.swift`、`shells/windows/Program.cs`）：自动识别 macOS 钥匙串/安全会话切换（`OSStatus -26276` / `Authentication required`）与全渠道永久认证失效，即时淘汰受污染 ACP 温池进程杜绝 3×30s 盲目重试，收敛 `provider-plugins` 默认模型单一真源，放行已鉴权手机远程端一键优雅恢复，并将 Windows C# 桌面壳对齐 `TEDCUB_SHELL_SUPERVISED=1` 与 `exit 75` 自动重拉监督（`npm run test:runtime-health` 10/10 全绿）；③ **零空载热插拔扩展槽与五重隔离门禁**（`platform/capabilities-adapter-*.ts`、`mcp-bridge.ts`、`tools.ts`、`verify-core-capabilities.ts` C11–C12）：新增可选外部本地扩展槽（`~/.appdom-driver`，`bundled: false`），未安装时 0 工具 Token、0 进程开销，就绪后自动激活外接 CLI（单宿主防双起）与直连模型 API 双通道；④ **Windows YAML 反斜杠反转义与显式挂载豁免**（`sop-kernel/src/{hub,kernel}.ts`）：修复 `sop-workspace.yaml` 双引号 Windows 路径反转义并豁免显式 `@mounts` 根目录受系统 `Temp` 过滤影响。
 
 - **v0.1.50 — 远程与大房间首屏直降 99%（动态 API 压缩 × 列表/详情分层投影 × SQLite 历史快照自动瘦身）与反迎合批判性协作骨架**：彻底根治手机 5G/VPN/局域网远程访问及百房级长期工作区的首屏慢加载，并同步升级批判性协作底线（`PERF-20261227-01`、`FEAT-20261226-02`）：① **流式安全动态 API 压缩中间件**（`packages/server/src/http-compression.ts`、`index.ts`）：对 `>= 1 KB` 的 `/api/*` JSON/文本响应按客户端协商自动启用 Brotli（`br` quality 4）或 Gzip（level 6），严格绕过 SSE（`text/event-stream`）、二进制流与 `no-transform` 响应，完整保留 `Vary: Origin` 与多条 `Set-Cookie`；② **房间列表/详情分层瘦身投影**（`packages/server/src/room-projection.ts`）：`/api/rooms`、变更快照、回收站列表与 SSE `room_updated` 剥离已封存历史段及后端专用提示词缓存块（`hotContextSnapshot` / `hotContextDigest` / `carryoverBaton` / `cliSession*`），仅保留活跃段轻量指标与最新 12 条 `assets`（单房详情 `GET /api/rooms/:id` 仍保留全量 `assets` 与分段元数据），实测 155 房真库首屏从 **12.51 MB 直降至 128 KB Gzip / 102 KB Brotli（体积直降 99.0%–99.2%，提速近百倍）**；③ **SQLite 封存段快照自动清理**（`packages/sop-kernel/src/storage.ts`、`kernel.ts`）：切段/清房即刻销毁失效 `hotContextSnapshot`/`hotContextDigest` 并于启动时幂等压缩 `rooms.room_json`，从磁盘源头止住膨胀（新增永久门禁 `npm run test:remote-transport`）；④ **KV 缓存安全的反迎合批判性协作骨架**（`packages/sop-kernel/src/rollover.ts`）：零每轮启发式开销，在字节冻结跨段前缀与 `fastPath` 内置直谏反迎合与实测验收底线并完成 OSS 无悬空引用解耦（`test:resilience` 全绿）。
 
@@ -381,26 +383,33 @@ Tedcub 软件本体死守极简内核、绝不硬塞行业模板；所有真实�
 - **同作者生态项目与桌面工具**：
   <table>
     <tr>
-      <td width="34%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://github.com/hooosberg/tedcub-robot">
           <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
         </a><br />
         <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">产品页</a><br />
         <sub>基于 <code>SOP.md</code> 的真物理 MuJoCo 具身智能实验工作台（Apache-2.0）。</sub>
       </td>
-      <td width="33%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="轻声说 NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">轻声说 NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>Vibe Coding 极速离线 Mac 语音录入工具（~4 MB 本机运行）。</sub>
       </td>
-      <td width="33%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="恰录 LeanTake" width="60" height="60" />
         </a><br />
         <strong><a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">恰录 LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
         <sub>零等待 Mac 轻量录屏与免费虚拟摄像头工具（4.6 MB）。</sub>
+      </td>
+      <td width="25%" align="center" valign="top">
+        <a href="https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
+          <img src="https://trekreel.hooosberg.com/product-icons/trekreel.png" alt="途影 TrekReel" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">途影 TrekReel</a></strong> · <a href="https://github.com/hooosberg/TrekReel">GitHub</a><br />
+        <sub>4 色 3D 打印地形浮雕、GPX 路线海报与 4K 轨迹电影工作台。</sub>
       </td>
     </tr>
   </table>

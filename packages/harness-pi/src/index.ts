@@ -23,7 +23,12 @@ export * from "./process-guard.js";
 export * from "./resource-gate.js";
 export * from "./sensory-membrane.js";
 export * from "./turn-progress-monitor.js";
-export { disposeIdleAgyAcpDaemons, disposeAgyAcpDaemonsForAccount } from "./agy-acp-client.js";
+export {
+  disposeIdleAgyAcpDaemons,
+  disposeAgyAcpDaemonsForAccount,
+  hasWarmAgyAcpDaemonForRoom,
+  isDaemonTaintingRpcError,
+} from "./agy-acp-client.js";
 export * from "./agy-accounts.js";
 export * from "./gemini-cli.js";
 export * from "./external-cli.js";
@@ -32,6 +37,7 @@ export * from "./summary.js";
 export * from "./room-auth.js";
 export * from "./security-reviewer.js";
 export * from "./channel-health.js";
+export * from "./runtime-health.js";
 export * from "./context-plugins/index.js";
 export * from "./engine.js";
 export * from "./room-access.js";

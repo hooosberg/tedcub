@@ -58,7 +58,9 @@
 | **10-Second Tryout & 1-Click Auto-Setup (Optional Free Pool)** | Click **Auto-Configure & Launch** to scan installed local CLIs or install built-in **testing-only** free gateways (**ZenGate** / **9Router**) with live logs so anyone can try Tedcub right away without an API key (for daily production work, use your own CLI, API, or offline Ollama). |
 
 <details>
-<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.50)</strong></summary>
+<summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.51)</strong></summary>
+
+- **v0.1.51 — Built-In `AgentLimb v0.9.7` & `cua-driver v0.81.1` Parity, Cross-Shell `exit 75` Security-Session Self-Recovery, Hot-Pluggable Extension Slot & Full-Stack Module Version Matrix**: Hardens long-running session reliability, built-in capability parity, and extension isolation across macOS and Windows (`BUG-20261227-01`, `BUG-20261229-01`, `ARCH-20261229-02/03/04`): (1) **Bundled Dual-Capability Upgrade & Full-Stack Module Version Visibility** (`capabilities-manifest.json`, `core-capabilities.ts`, `capabilities.ts`, `PluginsDialog.tsx`, `SystemDashboardPanel.tsx`, `AboutSettingsPanel.tsx`): upgrades built-in **AgentLimb** to `v0.9.7 (l30)` (86.5% faster multi-step browser batching, closed Shadow DOM piercing, Lexical/ProseMirror rich-text input, and `read_page(mode:"diff")`) and aligns macOS Universal **cua-driver** to `v0.81.1` matching Windows x64, while surfacing exact version badges for every kernel, built-in capability, and external extension across Capabilities, System Dashboard, and About panels; (2) **Security-Session / Auth Self-Recovery & Cross-Shell `exit 75` Supervision** (`runtime-health.ts`, `agy-acp-client.ts`, `channel-health.ts`, `CoreHealthAlertBanner.tsx`, `shells/macos/Sources/main.swift`, `shells/windows/Program.cs`): detects stale macOS Keychain/login sessions (`OSStatus -26276` / `Authentication required`), immediately taints and evicts poisoned warm ACP daemons instead of looping 3×30s retries, unifies default model constants in `provider-plugins`, supports authenticated mobile companion recovery, and aligns both macOS Swift and Windows C# desktop shells on `TEDCUB_SHELL_SUPERVISED=1` + `exit 75` graceful restart supervision (locked by `npm run test:runtime-health` 10/10); (3) **Zero-Overhead External Extension Slot & 5-Script Isolation Gate** (`platform/capabilities-adapter-*.ts`, `mcp-bridge.ts`, `tools.ts`, `verify-core-capabilities.ts` C11–C12): adds an optional local drop-in slot (`~/.appdom-driver`, `bundled: false`) with 0 schema tokens and 0 background processes when absent and dual-channel activation (CLI Single-Owner + direct model API `StdioMcpProxyClient`) when present; (4) **Windows YAML & Explicit Mount Fixes** (`sop-kernel/src/{hub,kernel}.ts`): unescapes double-quoted Windows backslash paths in `sop-workspace.yaml` and exempts explicit `@mounts` roots from `Temp` directory noise filtering.
 
 - **v0.1.50 — 99% Remote & Large-Workspace Payload Reduction (API Compression + Room Wire Projection + SQLite Snapshot Compaction) & Anti-Sycophancy Backbone**: Eliminates slow loading over 5G/VPN/LAN mobile tunnels and long-lived workspaces with 100+ rooms, and upgrades collaborative rigor (`PERF-20261227-01`, `FEAT-20261226-02`): (1) **Streaming-Safe Dynamic API Compression** (`packages/server/src/http-compression.ts`, `index.ts`): negotiates Brotli (`br` quality 4) and Gzip (`gzip` level 6) for JSON/text `/api/*` payloads `>= 1 KB` while strictly bypassing SSE (`text/event-stream`), binary streams, and `no-transform` responses and preserving `Vary: Origin` and multi-`Set-Cookie` headers; (2) **List/Detail Wire Projection** (`packages/server/src/room-projection.ts`): strips closed historical segments and backend-only prompt-cache blobs (`hotContextSnapshot`, `hotContextDigest`, `carryoverBaton`, `cliSession*`) from `/api/rooms`, mutation snapshots, trash lists, and SSE `room_updated` events while retaining active segment metrics and the latest 12 `assets` (full `assets` and segment metadata remain on `GET /api/rooms/:id`), cutting real 155-room `/api/rooms` payloads from **12.51 MB → 128 KB Gzip / 102 KB Brotli (-99.0%–99.2%)**; (3) **SQLite Closed-Segment Auto-Compaction** (`packages/sop-kernel/src/storage.ts`, `kernel.ts`): drops dead prompt-cache snapshots immediately on segment rollover/clear and runs idempotent startup compaction across `rooms.room_json` (locked by new `npm run test:remote-transport`); (4) **KV-Cache-Safe Critical Collaboration & Anti-Sycophancy Backbone** (`packages/sop-kernel/src/rollover.ts`): embeds concise anti-sycophancy and evidence-first verification principles into the byte-frozen static prefix and `fastPath` with zero per-turn heuristic overhead and OSS-clean decoupling (verified by `test:resilience`).
 
@@ -381,26 +383,33 @@ Tedcub keeps its core minimal and puts community workflows outside the app. Join
 - **Companion Projects by Hooosberg**:
   <table>
     <tr>
-      <td width="34%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://github.com/hooosberg/tedcub-robot">
           <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
         </a><br />
         <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">Overview</a><br />
         <sub>Real-physics MuJoCo embodied workbench powered by <code>SOP.md</code> (Apache-2.0).</sub>
       </td>
-      <td width="33%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="NeedleVox" width="60" height="60" />
         </a><br />
         <strong><a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
         <sub>~4 MB ultra-light offline Mac voice input for Vibe Coding.</sub>
       </td>
-      <td width="33%" align="center" valign="top">
+      <td width="25%" align="center" valign="top">
         <a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
           <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="LeanTake" width="60" height="60" />
         </a><br />
         <strong><a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
         <sub>4.6 MB zero-export Mac screen recorder &amp; free virtual camera.</sub>
+      </td>
+      <td width="25%" align="center" valign="top">
+        <a href="https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
+          <img src="https://trekreel.hooosberg.com/product-icons/trekreel.png" alt="TrekReel" width="60" height="60" />
+        </a><br />
+        <strong><a href="https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=readme">TrekReel</a></strong> · <a href="https://github.com/hooosberg/TrekReel">GitHub</a><br />
+        <sub>4-color 3D-printable terrain reliefs, GPX posters &amp; 4K route films.</sub>
       </td>
     </tr>
   </table>

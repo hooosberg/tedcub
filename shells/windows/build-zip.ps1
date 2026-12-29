@@ -12,8 +12,8 @@ $StageDir = Join-Path $RootDir "dist\windows-portable"
 
 $PkgJson = Get-Content (Join-Path $RootDir "package.json") -Raw | ConvertFrom-Json
 $ServerPkg = Get-Content (Join-Path $RootDir "packages\server\package.json") -Raw | ConvertFrom-Json
-$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.50" }
-$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "058" }
+$AppVersion = if ($PkgJson.version) { [string]$PkgJson.version } else { "0.1.51" }
+$AppBuild = if ($PkgJson.tedcubBuild) { [string]$PkgJson.tedcubBuild } else { "059" }
 
 Write-Host "[tedcub-win-zip] Packaging Tedcub v$AppVersion ($AppBuild) portable Windows x64 archive..."
 
@@ -218,6 +218,10 @@ try {
   $MissingInZip = @($MustContain | Where-Object { -not $ZipEntries.Contains($_) })
   if ($MissingInZip.Count -gt 0) {
     throw "[tedcub-win-zip] FATAL: Archive verification failed! Missing entries: $($MissingInZip -join ', ')"
+  }
+  $ForbiddenPropInZip = @($ZipEntries | Where-Object { $_ -match '(?i)(?:^|/)(?:vendor/(?:appdom|shadowlimb|tedcub-channel)|appdom-probe|wechat-probe|[^/]+\.layout\.json$)' })
+  if ($ForbiddenPropInZip.Count -gt 0) {
+    throw "[tedcub-win-zip] FATAL: Proprietary extension leak detected inside Windows ZIP: $($ForbiddenPropInZip -join ', ')"
   }
 } finally {
   $ZipArchive.Dispose()

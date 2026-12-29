@@ -437,6 +437,7 @@ export function SettingsWindow({
                 <PluginsDialog
                   open={open}
                   onOpenChange={onOpenChange}
+                  health={health}
                   pluginStates={pluginStates}
                   onTogglePlugin={onTogglePlugin}
                   onIosSimulatorStatusChange={onIosSimulatorStatusChange}

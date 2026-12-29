@@ -295,6 +295,36 @@ function checkEmbeddedNodeModulesAndSanitization(embedDir) {
     fail("Embedded Zero-PII files", `Forbidden runtime/secret files found: ${badFiles.slice(0, 10).join(", ")}`);
   }
 
+  // Check zero proprietary external driver artifacts or .layout.json profiles inside public DMG
+  const forbiddenPropHits = [];
+  const propDirRe = /^(?:appdom|shadowlimb|tedcub-channel)/i;
+  const propFileRe = /^(?:appdom-probe|wechat-probe)(?:\.exe|\.swift)?$|\.layout\.json$/i;
+  const checkProprietaryIsolation = (dir) => {
+    if (!fs.existsSync(dir)) return;
+    for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (ent.name === "node_modules") continue;
+      const full = path.join(dir, ent.name);
+      const rel = path.relative(embedDir, full);
+      if (ent.isDirectory()) {
+        if (propDirRe.test(ent.name)) {
+          forbiddenPropHits.push(rel);
+          continue;
+        }
+        checkProprietaryIsolation(full);
+      } else if (ent.isFile() && propFileRe.test(ent.name)) {
+        forbiddenPropHits.push(rel);
+      }
+    }
+  };
+  checkProprietaryIsolation(embedDir);
+  if (forbiddenPropHits.length > 0) {
+    fail(
+      "Proprietary extension physical isolation",
+      `Forbidden unbundled proprietary artifact(s) found inside DMG: ${forbiddenPropHits.slice(0, 10).join(", ")}`,
+    );
+  }
+  recordPass("Proprietary extension physical isolation", "0 proprietary extension bytes or .layout.json profiles inside DMG");
+
   // Check vendored Mach-O binaries (e.g. cua-driver) are also Universal (arm64 + x86_64)
   const cuaDriverBin = path.join(embedDir, "vendor", "cua-driver", "cua-driver");
   if (fs.existsSync(cuaDriverBin)) {

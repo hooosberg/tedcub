@@ -212,6 +212,27 @@ verify_sanitized_app_bundle() {
     const fs = require("node:fs");
     const path = require("node:path");
     const embedDir = process.argv[1];
+    const propDirRe = /^(?:appdom|shadowlimb|tedcub-channel)/i;
+    const propFileRe = /^(?:appdom-probe|wechat-probe)(?:\.exe|\.swift)?$|\.layout\.json$/i;
+    const propHits = [];
+    function scanProp(dir) {
+      if (!fs.existsSync(dir)) return;
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (ent.name === "node_modules") continue;
+        const p = path.join(dir, ent.name);
+        if (ent.isDirectory()) {
+          if (propDirRe.test(ent.name)) { propHits.push(path.relative(embedDir, p)); continue; }
+          scanProp(p);
+        } else if (ent.isFile() && propFileRe.test(ent.name)) {
+          propHits.push(path.relative(embedDir, p));
+        }
+      }
+    }
+    scanProp(embedDir);
+    if (propHits.length > 0) {
+      console.error("[Tedcub DMG] FATAL: Unbundled proprietary extension artifact(s) detected inside DMG:", propHits.join(", "));
+      process.exit(1);
+    }
     const cuaBin = path.join(embedDir, "vendor", "cua-driver", "cua-driver");
     if (fs.existsSync(cuaBin)) {
       const ft = execFileSync("file", ["-b", cuaBin], { encoding: "utf8" }).trim();

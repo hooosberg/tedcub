@@ -1008,6 +1008,32 @@ export function disposeIdleAgyAcpDaemons(force = false): number {
   return count;
 }
 
+/**
+ * Returns true if an active or idle warm `agy acp` daemon is currently cached for `roomId`.
+ */
+export function hasWarmAgyAcpDaemonForRoom(roomId: string): boolean {
+  for (const d of daemonByKey.values()) {
+    if (d.roomId === roomId && d.getPid() !== undefined) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const DAEMON_TAINTING_RPC_ERROR_RE =
+  /authentication required|auth_required|silent sign-in failed|not logged in|not logged into|missing keychain unlock entry|invalid[_\s-]?api[_\s-]?key|authentication failed|unauthorized|\b401\b|x509|osstatus\s*-?\d+|failed to verify certificate|certificate verify failed|securityd|errsecinternalcomponent|keychain.*not available|acp rpc timeout|daemon disposed|broken pipe|epipe|econnreset|unexpected eof|process exited|enoent/i;
+
+/**
+ * Determines whether an ACP RPC failure indicates stale credentials, broken OS security/keychain
+ * session, or corrupted stdio transport on the cached `agy acp` daemon process (requiring immediate
+ * daemon eviction on `endTurn()`), as opposed to a benign missing/expired `sessionId`.
+ */
+export function isDaemonTaintingRpcError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err || "");
+  if (!msg) return false;
+  return DAEMON_TAINTING_RPC_ERROR_RE.test(msg);
+}
+
 export function disposeAgyAcpDaemons(force = true): void {
   for (const d of Array.from(daemonByKey.values())) {
     d.dispose(force);
@@ -1569,7 +1595,10 @@ export async function runAgyAcpTurn(
         initialModelValue =
           typeof modelOpt?.currentValue === "string" ? modelOpt.currentValue : undefined;
       } catch (resumeErr) {
-        // Return clean zero-output failure so ChatSopEngine triggers its lossless sliding-window retry
+        if (isDaemonTaintingRpcError(resumeErr)) {
+          daemon.markTainted();
+        }
+        // Return clean zero-output failure so ChatSopEngine can distinguish auth/channel faults from stale session IDs
         return {
           result: {
             ok: false,
@@ -2816,6 +2845,9 @@ export async function runAgyAcpTurn(
       },
     }, configWarnings);
   } catch (err) {
+    if (isDaemonTaintingRpcError(err)) {
+      daemon.markTainted();
+    }
     return attachConfigWarnings({
       result: {
         ok: false,

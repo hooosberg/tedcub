@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "agentlimb": {
-    "version": "0.9.6",
-    "releaseTag": "v0.9.6",
+    "version": "0.9.7",
+    "releaseTag": "v0.9.7",
     "license": "MIT",
     "repo": "https://github.com/hooosberg/AgentLimb",
     "archiveName": "agentlimb-chrome.zip",
-    "archiveUrl": "https://github.com/hooosberg/AgentLimb/releases/download/v0.9.6/agentlimb-chrome.zip",
-    "archiveSha256": "320ba6c1e2afec4777acca2451f14ac77e5bdc784ea70a69984b373def626d1d",
+    "archiveUrl": "https://github.com/hooosberg/AgentLimb/releases/download/v0.9.7/agentlimb-chrome.zip",
+    "archiveSha256": "da61043b1361820855a023089f2b20a06474ef1857364a688442929b4f65d70b",
     "requiredVendorFiles": [
       "host/mcp-server.mjs",
       "host/bridge-server.mjs",

@@ -109,6 +109,7 @@ export interface DesktopShellBridge {
   checkForUpdates?(): Promise<AppUpdateState | null>;
   installUpdate?(): Promise<AppUpdateState | null>;
   reloadApp?(): Promise<boolean>;
+  restartCore?(): Promise<boolean>;
   playNotificationSound?(payload: NativeSoundPlayPayload): Promise<boolean>;
 }
 
@@ -337,6 +338,17 @@ export const shellBridge: DesktopShellBridge = {
     if (typeof window !== "undefined") {
       window.location.reload();
       return true;
+    }
+    return false;
+  },
+
+  async restartCore(): Promise<boolean> {
+    if (window.TedcubNativeShell?.restartCore) {
+      try {
+        return Boolean(await window.TedcubNativeShell.restartCore());
+      } catch {
+        return false;
+      }
     }
     return false;
   },

@@ -697,6 +697,11 @@ export function SystemDashboardPanel({
                               <span className="truncate font-mono font-semibold text-slate-800">
                                 {srv.name}
                               </span>
+                              {srv.version && (
+                                <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] text-slate-600">
+                                  v{srv.version}
+                                </span>
+                              )}
                               {typeof srv.toolCount === "number" && srv.toolCount > 0 && (
                                 <button
                                   type="button"

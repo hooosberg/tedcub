@@ -14,3 +14,6 @@ __pycache__/
 shells/windows/.deps/
 shells/windows/.Program.build.cs
 shells/windows/Tedcub.ico
+vendor/agentlimb/
+vendor/cua-driver/
+vendor/appdom*/

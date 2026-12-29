@@ -22,8 +22,8 @@ import { shellBridge, type AppUpdateState, type OsShellInfo } from "../shell-bri
 import { triggerDevReload } from "../utils/dev-reload";
 import { TedcubLogo } from "./TedcubLogo";
 
-const APP_FALLBACK_VERSION = "0.1.50";
-const APP_FALLBACK_BUILD = "058";
+const APP_FALLBACK_VERSION = "0.1.51";
+const APP_FALLBACK_BUILD = "059";
 
 const CONTRIBUTORS = [
   "xin",
@@ -53,6 +53,17 @@ const COMPANION_APPS = [
     urlZh: "https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=about",
     urlEn: "https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=about",
     hostLabel: "leantake.hooosberg.com",
+  },
+  {
+    id: "trekreel",
+    icon: "/product-icons/trekreel.webp",
+    nameZh: "途影 TrekReel",
+    nameEn: "TrekReel",
+    descZh: "4 色 3D 打印地形浮雕、路线海报与 4K 轨迹电影",
+    descEn: "4-color 3D-printable terrain reliefs, GPX posters & 4K route films",
+    urlZh: "https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=about",
+    urlEn: "https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=about",
+    hostLabel: "trekreel.hooosberg.com",
   },
 ] as const;
 

@@ -156,11 +156,14 @@ namespace TedcubWindowsShell
         private readonly HttpClient _http = new HttpClient();
         private readonly WebView2 _webView = new WebView2();
 
+        private const int CoreRestartExitCode = 75;
+
         private Process _spawnedServer;
         private IntPtr _serverJobHandle = IntPtr.Zero;
         private string _appearanceMode = "system";
         private string _lastSystemAppearance = "light";
         private bool _isClosing;
+        private bool _isRestartingCore;
 
         public TedcubMainForm(string appVersion, string appBuild)
         {
@@ -451,6 +454,7 @@ namespace TedcubWindowsShell
             sb.AppendLine("      openSystemPrivacy: (pane) => invoke('openSystemPrivacy', { pane }),");
             sb.AppendLine("      revealInFileManager: (targetPath) => invoke('revealInFileManager', { targetPath }),");
             sb.AppendLine("      revealAppBundle: () => invoke('revealAppBundle'),");
+            sb.AppendLine("      restartCore: () => invoke('restartCore'),");
             sb.AppendLine("      getSystemAppearance: () => invoke('getSystemAppearance'),");
             sb.AppendLine("      setAppearance: (mode) => invoke('setAppearance', { mode: mode || 'system' }),");
             sb.AppendLine("    };");
@@ -564,10 +568,22 @@ namespace TedcubWindowsShell
                 }
                 if (_spawnedServer != null && _spawnedServer.HasExited)
                 {
+                    int earlyExitCode = 0;
+                    try { earlyExitCode = _spawnedServer.ExitCode; } catch { }
+                    if (earlyExitCode == CoreRestartExitCode && !_isClosing)
+                    {
+                        TerminateSpawnedServer();
+                        string retrySpawnErr;
+                        if (TrySpawnLocalCoreServer(out retrySpawnErr))
+                        {
+                            await Task.Delay(250);
+                            continue;
+                        }
+                    }
                     string logPath = GetCoreLogPath();
                     string tail = ReadFileTail(logPath, 1200);
                     ShowSplashScreen(
-                        "Tedcub 核心服务提前退出 (code=" + _spawnedServer.ExitCode + ")",
+                        "Tedcub 核心服务提前退出 (code=" + earlyExitCode + ")",
                         "Tedcub core server exited unexpectedly",
                         string.IsNullOrEmpty(tail) ? ("日志路径：" + logPath) : tail
                     );
@@ -758,6 +774,8 @@ namespace TedcubWindowsShell
 
                 psi.EnvironmentVariables["PORT"] = _port.ToString();
                 psi.EnvironmentVariables["TEDCUB_DATA_DIR"] = appDataDir;
+                psi.EnvironmentVariables["TEDCUB_SHELL_SUPERVISED"] = "1";
+                psi.EnvironmentVariables["TEDCUB_SHELL_PID"] = Process.GetCurrentProcess().Id.ToString();
                 if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("TEDCUB_USER_DOCUMENTS_DIR")))
                 {
                     string docsDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
@@ -789,6 +807,25 @@ namespace TedcubWindowsShell
                     {
                         try { File.AppendAllText(logPath, "[stderr] " + ev.Data + Environment.NewLine, Encoding.UTF8); } catch { }
                     }
+                };
+                proc.Exited += delegate(object s, EventArgs ev)
+                {
+                    if (_isClosing || _isRestartingCore) return;
+                    if (!object.ReferenceEquals(_spawnedServer, proc)) return;
+                    int code = 0;
+                    try { code = proc.ExitCode; } catch { return; }
+                    if (code != CoreRestartExitCode) return;
+                    try
+                    {
+                        if (!IsDisposed && IsHandleCreated)
+                        {
+                            BeginInvoke((MethodInvoker)delegate
+                            {
+                                var _ = RestartLocalCoreForRecoveryAsync(false);
+                            });
+                        }
+                    }
+                    catch { }
                 };
 
                 proc.Start();
@@ -993,6 +1030,17 @@ namespace TedcubWindowsShell
                         ResolveBridge(id, true, resolved);
                         return;
                     }
+                    case "restartCore":
+                    {
+                        if (_isClosing || _isRestartingCore)
+                        {
+                            ResolveBridge(id, true, false);
+                            return;
+                        }
+                        ResolveBridge(id, true, true);
+                        var _ = RestartLocalCoreForRecoveryAsync(true);
+                        return;
+                    }
                     default:
                     {
                         ResolveBridge(id, false, "Unsupported bridge method: " + method);
@@ -1131,6 +1179,38 @@ namespace TedcubWindowsShell
                 if (items.Count >= limit) break;
             }
             return items;
+        }
+
+        private async Task RestartLocalCoreForRecoveryAsync(bool showSplash)
+        {
+            if (_isClosing || _isRestartingCore) return;
+            _isRestartingCore = true;
+            try
+            {
+                if (showSplash && _webView != null && _webView.CoreWebView2 != null)
+                {
+                    ShowSplashScreen(
+                        "正在重启本地核心服务…",
+                        "Restarting Tedcub local core (~3s)…"
+                    );
+                }
+                TerminateSpawnedServer();
+                for (int w = 0; w < 20; w++)
+                {
+                    if (_isClosing) return;
+                    if (!await IsCoreHealthyAsync()) break;
+                    await Task.Delay(200);
+                }
+                await EnsureCoreAndNavigateAsync();
+            }
+            catch (Exception ex)
+            {
+                LogShell("RestartLocalCoreForRecoveryAsync failed: " + ex);
+            }
+            finally
+            {
+                _isRestartingCore = false;
+            }
         }
 
         private void OnFormClosing(object sender, FormClosingEventArgs e)

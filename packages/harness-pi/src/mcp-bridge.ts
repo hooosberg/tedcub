@@ -1022,6 +1022,10 @@ export function listTedcubToolSurface(
     const def = CORE_CAPABILITY_MCP_TOOLS.find((t) => t.name === "tedcub_desktop_control");
     if (def) base.push(def);
   }
+  if (coreCaps?.isAppDomToolActive()) {
+    const def = CORE_CAPABILITY_MCP_TOOLS.find((t) => t.name === "tedcub_appdom_control");
+    if (def) base.push(def);
+  }
   for (const ext of context?.studioExtensions || []) {
     if (ext?.isEnabled() && ext.getMcpTools) {
       base.push(...ext.getMcpTools());
@@ -1124,7 +1128,8 @@ export async function handleTedcubMcpRequestAsync(
     }
     if (
       toolName === "tedcub_browser_control" ||
-      toolName === "tedcub_desktop_control"
+      toolName === "tedcub_desktop_control" ||
+      toolName === "tedcub_appdom_control"
     ) {
       const coreCaps = context?.coreCapabilities ?? null;
       if (!coreCaps) {
@@ -1141,7 +1146,9 @@ export async function handleTedcubMcpRequestAsync(
       const res =
         toolName === "tedcub_browser_control"
           ? await coreCaps.callBrowserTool(targetTool, targetArgs)
-          : await coreCaps.callDesktopTool(targetTool, targetArgs);
+          : toolName === "tedcub_desktop_control"
+            ? await coreCaps.callDesktopTool(targetTool, targetArgs)
+            : await coreCaps.callAppDomTool(targetTool, targetArgs);
       return jsonRpcResult(req.id, res.ok ? toolOk(res.text) : toolErr(res.text));
     }
     if (
