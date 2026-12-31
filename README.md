@@ -1,29 +1,21 @@
 <div align="center">
   <img src="./docs/assets/tedcub-icon.png" alt="Tedcub App Icon" width="112" height="112" />
   <h1>Tedcub</h1>
-  <p><strong>SOP over model: Local-First Multi-Agent Desktop Chat OS for macOS &amp; Windows</strong></p>
-  <p>Connect your own Claude Code, Codex, OpenCode, Antigravity, Ollama, or any API with plain-text <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> memory on your own disk. Cut long-task tokens by 48%–57% via 88.4% KV-cache reuse, or test-drive in 10 seconds with built-in testing-only free models.</p>
+  <p><strong>Local-first multi-agent desktop chat app for macOS &amp; Windows</strong></p>
+  <p>Connect your existing Claude Code, Codex, OpenCode, Antigravity, Ollama, or OpenAI-compatible API with plain-text <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> memory on disk.</p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="Latest Release" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-Download%20DMG-0ea5e9?logo=apple&logoColor=white" alt="Download macOS DMG" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-Download%20ZIP-2563eb?logo=windows&logoColor=white" alt="Download Windows x64 ZIP" /></a>
-    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/Community-Discussions-7c3aed?logo=github&logoColor=white" alt="GitHub Discussions" /></a>
-    <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/Protocol-SOP.md%20v0.3-10b981" alt="Powered by SOP.md" /></a>
-    <a href="./paper/SOP_Tedcub_Technical_Report_EN.md"><img src="https://img.shields.io/badge/Technical%20Report-v3.1%20(EN%20%7C%20%E4%B8%AD%E6%96%87)-0f766e" alt="Technical Report v3.1" /></a>
-    <a href="https://doi.org/10.5281/zenodo.25184179"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25184179.svg" alt="Zenodo Report DOI" /></a>
+    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/Discussions-open-555555" alt="GitHub Discussions" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="License: MIT" /></a>
-    <img src="https://img.shields.io/badge/Language-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="Bilingual EN / 中文" />
   </p>
   <p>
     <strong>English</strong> ·
     <a href="./README.zh-CN.md">简体中文</a> ·
-    <a href="https://github.com/hooosberg/tedcub/discussions">Community Discussions</a> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">Download macOS (.dmg)</a> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Download Windows (.zip)</a> ·
-    <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">Technical Report (v3.1)</a> (<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">Web Edition</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">中文报告</a>) ·
-    <a href="https://github.com/hooosberg/SOP.md">SOP.md Protocol Core</a> ·
-    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B</a> ·
-    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">macOS (.dmg)</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Windows (.zip)</a> ·
+    <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> ·
+    <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">Technical Report</a> (<a href="https://doi.org/10.5281/zenodo.25184179">DOI</a>) ·
+    <a href="./SECURITY.md">Security</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">Notices</a>
   </p>
 </div>
@@ -45,17 +37,27 @@
 
 ---
 
-## Core Capabilities & Architecture
+## Core Capabilities
 
-| Module / Capability | What Tedcub Delivers |
+| Module | What It Does |
 | :--- | :--- |
-| **Bring-Your-Own-AI 4-Category Per-Room Routing** | Plug in what you already own: **External CLIs** (`Claude Code`, `Codex`, `OpenCode`, `Antigravity agy` with 0-token dynamic model discovery), **Custom API** (any OpenAI-compatible endpoint), and **Offline Local AI** (lazy pure-CLI `Ollama`). Every chat room runs its own **Channel + Model** independently with zero silent cross-channel redirects. |
-| **SOP Central Nervous System (`SOP.md` Plain-Text Memory)** | Dedicated left-rail **SOP Central Nervous System** natively embedding **[SOP.md](https://github.com/hooosberg/SOP.md)** with 3 views: interactive **Neural Loop** (live `hot-context` working memory, `trails.log` pain reflex, and SOP `Field Notes`), **Memory & Rules**, and an adaptive **SOP Graph** backed by `<10 ms` zero-token periodic topology checks. |
-| **Multi-Agent Group Pipelines & Task Mindmap** | Spin up pixel-avatar AI teammates dynamically from a plain prompt (zero built-in vertical templates), track live states on the **Task Mindmap**, run independent steps in **DAG parallel waves** (`dependsOn`), pause or steer mid-flight, and resume cleanly without starting over. |
-| **88.4% KV Cache & Token Optimization (-48%–57% Tokens)** | **60k/90k EOQ U-curve rollover** + byte-frozen system prefix (**87%–88.4% cross-turn KV-cache hit**, **-86% uncached input**) + **`<5 ms` deterministic handoff batons** (20/20 bilingual recall) + **3-tier lazy tool schemas** (**-83.5%** chat overhead). Dedicated **Token Optimization** & **Usage & Value** views track live savings vs official clients and convert all runs into API equivalent value. |
-| **Clear 3-Tier Security, 232-Vector Firewall & Scheduler** | Fresh installs start **Read-Only**. Switch per room between **Read-Only** (inspect only), **Ask** (human-in-the-loop confirmation with read-only AI risk review for deletions, dynamic delete scripts, credentials, privilege escalation, and remote host ops), and **Full-Auto** (0-prompt unattended runs with 0ms hard-blocks on physical disk wiping & root destruction, plus instant unblock on upgrade and revocation on downgrade). Propagates presets to `codex-cli` / `claude-cli` / `opencode-cli`, locked by **232/232** cross-platform red-team tests, plus SQLite dual-mode scheduler & per-room **Prevent Sleep**. |
-| **LAN Mobile Companion & AC Sleep Guard** | Opt-in **LAN Mobile Access** (default off) pairs iPhone/mobile Safari via **QR scan + 6-digit code** as a full-screen PWA over local Wi-Fi, Tailscale, or custom tunnel, paired with DarkWake-safe Mac AC auto-sleep and automatic **System / EN / 中文** switching. |
-| **10-Second Tryout & 1-Click Auto-Setup (Optional Free Pool)** | Click **Auto-Configure & Launch** to scan installed local CLIs or install built-in **testing-only** free gateways (**ZenGate** / **9Router**) with live logs so anyone can try Tedcub right away without an API key (for daily production work, use your own CLI, API, or offline Ollama). |
+| **Per-Room Model Routing** | Connect external CLIs (`Claude Code`, `Codex`, `OpenCode`, `Antigravity agy`), OpenAI-compatible APIs, or local `Ollama`. Each room keeps its own channel and model without silent cross-channel fallbacks. |
+| **`SOP.md` Plain-Text Memory** | Built-in workspace view over local **[SOP.md](https://github.com/hooosberg/SOP.md)** files: `hot-context` working focus, `trails.log` outcome routing, `Field Notes`, and a topology graph with lightweight periodic checks. |
+| **Multi-Agent Rooms & Task Graph** | Spawn agent roles from a prompt, track states on a task graph, run independent steps in DAG waves (`dependsOn`), pause or redirect mid-run, and resume. |
+| **Context Segmentation & Prompt Caching** | Keeps static prompt prefixes frozen across turns, rolls over long sessions with deterministic handoff batons, and loads tool schemas lazily. Measured figures and methodology are documented in the [technical report](./paper/SOP_Tedcub_Technical_Report_EN.md). |
+| **3-Tier Local Permissions & Scheduler** | New rooms start in **Read-Only**. Switch per room to **Ask** (human confirmation with optional read-only AI summary) or **Full-Auto** (unattended runs with hard blocks on disk wiping and root deletion). Propagates presets to `codex-cli`, `claude-cli`, and `opencode-cli`. Includes a SQLite scheduler and per-room sleep guard. |
+| **Optional LAN Mobile Access** | Off by default. Pair a phone browser over local Wi-Fi, Tailscale, or your own tunnel via QR code and 6-digit PIN, with EN / 中文 UI switching. |
+| **Testing-Only Free Gateways (Optional)** | Can optionally configure third-party free gateways (`ZenGate` / `9Router`) for quick evaluation without an API key. Use your own CLI, API, or Ollama for daily work. |
+
+## Who This Is For / Current Limits
+
+- **Good fit:** Individual developers who already use terminal agents (`Claude Code`, `Codex`, `OpenCode`, `agy`) or local `Ollama` and want a desktop chat UI with inspectable local files (`SOP.md` + SQLite) instead of cloud workspaces.
+- **Not a fit:** Hosted team SaaS, enterprise SSO/audit deployments, or people who want polished plug-and-play vertical templates inside the app.
+- **Current limits:**
+  - Early `v0.1.x` release maintained mainly by one developer.
+  - Multi-account Keychain quota switching (`agy`) is macOS-only.
+  - Third-party free gateways (`ZenGate` / `9Router`) are unstable testing pools and not meant for production tasks.
+  - Local benchmarks in the [technical report](./paper/SOP_Tedcub_Technical_Report_EN.md) reflect the author's own workflows and hardware; expect results to vary by model, prompt shape, and client.
 
 <details>
 <summary><strong>Recent Milestone Highlights (v0.1.1 – v0.1.51)</strong></summary>
@@ -377,42 +379,8 @@ Tedcub keeps its core minimal and puts community workflows outside the app. Join
 
 ## Related Ecosystem, Contributors & License
 
-- **Joint Technical Report (v3.1)**: [*Procedural Long-Term Memory Meets Bounded Context Economics: Co-Designing `SOP.md` and `Tedcub`*](./paper/SOP_Tedcub_Technical_Report_EN.md) ([Web Edition](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [中文版](./paper/SOP_Tedcub_Technical_Report_CN.md) · [Reproducible Benchmarks (`paper/`)](./paper))
-- **Core Protocol, Embodied Sibling & Browser Hands**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (workflow contract, `trails.log` pitfall routing, 6-layer anti-poisoning governance & `run.yaml` checkpoints) · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot) (real-physics MuJoCo embodied workbench & 3-track benchmark · [Overview](https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)) · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme) ([GitHub](https://github.com/hooosberg/AgentLimb), MIT Chrome MCP bridge) · [**Tedcub Site**](https://tedcub.hooosberg.com/?utm_source=tedcub&utm_medium=readme)
-- **Dedicated Offline Local Model (`Tedcub-9B`)**: [**`hooosberg/tedcub-9b`**](https://github.com/hooosberg/tedcub-9b) ([Hugging Face Weights](https://huggingface.co/hooosberg/tedcub-9b), Apache-2.0) — domain-specialized `Qwen/Qwen3.5-9B` (`bf16` LoRA → `Q4_K_M` GGUF, `5.43 GiB`) tuned directly on full-length Tedcub runtime skeletons, `SOP.md` (`run.yaml`, `trails.log`), and `AgentLimb` tool calls (`num_ctx 16384`, ~5 GB VRAM on 16 GB Apple Silicon): `ollama run hf.co/hooosberg/tedcub-9b:Q4_K_M`.
-- **Companion Projects by Hooosberg**:
-  <table>
-    <tr>
-      <td width="25%" align="center" valign="top">
-        <a href="https://github.com/hooosberg/tedcub-robot">
-          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/en/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">Overview</a><br />
-        <sub>Real-physics MuJoCo embodied workbench powered by <code>SOP.md</code> (Apache-2.0).</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
-          <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="NeedleVox" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://needlevox.hooosberg.com/?utm_source=tedcub&utm_medium=readme">NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
-        <sub>~4 MB ultra-light offline Mac voice input for Vibe Coding.</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
-          <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="LeanTake" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://leantake.hooosberg.com/?utm_source=tedcub&utm_medium=readme">LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
-        <sub>4.6 MB zero-export Mac screen recorder &amp; free virtual camera.</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=readme">
-          <img src="https://trekreel.hooosberg.com/product-icons/trekreel.png" alt="TrekReel" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://trekreel.hooosberg.com/?utm_source=tedcub&utm_medium=readme">TrekReel</a></strong> · <a href="https://github.com/hooosberg/TrekReel">GitHub</a><br />
-        <sub>4-color 3D-printable terrain reliefs, GPX posters &amp; 4K route films.</sub>
-      </td>
-    </tr>
-  </table>
+- **Joint Technical Report (v3.1)**: [*Procedural Long-Term Memory Meets Bounded Context Economics: Co-Designing `SOP.md` and `Tedcub`*](./paper/SOP_Tedcub_Technical_Report_EN.md) ([Web Edition](https://hooosberg.com/sop/report/) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [中文版](./paper/SOP_Tedcub_Technical_Report_CN.md) · [Benchmarks (`paper/`)](./paper))
+- **Open-Source Siblings**: [**SOP.md**](https://github.com/hooosberg/SOP.md) (plain-text workflow contract & routing log, MIT) · [**AgentLimb**](https://github.com/hooosberg/AgentLimb) (local Chrome MCP bridge, MIT) · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot) (MuJoCo embodied workbench, Apache-2.0) · [**Tedcub-9B**](https://github.com/hooosberg/tedcub-9b) ([Hugging Face](https://huggingface.co/hooosberg/tedcub-9b), Apache-2.0 `Qwen3.5-9B` fine-tune for local Ollama).
 - **Contributors**: Grateful thanks to [**xin (@q5146242431)**](https://github.com/q5146242431) ([PR #1](https://github.com/hooosberg/tedcub/pull/1)), [**Mason (@korrachung)**](https://github.com/korrachung) ([Issue #2](https://github.com/hooosberg/tedcub/issues/2), [Issue #4](https://github.com/hooosberg/tedcub/issues/4)), and [**Beton (@Beton99)**](https://github.com/Beton99) ([Issue #5](https://github.com/hooosberg/tedcub/issues/5)).
   <p>
     <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>

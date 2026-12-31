@@ -1,29 +1,21 @@
 <div align="center">
   <img src="./docs/assets/tedcub-icon.png" alt="Tedcub 图标" width="112" height="112" />
   <h1>Tedcub</h1>
-  <p><strong>SOP over model：面向 macOS &amp; Windows 的本地优先多搭档桌面工作台</strong></p>
-  <p>把你已有的 Claude Code、Codex、OpenCode、Antigravity、Ollama 或任意 API 装进像微信一样直觉的本地聊天台。规则与长期记忆以纯文本 <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 留在自己硬盘，跨轮 88.4% KV 缓存命中让长任务省下 48%–57% Token；还没买订阅也能用内置测试级免费模型 10 秒试玩。</p>
+  <p><strong>面向 macOS &amp; Windows 的本地优先多搭档桌面工作台</strong></p>
+  <p>接入你已有的 Claude Code、Codex、OpenCode、Antigravity、Ollama 或任意 OpenAI 兼容 API，规则与记忆以纯文本 <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> 留在本地硬盘。</p>
   <p>
     <a href="https://github.com/hooosberg/tedcub/releases/latest"><img src="https://img.shields.io/github/v/release/hooosberg/tedcub?label=Release&color=111827" alt="最新版本" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg"><img src="https://img.shields.io/badge/macOS-%E4%B8%8B%E8%BD%BD%20DMG-0ea5e9?logo=apple&logoColor=white" alt="下载 macOS DMG" /></a>
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip"><img src="https://img.shields.io/badge/Windows%2010%2F11-%E4%B8%8B%E8%BD%BD%20ZIP-2563eb?logo=windows&logoColor=white" alt="下载 Windows x64 便携包" /></a>
-    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/%E7%A4%BE%E5%8C%BA%E8%AE%A8%E8%AE%BA-Discussions-7c3aed?logo=github&logoColor=white" alt="GitHub Discussions 社区" /></a>
-    <a href="https://github.com/hooosberg/SOP.md"><img src="https://img.shields.io/badge/底层协议-SOP.md%20v0.3-10b981" alt="底层协议 SOP.md" /></a>
-    <a href="./paper/SOP_Tedcub_Technical_Report_CN.md"><img src="https://img.shields.io/badge/联合技术报告-v3.1%20(EN%20%7C%20%E4%B8%AD%E6%96%87)-0f766e" alt="联合技术报告 v3.1" /></a>
-    <a href="https://doi.org/10.5281/zenodo.25184179"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25184179.svg" alt="Zenodo 报告 DOI" /></a>
+    <a href="https://github.com/hooosberg/tedcub/discussions"><img src="https://img.shields.io/badge/Discussions-open-555555" alt="GitHub Discussions" /></a>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/License-MIT-555555" alt="MIT 开源协议" /></a>
-    <img src="https://img.shields.io/badge/双语界面-EN%20%7C%20%E4%B8%AD%E6%96%87-6366f1" alt="中英双语" />
   </p>
   <p>
     <a href="./README.md">English</a> ·
     <strong>简体中文</strong> ·
-    <a href="https://github.com/hooosberg/tedcub/discussions">社区讨论 (Discussions)</a> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">下载 macOS (.dmg)</a> ·
-    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">下载 Windows (.zip)</a> ·
-    <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">联合技术报告 (v3.1)</a>（<a href="https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme">网页学术版</a> · <a href="https://doi.org/10.5281/zenodo.25184179">Zenodo DOI</a> · <a href="./paper/SOP_Tedcub_Technical_Report_EN.md">English</a>） ·
-    <a href="https://github.com/hooosberg/SOP.md">SOP.md 底层协议</a> ·
-    <a href="https://github.com/hooosberg/tedcub-9b">Tedcub-9B</a> ·
-    <a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-macOS.dmg">macOS (.dmg)</a> ·
+    <a href="https://github.com/hooosberg/tedcub/releases/latest/download/Tedcub-Windows-x64.zip">Windows (.zip)</a> ·
+    <a href="https://github.com/hooosberg/SOP.md">SOP.md</a> ·
+    <a href="./paper/SOP_Tedcub_Technical_Report_CN.md">技术报告</a>（<a href="https://doi.org/10.5281/zenodo.25184179">DOI</a>） ·
+    <a href="./SECURITY.md">安全政策</a> ·
     <a href="./THIRD_PARTY_NOTICES.md">第三方鸣谢</a>
   </p>
 </div>
@@ -45,17 +37,27 @@
 
 ---
 
-## 核心功能模块
+## 核心功能
 
-| 功能模块 | Tedcub 的核心能力与痛点解决 |
+| 模块 | 作用 |
 | :--- | :--- |
-| **自带 AI 四象限按房独立路由** | 直接接管你已有的 AI：**本机外接 CLI**（`Claude Code` / `Codex` / `OpenCode` / `Antigravity agy`，支持 0 Token 动态拉取最新模型列表）、**独立模型 API**（OpenAI 兼容接口）与 **离线本地模型**（纯 CLI 懒启停 `Ollama`）。每个聊天窗独立切换「渠道 + 模型」，多房并发互不串流，故障直报零静默乱跳。 |
-| **SOP 中枢神经系统（`SOP.md` 纯文本长期记忆）** | 左侧主导航轨直达独立全屏 **SOP 中枢神经系统**，原生内嵌 **[SOP.md](https://github.com/hooosberg/SOP.md)**（`sop-md`），提供 **「神经回路」** 实时互动视图（同屏展示 `hot-context` 工作记忆、`trails.log` 避坑痕量与 SOP `Field Notes` 沉淀）、**「记忆与规则」** 与容器自适应 **「SOP 图谱」**，并配 `<10ms` 零 Token 周期慢整理预检。 |
-| **多角色像素群聊 + 任务脑图 + DAG 并发** | 直接说清目标，动态捏出像素头像 AI 搭档群聊分工（零内置垂直行业模板），右侧任务脑图实时呈现待命 / 运行 / 完成状态；无依赖步骤自动 **DAG 并发波次**推进，支持中途暂停、插话纠偏与断点续传。 |
-| **88.4% KV 缓存与省流长记忆引擎（省 48%–57% Token）** | **60k/90k EOQ U 型切段** + 字节冻结 System 前缀（跨轮 KV 缓存命中 **87%–88.4%**、未缓存输入直降 **86%**）+ **`<5ms` 确定性交接棒**（中英硬锚点 20/20 留存）+ **三档工具按需加载**（聊天态 Schema **-83.5%**）。独立 **Token 优化** 与 **用量账单** 视图实时对比官方客户端省流，并折算官方 API 等价市值。 |
-| **清晰三档安全模型 · 双端 232 项命令防火墙 · 定时与防休眠** | 首次安装默认安全**「只读观察」**，聊天框旁一键切换三档：**只读观察**（仅看禁写）、**审批执行**（非临时删文件/脚本清理/敏感凭据/提权与远程 SSH 强确认并配只读 AI 风险解读）、**全自动**（全程 0 弹窗无人值守，仅对物理删盘/裸块覆写与删系统/用户/工作区根执行 0ms 硬拦截；中途升档 0ms 秒解挂、降档即时收权撤卡），并向 `codex-cli` / `claude-cli` / `opencode-cli` 双透传权限，macOS 与 Windows 双端由 **232/232** 红队测试锁死。自带 SQLite 双模定时（0 Token 通知 vs 自动执行）与单房防休眠。 |
-| **局域网手机端（PWA）与防休眠协同** | 默认关闭、按需一键开启的**手机端局域网访问**：支持同 Wi-Fi / Tailscale / 自定义远程地址下 **iPhone 扫码 + 6 位访问码** 全屏 PWA 运行，联动 DarkWake 免疫的 Mac 插电防休眠策略及跟随系统自适应中英双语。 |
-| **10 秒一键引导与测试级免费试玩通道（可选）** | 欢迎页点击 **「一键自动配置并启动」** 即可自动扫描本机 CLI，或按需一键装通内置**仅供测试与调试**的免费网关（**ZenGate** / **9Router**），没有付费 Key 也能 10 秒跑通体验（日常主力干活推荐使用自己的 CLI、API 或离线 Ollama）。 |
+| **按房独立模型路由** | 接入本机外接 CLI（`Claude Code` / `Codex` / `OpenCode` / `Antigravity agy`）、OpenAI 兼容 API 或本地 `Ollama`。每个聊天窗独立绑定渠道与模型，不做静默跨渠道回退。 |
+| **`SOP.md` 纯文本记忆** | 内置 **[SOP.md](https://github.com/hooosberg/SOP.md)** 视图：查看 `hot-context` 工作焦点、`trails.log` 路由日志、`Field Notes` 与拓扑图谱，并支持周期性轻量体检。 |
+| **多角色群聊与任务图** | 用自然语言创建角色分工，在任务图中跟踪状态，无依赖步骤按 DAG 波次执行（`dependsOn`），支持暂停、插话纠偏与续跑。 |
+| **长对话分段与前缀缓存** | 冻结静态系统前缀、按预算切段生成交接棒、按需加载工具 Schema。实测数据与测量边界见[联合技术报告](./paper/SOP_Tedcub_Technical_Report_CN.md)。 |
+| **三档本地权限与定时** | 新房间默认**只读**，可按房切至**审批执行**（敏感操作人工确认并附只读 AI 风险说明）或**全自动**（仅硬拦截删盘与删根目录）。权限同步透传给 `codex-cli` / `claude-cli` / `opencode-cli`。内置 SQLite 定时与防休眠。 |
+| **可选局域网手机端** | 默认关闭，按需在同 Wi-Fi / Tailscale / 自建隧道下通过二维码与 6 位码配对手机浏览器，支持中英切换。 |
+| **测试级免费网关（可选）** | 支持一键配置第三方免费网关（`ZenGate` / `9Router`）作体验测试；日常干活建议接回自己的 CLI、API 或 Ollama。 |
+
+## 适合谁 / 目前还缺什么
+
+- **适合：** 已经在用 `Claude Code`、`Codex`、`OpenCode`、`agy` 或本地 `Ollama`，想用桌面聊天界面统一管理本地纯文本记忆（`SOP.md` + SQLite）的个人开发者。
+- **不适合：** 需要多人托管协作 SaaS、企业 SSO 审计，或指望软件里开箱自带整套垂直行业模板的场景。
+- **目前局限：**
+  - 处于早期 `v0.1.x` 阶段，主要由单人维护。
+  - `agy` 多账号钥匙串切换目前仅支持 macOS。
+  - 内置的免费网关（`ZenGate` / `9Router`）属于不稳定的第三方测试通道，不适合生产任务。
+  - [技术报告](./paper/SOP_Tedcub_Technical_Report_CN.md) 中的实测数据来自作者自己的工作流与硬件，实际效果会随模型与任务形态变化。
 
 <details>
 <summary><strong>近期重要版本演进（v0.1.1 – v0.1.51）</strong></summary>
@@ -377,42 +379,8 @@ Tedcub 软件本体死守极简内核、绝不硬塞行业模板；所有真实�
 
 ## 相关生态、贡献者与开源协议
 
-- **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页学术版](https://hooosberg.com/sop/report/?utm_source=tedcub&utm_medium=readme) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [可复现基准脚本 (`paper/`)](./paper)）
-- **底层协议、具身兄弟仓与配套执行端**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（工作流契约、`trails.log` 避坑路由、6 层抗投毒治理与断点续跑规范） · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot)（真物理 MuJoCo 具身智能工作台与三赛道基准 · [产品页](https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme)） · [**AgentLimb**](https://agentlimb.com/?utm_source=tedcub&utm_medium=readme)（[GitHub](https://github.com/hooosberg/AgentLimb)，MIT 开源浏览器 MCP 插件） · [**Tedcub 中文官网**](https://tedcub.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme) · [**AI 自动化实战课（¥549 合集）**](https://hooosberg.com/courses/?utm_source=tedcub&utm_medium=readme)
-- **专属离线本地模型（`Tedcub-9B`）**：[**`hooosberg/tedcub-9b`**](https://github.com/hooosberg/tedcub-9b)（[Hugging Face 权重](https://huggingface.co/hooosberg/tedcub-9b)，Apache-2.0）— 基于 `Qwen/Qwen3.5-9B`（`bf16` LoRA → `Q4_K_M` GGUF，`5.43 GiB`）针对 Tedcub 完整长骨架、`SOP.md`（`run.yaml` / `trails.log`）与 `AgentLimb` 工具调用专项微调（`num_ctx 16384`，16 GB Apple Silicon 实测约占 5 GB 显存），一键运行：`ollama run hf.co/hooosberg/tedcub-9b:Q4_K_M`。
-- **同作者生态项目与桌面工具**：
-  <table>
-    <tr>
-      <td width="25%" align="center" valign="top">
-        <a href="https://github.com/hooosberg/tedcub-robot">
-          <img src="https://raw.githubusercontent.com/hooosberg/tedcub-robot/main/docs/assets/tedcub-robot-icon.png" alt="Tedcub Robot" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://github.com/hooosberg/tedcub-robot">Tedcub Robot</a></strong> · <a href="https://hooosberg.com/apps/tedcub-robot/?utm_source=tedcub&utm_medium=readme">产品页</a><br />
-        <sub>基于 <code>SOP.md</code> 的真物理 MuJoCo 具身智能实验工作台（Apache-2.0）。</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
-          <img src="https://needlevox.hooosberg.com/product-icons/needlevox.png" alt="轻声说 NeedleVox" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://needlevox.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">轻声说 NeedleVox</a></strong> · <a href="https://github.com/hooosberg/NeedleVox-App">GitHub</a><br />
-        <sub>Vibe Coding 极速离线 Mac 语音录入工具（~4 MB 本机运行）。</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
-          <img src="https://leantake.hooosberg.com/product-icons/leantake.png" alt="恰录 LeanTake" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://leantake.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">恰录 LeanTake</a></strong> · <a href="https://github.com/hooosberg/LeanTake-App">GitHub</a><br />
-        <sub>零等待 Mac 轻量录屏与免费虚拟摄像头工具（4.6 MB）。</sub>
-      </td>
-      <td width="25%" align="center" valign="top">
-        <a href="https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">
-          <img src="https://trekreel.hooosberg.com/product-icons/trekreel.png" alt="途影 TrekReel" width="60" height="60" />
-        </a><br />
-        <strong><a href="https://trekreel.hooosberg.com/zh?utm_source=tedcub&utm_medium=readme">途影 TrekReel</a></strong> · <a href="https://github.com/hooosberg/TrekReel">GitHub</a><br />
-        <sub>4 色 3D 打印地形浮雕、GPX 路线海报与 4K 轨迹电影工作台。</sub>
-      </td>
-    </tr>
-  </table>
+- **联合技术报告（v3.1）**：[《当程序性长期记忆遇上有界上下文经济学：`SOP.md` 与 `Tedcub` 的双向协同设计》](./paper/SOP_Tedcub_Technical_Report_CN.md)（[English](./paper/SOP_Tedcub_Technical_Report_EN.md) · [网页版](https://hooosberg.com/sop/report/) · [Zenodo DOI: `10.5281/zenodo.25184179`](https://doi.org/10.5281/zenodo.25184179) · [基准脚本 (`paper/`)](./paper)）
+- **相关开源项目**：[**SOP.md**](https://github.com/hooosberg/SOP.md)（纯文本工作流契约与衰减路由规范，MIT） · [**AgentLimb**](https://github.com/hooosberg/AgentLimb)（本地 Chrome MCP 桥接，MIT） · [**Tedcub Robot**](https://github.com/hooosberg/tedcub-robot)（MuJoCo 具身工作台，Apache-2.0） · [**Tedcub-9B**](https://github.com/hooosberg/tedcub-9b)（[Hugging Face](https://huggingface.co/hooosberg/tedcub-9b)，Apache-2.0 `Qwen3.5-9B` 微调权重，供本地 Ollama 调用）。
 - **贡献者致谢**：特别感谢 [**xin (@q5146242431)**](https://github.com/q5146242431)（[PR #1](https://github.com/hooosberg/tedcub/pull/1)）、[**Mason (@korrachung)**](https://github.com/korrachung)（[Issue #2](https://github.com/hooosberg/tedcub/issues/2)、[Issue #4](https://github.com/hooosberg/tedcub/issues/4)）与 [**Beton (@Beton99)**](https://github.com/Beton99)（[Issue #5](https://github.com/hooosberg/tedcub/issues/5)）。
   <p>
     <a href="https://github.com/hooosberg"><img src="https://github.com/hooosberg.png?size=64" width="44" height="44" alt="hooosberg" /></a>
