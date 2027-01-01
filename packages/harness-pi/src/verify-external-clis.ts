@@ -15,6 +15,11 @@ import {
 function writeMockScript(dir: string, filename: string, body: string): string {
   const full = path.join(dir, filename);
   fs.writeFileSync(full, `#!/usr/bin/env node\n${body}\n`, { mode: 0o755 });
+  if (process.platform === "win32") {
+    const cmdPath = full.replace(/\.mjs$/i, ".cmd");
+    fs.writeFileSync(cmdPath, `@echo off\r\n"${process.execPath}" "${full}" %*\r\n`, "utf8");
+    return cmdPath;
+  }
   return full;
 }
 
