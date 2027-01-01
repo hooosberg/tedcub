@@ -19,9 +19,11 @@ import {
   type AgyAccountsPublicState,
 } from "../api";
 import {
+  findDuplicateAgyEmailSlots,
   formatAgyCheckedTime,
   formatAgyPct,
   formatAgyResetShort,
+  getAgyAccountEmail,
   getAgyQuotaBarClass,
   getAgyQuotaTextClass,
   isAgyUsageMissingOrStale,
@@ -41,7 +43,7 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
   const [loading, setLoading] = useState(true);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const [notice, setNotice] = useState<{ kind: "ok" | "warn" | "error"; text: string } | null>(null);
 
   // Rename inline state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -292,12 +294,22 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
         setLoginSession(null);
         setLoginCode("");
         setLoginOpen(false);
-        setNotice({
-          kind: "ok",
-          text: isZh
-            ? `账号登录成功${res.email ? `（${res.email}）` : ""}`
-            : `Signed in${res.email ? ` (${res.email})` : ""}`,
-        });
+        if (res.duplicateOf?.length) {
+          const dupNames = res.duplicateOf.map((d) => d.label).join(isZh ? "、" : ", ");
+          setNotice({
+            kind: "warn",
+            text: isZh
+              ? `授权完成，但邮箱 ${res.email || ""} 与「${dupNames}」重复，两槽位共享同一份额度。如需绑定其他账号，请点「重登」并在无痕窗口或切换 Google 账号后授权。`
+              : `Signed in as ${res.email || ""}, which duplicates "${dupNames}" (shares one quota). Click Reauth and sign in via an incognito window or switch Google account.`,
+          });
+        } else {
+          setNotice({
+            kind: "ok",
+            text: isZh
+              ? `账号登录成功${res.email ? `（${res.email}）` : ""}`
+              : `Signed in${res.email ? ` (${res.email})` : ""}`,
+          });
+        }
       }
     } catch (err) {
       const msg = String((err as Error)?.message || err);
@@ -385,7 +397,9 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
           className={`rounded-lg px-2.5 py-1.5 text-[10.5px] ${
             notice.kind === "ok"
               ? "border border-emerald-200/80 bg-emerald-50/80 text-emerald-800"
-              : "border border-rose-200/80 bg-rose-50/80 text-rose-800"
+              : notice.kind === "warn"
+                ? "border border-amber-200/90 bg-amber-50/90 text-amber-800"
+                : "border border-rose-200/80 bg-rose-50/80 text-rose-800"
           }`}
         >
           {notice.text}
@@ -401,6 +415,8 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
           const otherWeeklyPct = formatAgyPct(otherWeekly);
           const otherFiveHourPct = formatAgyPct(otherFiveHour);
           const checkedLabel = formatAgyCheckedTime(acct.usage?.checkedAt, isZh);
+          const acctEmail = getAgyAccountEmail(acct);
+          const duplicateSlots = findDuplicateAgyEmailSlots(acct, state.accounts);
           const isEditing = editingId === acct.id;
           const isRefreshingThis = refreshingId === "__all__" || refreshingId === acct.id;
 
@@ -466,10 +482,18 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
                         {isZh ? "系统默认" : "Default"}
                       </span>
                     )}
+                    {duplicateSlots.length > 0 && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[9.5px] font-semibold text-amber-800">
+                        {isZh ? "同邮箱" : "Duplicate"}
+                      </span>
+                    )}
                   </div>
-                  <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
-                    {acct.email ||
-                      acct.usage?.email ||
+                  <div
+                    className={`mt-0.5 truncate font-mono text-[10px] ${
+                      duplicateSlots.length > 0 ? "text-amber-700" : "text-slate-500"
+                    }`}
+                  >
+                    {acctEmail ||
                       (acct.usage?.signedIn === false
                         ? isZh
                           ? "未登录"
@@ -482,6 +506,13 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
                             ? "点击刷新获取邮箱与额度"
                             : "Click Refresh to fetch email & quota")}
                   </div>
+                  {duplicateSlots.length > 0 && (
+                    <div className="mt-0.5 text-[9.5px] leading-snug text-amber-700">
+                      {isZh
+                        ? `与「${duplicateSlots.map((d) => d.label).join("、")}」共享同一额度，请点「重登」并在无痕窗口或切换 Google 账号后授权。`
+                        : `Shares quota with ${duplicateSlots.map((d) => d.label).join(", ")}. Click Reauth and switch Google account in browser.`}
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
@@ -536,7 +567,11 @@ export const AgyAccountsSection: React.FC<AgyAccountsSectionProps> = ({
               </div>
 
               {(weekly || fiveHour) && (
-                <div className="mt-2 grid grid-cols-2 gap-2 text-[10px]">
+                <div
+                  className={`mt-2 grid gap-2 text-[10px] ${
+                    fiveHour && weekly ? "grid-cols-2" : "grid-cols-1"
+                  }`}
+                >
                   {fiveHour && (
                     <div>
                       <div className="flex items-center justify-between text-slate-500">

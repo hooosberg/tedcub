@@ -30,8 +30,10 @@ import {
   type ChatAttachment,
   type HealthInfo,
   type LlmProviderMode,
+  type MultiAccountProviderId,
   type PermissionProfilePreset,
   type Persona,
+  type ProviderAccountsPublicState,
   type ProviderModulePublicState,
   type RoomAuthState,
   type SopHubSnapshot,
@@ -50,13 +52,19 @@ import { shellBridge, type NativePickedLocalPathItem } from "../shell-bridge";
 import { computeScrollIntoContainerTop } from "../utils/room-status";
 import {
   buildAgyAccountTooltip,
+  findDuplicateAgyEmailSlots,
   formatAgyPct,
+  getAgyAccountEmail,
   getAgyQuotaBadgeClass,
   getAgyQuotaBarClass,
   getAgyQuotaTextClass,
   isAgyUsageMissingOrStale,
   resolveAgyQuotaPool,
 } from "../utils/agy-quota";
+import {
+  findDuplicateAccountsByIdentity,
+  isMultiAccountProviderId,
+} from "../utils/account-identity";
 import { PersonaAvatar } from "./PersonaAvatar";
 
 const MAX_TEXTAREA_HEIGHT_PX = 180;
@@ -359,6 +367,10 @@ export function ChatComposer({
   const [refreshingAgyQuota, setRefreshingAgyQuota] = useState(false);
   const [agySwitchHint, setAgySwitchHint] = useState<string | null>(null);
   const agyRefreshingRef = useRef(false);
+  const [providerAccountsMap, setProviderAccountsMap] = useState<
+    Partial<Record<MultiAccountProviderId, ProviderAccountsPublicState>>
+  >({});
+  const [switchingProviderAcct, setSwitchingProviderAcct] = useState(false);
   const ollamaPullAbortRef = useRef<AbortController | null>(null);
 
   const handleRefreshAgyQuota = async (accountId?: string) => {
@@ -401,6 +413,59 @@ export function ChatComposer({
       window.removeEventListener("tedcub:agy-accounts-changed", onChanged);
     };
   }, []);
+
+  useEffect(() => {
+    let active = true;
+    const syncAllProviderAccounts = async () => {
+      try {
+        const res = await api.getAllProviderAccounts();
+        if (active && res.ok && res.states) setProviderAccountsMap(res.states);
+      } catch {
+        // non-fatal
+      }
+    };
+    void syncAllProviderAccounts();
+    const onProviderAccountsChanged = (e: Event) => {
+      const detail = (
+        e as CustomEvent<{ provider: MultiAccountProviderId; state: ProviderAccountsPublicState }>
+      ).detail;
+      if (detail?.provider && detail.state) {
+        setProviderAccountsMap((prev) => ({ ...prev, [detail.provider]: detail.state }));
+      } else {
+        void syncAllProviderAccounts();
+      }
+    };
+    window.addEventListener("tedcub:provider-accounts-changed", onProviderAccountsChanged);
+    return () => {
+      active = false;
+      window.removeEventListener("tedcub:provider-accounts-changed", onProviderAccountsChanged);
+    };
+  }, []);
+
+  const handleQuickSwitchProviderAccount = async (
+    provider: MultiAccountProviderId,
+    accountId: string,
+  ) => {
+    if (switchingProviderAcct || providerAccountsMap[provider]?.activeAccountId === accountId) {
+      return;
+    }
+    setSwitchingProviderAcct(true);
+    try {
+      const res = await api.setActiveProviderAccount(provider, accountId);
+      if (res.ok && res.state) {
+        setProviderAccountsMap((prev) => ({ ...prev, [provider]: res.state }));
+        window.dispatchEvent(
+          new CustomEvent("tedcub:provider-accounts-changed", {
+            detail: { provider, state: res.state },
+          }),
+        );
+      }
+    } catch {
+      // non-fatal
+    } finally {
+      setSwitchingProviderAcct(false);
+    }
+  };
 
   const handleQuickSwitchAgyAccount = async (accountId: string) => {
     if (switchingAgyAccount || agyAccountsState?.activeAccountId === accountId) return;
@@ -1710,6 +1775,11 @@ export function ChatComposer({
                               const pool = resolveAgyQuotaPool(acct, viewingAgyModelId);
                               const fivePct = formatAgyPct(pool.fiveHour);
                               const weekPct = formatAgyPct(pool.weekly);
+                              const acctEmail = getAgyAccountEmail(acct);
+                              const duplicateSlots = findDuplicateAgyEmailSlots(
+                                acct,
+                                agyAccountsState.accounts,
+                              );
                               const isCurrent = acct.id === agyAccountsState.activeAccountId;
                               const canSwitch =
                                 Boolean(agyAccountsState.supported) &&
@@ -1718,9 +1788,11 @@ export function ChatComposer({
                               const rowClass = `w-full rounded-lg border px-2 py-1.5 text-left transition ${
                                 isCurrent
                                   ? "border-emerald-300/80 bg-emerald-50/55"
-                                  : canSwitch
-                                    ? "border-slate-200/80 bg-slate-50/70 hover:bg-slate-100"
-                                    : "border-slate-200/80 bg-slate-50/70"
+                                  : duplicateSlots.length > 0
+                                    ? "border-amber-200/90 bg-amber-50/40 hover:bg-amber-50/70"
+                                    : canSwitch
+                                      ? "border-slate-200/80 bg-slate-50/70 hover:bg-slate-100"
+                                      : "border-slate-200/80 bg-slate-50/70"
                               }`;
                               const rowBody = (
                                 <>
@@ -1730,6 +1802,11 @@ export function ChatComposer({
                                         <Check className="h-2.5 w-2.5 shrink-0 text-emerald-600" />
                                       )}
                                       <span className="truncate">{acct.label}</span>
+                                      {duplicateSlots.length > 0 && (
+                                        <span className="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[8.5px] font-semibold leading-none text-amber-800">
+                                          {isZh ? "同账号" : "Dup"}
+                                        </span>
+                                      )}
                                     </span>
                                     {fivePct || weekPct ? (
                                       <span className="flex shrink-0 items-center gap-2 font-mono text-[9.5px] tabular-nums">
@@ -1768,28 +1845,43 @@ export function ChatComposer({
                                       </span>
                                     )}
                                   </div>
+                                  {acctEmail && (
+                                    <div
+                                      className={`mt-0.5 truncate font-mono text-[9px] leading-tight ${
+                                        duplicateSlots.length > 0
+                                          ? "text-amber-700"
+                                          : "text-slate-400"
+                                      }`}
+                                    >
+                                      {acctEmail}
+                                    </div>
+                                  )}
                                   {(pool.fiveHour || pool.weekly) && (
-                                    <div className="mt-1 grid grid-cols-2 gap-1.5">
-                                      <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
-                                        {pool.fiveHour && (
+                                    <div
+                                      className={`mt-1 grid gap-1.5 ${
+                                        pool.fiveHour && pool.weekly ? "grid-cols-2" : "grid-cols-1"
+                                      }`}
+                                    >
+                                      {pool.fiveHour && (
+                                        <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
                                           <div
                                             className={`h-full rounded-full transition-all ${getAgyQuotaBarClass(pool.fiveHour.remainingFraction)}`}
                                             style={{
                                               width: `${Math.max(2, Math.round(pool.fiveHour.remainingFraction * 100))}%`,
                                             }}
                                           />
-                                        )}
-                                      </div>
-                                      <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
-                                        {pool.weekly && (
+                                        </div>
+                                      )}
+                                      {pool.weekly && (
+                                        <div className="h-1 overflow-hidden rounded-full bg-slate-200/80">
                                           <div
                                             className={`h-full rounded-full transition-all ${getAgyQuotaBarClass(pool.weekly.remainingFraction)}`}
                                             style={{
                                               width: `${Math.max(2, Math.round(pool.weekly.remainingFraction * 100))}%`,
                                             }}
                                           />
-                                        )}
-                                      </div>
+                                        </div>
+                                      )}
                                     </div>
                                   )}
                                 </>
@@ -1800,7 +1892,12 @@ export function ChatComposer({
                                   type="button"
                                   disabled={switchingAgyAccount}
                                   onClick={() => void handleQuickSwitchAgyAccount(acct.id)}
-                                  title={buildAgyAccountTooltip(acct, viewingAgyModelId, isZh)}
+                                  title={buildAgyAccountTooltip(
+                                    acct,
+                                    viewingAgyModelId,
+                                    isZh,
+                                    agyAccountsState.accounts,
+                                  )}
                                   className={`${rowClass} disabled:opacity-50`}
                                 >
                                   {rowBody}
@@ -1808,7 +1905,12 @@ export function ChatComposer({
                               ) : (
                                 <div
                                   key={acct.id}
-                                  title={buildAgyAccountTooltip(acct, viewingAgyModelId, isZh)}
+                                  title={buildAgyAccountTooltip(
+                                    acct,
+                                    viewingAgyModelId,
+                                    isZh,
+                                    agyAccountsState.accounts,
+                                  )}
                                   className={rowClass}
                                 >
                                   {rowBody}
@@ -1818,6 +1920,113 @@ export function ChatComposer({
                           </div>
                         </div>
                       )}
+
+                    {isMultiAccountProviderId(viewingModuleId) &&
+                      (() => {
+                        const pState = providerAccountsMap[viewingModuleId];
+                        if (!pState || pState.accounts.length === 0) return null;
+                        const hasAnyIdentity = pState.accounts.some(
+                          (a) => Boolean(a.identityDisplay || a.maskedKey || a.email),
+                        );
+                        if (pState.accounts.length < 2 && !hasAnyIdentity) return null;
+                        const isApi = pState.kind === "api";
+                        return (
+                          <div className="mb-1.5 border-b border-slate-100 px-1 pb-1.5">
+                            <div className="mb-1 flex items-center justify-between gap-1 px-1 text-[10px] text-slate-400">
+                              <span className="truncate">
+                                {isApi
+                                  ? isZh
+                                    ? "API 密钥配置"
+                                    : "API Key Profiles"
+                                  : isZh
+                                    ? "账号切换"
+                                    : "Accounts"}
+                              </span>
+                            </div>
+                            <div className="space-y-1">
+                              {pState.accounts.map((acct) => {
+                                const duplicates = findDuplicateAccountsByIdentity(
+                                  acct,
+                                  pState.accounts,
+                                  (item) => item.identityKey,
+                                );
+                                const isCurrent = acct.id === pState.activeAccountId;
+                                const canSwitch = pState.accounts.length >= 2 && !isCurrent;
+                                const displayId =
+                                  acct.identityDisplay || acct.maskedKey || acct.email;
+                                const rowClass = `w-full rounded-lg border px-2 py-1.5 text-left transition ${
+                                  isCurrent
+                                    ? "border-emerald-300/80 bg-emerald-50/55"
+                                    : duplicates.length > 0
+                                      ? "border-amber-200/90 bg-amber-50/40 hover:bg-amber-50/70"
+                                      : canSwitch
+                                        ? "border-slate-200/80 bg-slate-50/70 hover:bg-slate-100"
+                                        : "border-slate-200/80 bg-slate-50/70"
+                                }`;
+                                const inner = (
+                                  <>
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="flex min-w-0 items-center gap-1 text-[10.5px] font-medium text-slate-700">
+                                        {isCurrent && (
+                                          <Check className="h-2.5 w-2.5 shrink-0 text-emerald-600" />
+                                        )}
+                                        <span className="truncate">{acct.label}</span>
+                                        {duplicates.length > 0 && (
+                                          <span className="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[8.5px] font-semibold leading-none text-amber-800">
+                                            {isApi
+                                              ? isZh
+                                                ? "同密钥"
+                                                : "Dup"
+                                              : isZh
+                                                ? "同账号"
+                                                : "Dup"}
+                                          </span>
+                                        )}
+                                      </span>
+                                      {!isApi && acct.usage?.signedIn === false && (
+                                        <span className="shrink-0 text-[9.5px] text-slate-400">
+                                          {isZh ? "未登录" : "Signed out"}
+                                        </span>
+                                      )}
+                                    </div>
+                                    {displayId && (
+                                      <div
+                                        className={`mt-0.5 truncate font-mono text-[9px] leading-tight ${
+                                          duplicates.length > 0
+                                            ? "text-amber-700"
+                                            : "text-slate-400"
+                                        }`}
+                                      >
+                                        {displayId}
+                                      </div>
+                                    )}
+                                  </>
+                                );
+                                return canSwitch ? (
+                                  <button
+                                    key={acct.id}
+                                    type="button"
+                                    disabled={switchingProviderAcct}
+                                    onClick={() =>
+                                      void handleQuickSwitchProviderAccount(
+                                        viewingModuleId,
+                                        acct.id,
+                                      )
+                                    }
+                                    className={`${rowClass} disabled:opacity-50`}
+                                  >
+                                    {inner}
+                                  </button>
+                                ) : (
+                                  <div key={acct.id} className={rowClass}>
+                                    {inner}
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                     {viewingModuleState && !viewingModuleState.available && (
                       <div className="mb-1.5 rounded-xl bg-amber-50 px-2.5 py-1.5 text-[10.5px] leading-snug text-amber-800">

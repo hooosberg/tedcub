@@ -29,9 +29,11 @@ import {
   type PermissionProfilePreset,
 } from "@chat-sop/harness-auth";
 import {
+  addCliAccountSlot,
   cancelAgyAccountLogin,
   ChatSopEngine,
   configureAgyAccountsStore,
+  configureProviderAccountsStore,
   CoreCapabilitiesManager,
   CoreHealthMonitor,
   countDispatchesToday,
@@ -40,21 +42,33 @@ import {
   disposeIdleAgyAcpDaemons,
   disposePendingAgyAccountLogins,
   getAgyAccountsPublicState,
+  getAllProviderAccountsPublicStates,
+  getApiAccountProfileSecret,
   getPiCapabilitiesSnapshot,
+  getProviderAccountsPublicState,
   handleTedcubMcpRequestAsync,
   hasDispatchDailyOverrideToday,
   IosSimulatorPluginManager,
+  isApiMultiAccountProvider,
+  isCliMultiAccountProvider,
   isManagerRoom,
+  isMultiAccountProvider,
   processGuard,
   refreshAgyAccountUsage,
   refreshExternalCliModels,
+  refreshProviderAccounts,
   removeAgyAccount,
+  removeProviderAccount,
   resourceGate,
   setActiveAgyAccount,
+  setActiveProviderAccount,
   startAgyAccountLogin,
   stopAllManagedServicesSync,
   submitAgyAccountLoginCode,
+  syncActiveApiProfileFromModule,
   updateAgyAccountLabel,
+  updateProviderAccountLabel,
+  upsertApiAccountProfile,
   type CoreCapabilityId,
   type EngineMode,
 } from "@chat-sop/harness-pi";
@@ -104,8 +118,8 @@ function readAppVersionMeta(): {
   repoUrl?: string;
 } {
   let name = "Tedcub";
-  let version = "0.1.51";
-  let build = "059";
+  let version = "0.1.52";
+  let build = "060";
   let coreVersion: string | undefined;
   let extensionVersion: string | undefined;
   let avatarUrl: string | undefined;
@@ -525,6 +539,7 @@ kernel.onScheduledTasksChanged(() => {
   sleepGuard.sync();
 });
 configureAgyAccountsStore({ dataDir: defaultDataDir });
+configureProviderAccountsStore({ dataDir: defaultDataDir });
 const iosSimulatorPlugin = new IosSimulatorPluginManager({ dataDir: defaultDataDir });
 engine.setIosSimulatorPlugin(iosSimulatorPlugin);
 const studioExtensions = createStudioExtensions();
@@ -638,6 +653,13 @@ app.use("/api/*", async (c, next) => {
     }
   }
   const method = c.req.method.toUpperCase();
+  // Reject cross-site simple HTML form POSTs (e.g. text/plain, application/x-www-form-urlencoded) before JSON handlers parse them.
+  if (method === "POST" || method === "PUT" || method === "PATCH") {
+    const ct = (c.req.header("content-type") ?? "").trim().toLowerCase();
+    if (ct && (ct.startsWith("text/plain") || ct.startsWith("application/x-www-form-urlencoded"))) {
+      return c.json({ error: "Unsupported Content-Type; use application/json" }, 415);
+    }
+  }
   const isMutatingUserApi =
     (method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE") &&
     reqPath !== "/api/lan/login" &&
@@ -1890,6 +1912,19 @@ app.get("/api/artifacts/raw", (c) => {
     return c.json({ error: "文件体积超出内置预览上限" }, 413);
   }
   const mime = ARTIFACT_MIME_MAP[ext] || "application/octet-stream";
+  const isActiveMarkup =
+    ext === ".svg" || ext === ".svgz" || ext === ".xml" || ext === ".xhtml";
+  const isHtmlDoc = ext === ".html" || ext === ".htm";
+  const downloadName = path.basename(absPath).replace(/["\r\n]/g, "_");
+  const extraSecurityHeaders: Record<string, string> = {};
+  if (isActiveMarkup) {
+    // Prevent active SVG/XML/XHTML scripts from running on Tedcub's loopback origin.
+    extraSecurityHeaders["Content-Security-Policy"] =
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:; sandbox";
+    extraSecurityHeaders["Content-Disposition"] = `attachment; filename="${downloadName}"`;
+  } else if (isHtmlDoc) {
+    extraSecurityHeaders["Content-Security-Policy"] = "sandbox allow-scripts allow-forms";
+  }
 
   // Support HTTP Byte-Range requests so WKWebView / Safari <video> & <audio> players stream and scrub smoothly
   const rangeHeader = c.req.header("range");
@@ -1917,6 +1952,7 @@ app.get("/api/artifacts/raw", (c) => {
             "Content-Length": String(chunkLen),
             "X-Content-Type-Options": "nosniff",
             "Cache-Control": "no-store",
+            ...extraSecurityHeaders,
           },
         });
       }
@@ -1929,8 +1965,8 @@ app.get("/api/artifacts/raw", (c) => {
   c.header("Content-Length", String(buf.length));
   c.header("X-Content-Type-Options", "nosniff");
   c.header("Cache-Control", "no-store");
-  if (ext === ".html" || ext === ".htm") {
-    c.header("Content-Security-Policy", "sandbox allow-scripts allow-forms");
+  for (const [k, v] of Object.entries(extraSecurityHeaders)) {
+    c.header(k, v);
   }
   return c.body(buf);
 });
@@ -4330,6 +4366,17 @@ app.patch("/api/config/llm/modules/:id", async (c) => {
     apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
     models: Array.isArray(body.models) ? body.models.map(String) : undefined,
   });
+  if (isApiMultiAccountProvider(id)) {
+    const persistedSlot = engine.getPersistedModulesSnapshot()[id];
+    if (persistedSlot) {
+      syncActiveApiProfileFromModule(id, {
+        baseUrl: persistedSlot.baseUrl,
+        apiKey: persistedSlot.apiKey,
+        defaultModel: persistedSlot.defaultModel,
+        models: persistedSlot.models,
+      });
+    }
+  }
   const effective = engine.getLlmPublicConfig();
   const fbCfg = engine.getPersistedFallbackConfig();
   savePersistedLlmConfig({
@@ -4554,6 +4601,199 @@ app.post("/api/agy-accounts/login/cancel", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { sessionId?: string };
   const res = cancelAgyAccountLogin(String(body.sessionId || ""));
   return c.json({ ok: true, ...res });
+});
+
+// ==================== Unified Multi-Account Profiles (CLIs & Direct APIs) ====================
+
+function syncApiModuleSeed(provider: string): void {
+  if (!isApiMultiAccountProvider(provider)) return;
+  const mod = engine.getPersistedModulesSnapshot()[provider];
+  if (mod && (mod.apiKey || mod.baseUrl)) {
+    syncActiveApiProfileFromModule(provider, {
+      baseUrl: mod.baseUrl,
+      apiKey: mod.apiKey,
+      defaultModel: mod.defaultModel,
+      models: mod.models,
+    });
+  }
+}
+
+async function applyActiveApiProfile(provider: "gemini-robotics" | "openai-compatible"): Promise<void> {
+  const secret = getApiAccountProfileSecret(provider);
+  if (!secret || (!secret.apiKey && !secret.baseUrl)) return;
+  await engine.updateProviderModule(provider, {
+    ...(secret.baseUrl !== undefined ? { baseUrl: secret.baseUrl } : {}),
+    ...(secret.apiKey !== undefined ? { apiKey: secret.apiKey } : {}),
+    ...(secret.defaultModel !== undefined ? { defaultModel: secret.defaultModel } : {}),
+    ...(secret.models !== undefined ? { models: secret.models } : {}),
+  });
+  const effective = engine.getLlmPublicConfig();
+  const fbCfg = engine.getPersistedFallbackConfig();
+  savePersistedLlmConfig({
+    mode: effective.mode,
+    baseUrl: effective.baseUrl || undefined,
+    model: effective.model,
+    modules: engine.getPersistedModulesSnapshot(),
+    fallbackModule: fbCfg.fallbackModule,
+  });
+}
+
+app.get("/api/provider-accounts", (c) => {
+  syncApiModuleSeed("gemini-robotics");
+  syncApiModuleSeed("openai-compatible");
+  return c.json({ ok: true, states: getAllProviderAccountsPublicStates() });
+});
+
+app.get("/api/provider-accounts/:provider", async (c) => {
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  syncApiModuleSeed(provider);
+  const shouldRefresh = c.req.query("refresh") === "1";
+  try {
+    const state =
+      shouldRefresh && isCliMultiAccountProvider(provider)
+        ? await refreshProviderAccounts(provider, c.req.query("accountId")?.trim() || undefined)
+        : getProviderAccountsPublicState(provider);
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/provider-accounts/:provider/refresh", async (c) => {
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string };
+  try {
+    const state = await refreshProviderAccounts(
+      provider,
+      typeof body.accountId === "string" && body.accountId.trim() ? body.accountId.trim() : undefined,
+    );
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/provider-accounts/:provider/slots", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can manage accounts" }, 403);
+  }
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as {
+    id?: string;
+    label?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    defaultModel?: string;
+    models?: string[];
+    setActive?: boolean;
+  };
+  try {
+    if (isCliMultiAccountProvider(provider)) {
+      const res = addCliAccountSlot(provider, typeof body.label === "string" ? body.label : undefined);
+      return c.json({ ok: true, ...res });
+    }
+    syncApiModuleSeed(provider);
+    const res = upsertApiAccountProfile(provider, {
+      id: typeof body.id === "string" ? body.id : undefined,
+      label: typeof body.label === "string" ? body.label : undefined,
+      baseUrl: typeof body.baseUrl === "string" ? body.baseUrl : undefined,
+      apiKey: typeof body.apiKey === "string" ? body.apiKey : undefined,
+      defaultModel: typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+      models: Array.isArray(body.models) ? body.models.map(String) : undefined,
+      setActive: Boolean(body.setActive),
+    });
+    if (res.account.isDefault) {
+      await applyActiveApiProfile(provider);
+    }
+    return c.json({
+      ok: true,
+      ...res,
+      modules: engine.getModulesPublicState(),
+      llm: engine.getLlmPublicConfig(),
+    });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.post("/api/provider-accounts/:provider/active", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can switch accounts" }, 403);
+  }
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  const body = (await c.req.json().catch(() => ({}))) as { accountId?: string };
+  const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
+  if (!accountId) {
+    return c.json({ ok: false, error: "Missing accountId" }, 400);
+  }
+  try {
+    const state = setActiveProviderAccount(provider, accountId);
+    if (isApiMultiAccountProvider(provider)) {
+      await applyActiveApiProfile(provider);
+    }
+    const activeTurnCount = activeTurnHub.listRunningRoomIds().length + engine.getActiveTurnCount();
+    return c.json({
+      ok: true,
+      state,
+      deferredToNextTurn: activeTurnCount > 0,
+      activeTurnCount,
+      ...(isApiMultiAccountProvider(provider)
+        ? { modules: engine.getModulesPublicState(), llm: engine.getLlmPublicConfig() }
+        : {}),
+    });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.patch("/api/provider-accounts/:provider/:id", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can rename accounts" }, 403);
+  }
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  const id = c.req.param("id");
+  const body = (await c.req.json().catch(() => ({}))) as { label?: string };
+  try {
+    const state = updateProviderAccountLabel(provider, id, String(body.label || ""));
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
+});
+
+app.delete("/api/provider-accounts/:provider/:id", async (c) => {
+  if (!isLocalDesktopRequest(c)) {
+    return c.json({ ok: false, error: "Only desktop localhost can remove accounts" }, 403);
+  }
+  const provider = c.req.param("provider");
+  if (!isMultiAccountProvider(provider)) {
+    return c.json({ ok: false, error: `Unsupported multi-account provider: ${provider}` }, 400);
+  }
+  const id = c.req.param("id");
+  try {
+    const state = removeProviderAccount(provider, id);
+    if (isApiMultiAccountProvider(provider)) {
+      await applyActiveApiProfile(provider);
+    }
+    return c.json({ ok: true, state });
+  } catch (err: any) {
+    return c.json({ ok: false, error: String(err?.message || err) }, 400);
+  }
 });
 
 app.post("/api/config/llm/modules/:id/install", async (c) => {

@@ -214,7 +214,9 @@ export function isLoopbackHostHeader(hostHeader: string | undefined | null): boo
 
 export function isLoopbackOriginHeader(originHeader: string | undefined | null): boolean {
   const raw = (originHeader ?? "").trim();
-  if (!raw || raw === "null") return true;
+  if (!raw) return true;
+  // Reject opaque "null" Origin (spoofable via <meta name="referrer" content="no-referrer"> form POST / sandboxed iframe).
+  if (raw.toLowerCase() === "null") return false;
   return /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(raw);
 }
 
@@ -227,6 +229,7 @@ export function isDirectLoopbackRequest(params: {
   remoteAddress: string | undefined | null;
   hostHeader?: string | null;
   originHeader?: string | null;
+  secFetchSite?: string | null;
   getHeader?: (name: string) => string | undefined | null;
 }): boolean {
   if (!isLoopbackRemoteAddress(params.remoteAddress)) return false;
@@ -238,6 +241,10 @@ export function isDirectLoopbackRequest(params: {
       }
     }
   }
+  const fetchSite = (params.secFetchSite ?? params.getHeader?.("sec-fetch-site") ?? "")
+    .trim()
+    .toLowerCase();
+  if (fetchSite === "cross-site") return false;
   if (!isLoopbackHostHeader(params.hostHeader)) return false;
   if (!isLoopbackOriginHeader(params.originHeader)) return false;
   return true;

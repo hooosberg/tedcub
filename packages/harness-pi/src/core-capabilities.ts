@@ -1128,7 +1128,7 @@ export class CoreCapabilitiesManager {
         docsUrl: appdom.docsUrl,
         ready: appdomReady,
         reason: !appdomPlatformSupported
-          ? "当前操作系统暂不支持 AppDOM 原生视觉探针（需 macOS 14+）"
+          ? "当前操作系统暂不支持 AppDOM 原生视觉探针（需 macOS 14+ 或 Windows 10/11）"
           : appdomOwner === "none"
             ? appdom.missing?.length
               ? `检测到不完整的 AppDOM 扩展目录（缺少组件：${appdom.missing.join(", ")}）`
@@ -1281,7 +1281,7 @@ export class CoreCapabilitiesManager {
     if (!this.adapter.appdomSupported) {
       return {
         ok: false,
-        text: "当前操作系统暂不支持 AppDOM 视觉桌面驱动（需 macOS 14+）。",
+        text: "当前操作系统暂不支持 AppDOM 视觉桌面驱动（需 macOS 14+ 或 Windows 10/11）。",
       };
     }
     if (!this.config.appdomControlEnabled) {

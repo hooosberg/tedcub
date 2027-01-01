@@ -23,6 +23,7 @@ import {
 import { useAppPreferences } from "../preferences";
 import { shellBridge } from "../shell-bridge";
 import { AgyAccountsSection } from "./AgyAccountsSection";
+import { ProviderAccountsSection } from "./ProviderAccountsSection";
 import {
   extractLlmSettingsFormSnapshot,
   shouldSeedLlmSettingsForm,
@@ -1023,6 +1024,11 @@ export function LlmSettingsDialog({
                     {isZh ? "保存并开启渠道" : "Save & Enable"}
                   </button>
                 </div>
+                <ProviderAccountsSection
+                  provider="openai-compatible"
+                  isZh={isZh}
+                  onSwitched={() => void onRefreshHealth?.()}
+                />
               </div>
             ) : !available ? (
               <div className="space-y-2.5 rounded-xl border border-amber-200/80 bg-amber-50/60 p-2.5">
@@ -1442,6 +1448,16 @@ export function LlmSettingsDialog({
                 )}
 
                 {id === "gemini-cli" && <AgyAccountsSection isZh={isZh} />}
+                {(id === "claude-cli" ||
+                  id === "codex-cli" ||
+                  id === "opencode-cli" ||
+                  id === "gemini-robotics") && (
+                  <ProviderAccountsSection
+                    provider={id}
+                    isZh={isZh}
+                    onSwitched={() => void onRefreshHealth?.()}
+                  />
+                )}
 
                 {thisGatewayInstall && (
                   <div className="overflow-hidden rounded-xl border border-slate-800/85 bg-[#0d1117] text-slate-100">

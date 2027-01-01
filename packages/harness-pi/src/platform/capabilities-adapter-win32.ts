@@ -31,7 +31,7 @@ export const win32CapabilitiesPlatformAdapter: CapabilitiesPlatformAdapter = {
   label: "Windows",
   cuaExecutableName: "cua-driver.exe",
   cuaCompanionFiles: WIN32_CUA_COMPANION_FILES,
-  appdomSupported: false,
+  appdomSupported: true,
   hideChildConsoleWindow: true,
   defaultBrowserHint: {
     zh: "Microsoft Edge（edge://extensions）或 Chrome（chrome://extensions）",
@@ -98,7 +98,11 @@ export const win32CapabilitiesPlatformAdapter: CapabilitiesPlatformAdapter = {
         ];
     const probeCandidates = manifestOverrides?.probeBinary
       ? [path.join(dir, manifestOverrides.probeBinary)]
-      : [path.join(dir, "bin", "appdom-probe.exe")];
+      : [
+          path.join(dir, "runtime", "native", "win32", "bin", "appdom-probe.exe"),
+          path.join(dir, "native", "win32", "bin", "appdom-probe.exe"),
+          path.join(dir, "bin", "appdom-probe.exe"),
+        ];
     const mcpScriptPath = mcpCandidates.find((p) => fs.existsSync(p)) || null;
     const probeBinaryPath = probeCandidates.find((p) => fs.existsSync(p)) || null;
     const missing: string[] = [];

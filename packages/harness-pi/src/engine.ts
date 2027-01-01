@@ -3116,18 +3116,31 @@ export class ChatSopEngine {
     }
 
     const customSlot = this.moduleConfigs["openai-compatible"];
+    const previousBaseUrl = (
+      patch.mode === "openai-compatible"
+        ? customSlot?.baseUrl || this.llmConfig.baseUrl
+        : this.llmConfig.baseUrl
+    )?.trim();
     const nextBaseUrl =
       patch.baseUrl !== undefined
         ? patch.baseUrl.trim()
-        : patch.mode === "openai-compatible"
-          ? customSlot?.baseUrl || this.llmConfig.baseUrl
-          : this.llmConfig.baseUrl;
+        : previousBaseUrl;
+    const originChanged = (() => {
+      if (!patch.baseUrl || !previousBaseUrl || !nextBaseUrl) return false;
+      try {
+        return new URL(previousBaseUrl).origin !== new URL(nextBaseUrl).origin;
+      } catch {
+        return previousBaseUrl !== nextBaseUrl;
+      }
+    })();
     let nextApiKey =
       patch.apiKey !== undefined && patch.apiKey.trim() !== ""
         ? patch.apiKey.trim()
-        : patch.mode === "openai-compatible"
-          ? customSlot?.apiKey || this.llmConfig.apiKey
-          : this.llmConfig.apiKey;
+        : originChanged
+          ? ""
+          : patch.mode === "openai-compatible"
+            ? customSlot?.apiKey || this.llmConfig.apiKey
+            : this.llmConfig.apiKey;
     if (patch.mode === "openai-compatible" && !nextApiKey && isLoopbackUrl(nextBaseUrl)) {
       nextApiKey = "local-no-key";
     }

@@ -296,7 +296,7 @@ export function getAgyAccountsPublicState(): AgyAccountsPublicState {
       label: a.label,
       isDefault: a.id === (supported ? cfg.activeAccountId : DEFAULT_AGY_ACCOUNT_ID),
       isBuiltIn: Boolean(a.isBuiltIn || a.id === DEFAULT_AGY_ACCOUNT_ID),
-      email: a.email || a.usage?.email,
+      email: a.usage?.email || a.email,
       isolatedHome: a.isolatedHome,
       createdAt: a.createdAt,
       usage: a.usage,
@@ -550,7 +550,9 @@ export async function resolveAgyAccountEnv(
       : getActiveAgyAccountId();
 
   if (!isAgyMultiAccountSupported() || effectiveId === DEFAULT_AGY_ACCOUNT_ID) {
-    return { env: { ...baseEnv }, accountId: DEFAULT_AGY_ACCOUNT_ID };
+    const cleanEnv: NodeJS.ProcessEnv = { ...baseEnv, HOME: defaultRealHome() };
+    delete cleanEnv.TEDCUB_AGY_ACCOUNT_ID;
+    return { env: cleanEnv, accountId: DEFAULT_AGY_ACCOUNT_ID };
   }
 
   const record = getAgyAccountById(effectiveId);
@@ -698,7 +700,11 @@ export async function refreshAgyAccountUsage(
       try {
         const resolved =
           acct.id === DEFAULT_AGY_ACCOUNT_ID || !acct.isolatedHome
-            ? { env: { ...process.env } }
+            ? (() => {
+                const cleanEnv: NodeJS.ProcessEnv = { ...process.env, HOME: defaultRealHome() };
+                delete cleanEnv.TEDCUB_AGY_ACCOUNT_ID;
+                return { env: cleanEnv };
+              })()
             : await (async () => {
                 syncIsolatedHomeSymlinks(acct.isolatedHome!);
                 await ensureAgyAccountKeychainUnlocked(acct.id, acct.isolatedHome!, true);
@@ -992,6 +998,7 @@ export async function submitAgyAccountLoginCode(
   ok: true;
   accountId: string;
   email?: string;
+  duplicateOf?: Array<{ id: string; label: string }>;
   state: AgyAccountsPublicState;
 }> {
   const session = activeLoginSessions.get(sessionId);
@@ -1083,10 +1090,22 @@ export async function submitAgyAccountLoginCode(
   }
   saveConfig({ ...cfg, accounts: nextAccounts });
 
+  const normalizedEmail = usage.email?.trim().toLowerCase();
+  const duplicateOf = normalizedEmail
+    ? nextAccounts
+        .filter((a) => {
+          if (a.id === accountId) return false;
+          const otherEmail = (a.usage?.email || a.email || "").trim().toLowerCase();
+          return Boolean(otherEmail && otherEmail === normalizedEmail);
+        })
+        .map((a) => ({ id: a.id, label: a.label }))
+    : [];
+
   return {
     ok: true,
     accountId,
     email: usage.email,
+    ...(duplicateOf.length > 0 ? { duplicateOf } : {}),
     state: getAgyAccountsPublicState(),
   };
 }

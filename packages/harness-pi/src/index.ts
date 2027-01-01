@@ -30,6 +30,7 @@ export {
   isDaemonTaintingRpcError,
 } from "./agy-acp-client.js";
 export * from "./agy-accounts.js";
+export * from "./provider-accounts.js";
 export * from "./gemini-cli.js";
 export * from "./external-cli.js";
 export * from "./external-cli-models.js";

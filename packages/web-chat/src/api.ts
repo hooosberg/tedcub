@@ -3052,6 +3052,7 @@ export const api = {
       ok: boolean;
       accountId: string;
       email?: string;
+      duplicateOf?: Array<{ id: string; label: string }>;
       state: AgyAccountsPublicState;
     }>("/api/agy-accounts/login/submit", {
       method: "POST",
@@ -3063,6 +3064,80 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ sessionId }),
     }),
+
+  // Unified multi-account management for claude-cli / codex-cli / opencode-cli / direct APIs
+  getAllProviderAccounts: () =>
+    jsonFetch<{ ok: boolean; states: Record<MultiAccountProviderId, ProviderAccountsPublicState> }>(
+      "/api/provider-accounts",
+    ),
+
+  getProviderAccounts: (provider: MultiAccountProviderId, refresh = false) =>
+    jsonFetch<{ ok: boolean; state: ProviderAccountsPublicState }>(
+      `/api/provider-accounts/${encodeURIComponent(provider)}${refresh ? "?refresh=1" : ""}`,
+    ),
+
+  refreshProviderAccounts: (provider: MultiAccountProviderId, accountId?: string) =>
+    jsonFetch<{ ok: boolean; state: ProviderAccountsPublicState }>(
+      `/api/provider-accounts/${encodeURIComponent(provider)}/refresh`,
+      {
+        method: "POST",
+        body: JSON.stringify(accountId ? { accountId } : {}),
+      },
+    ),
+
+  upsertProviderAccountSlot: (
+    provider: MultiAccountProviderId,
+    payload: {
+      id?: string;
+      label?: string;
+      baseUrl?: string;
+      apiKey?: string;
+      defaultModel?: string;
+      models?: string[];
+      setActive?: boolean;
+    },
+  ) =>
+    jsonFetch<{
+      ok: boolean;
+      state: ProviderAccountsPublicState;
+      account: ProviderAccountPublic;
+      duplicateOf?: Array<{ id: string; label: string }>;
+    }>(`/api/provider-accounts/${encodeURIComponent(provider)}/slots`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  setActiveProviderAccount: (provider: MultiAccountProviderId, accountId: string) =>
+    jsonFetch<{
+      ok: boolean;
+      state: ProviderAccountsPublicState;
+      deferredToNextTurn: boolean;
+      activeTurnCount: number;
+    }>(`/api/provider-accounts/${encodeURIComponent(provider)}/active`, {
+      method: "POST",
+      body: JSON.stringify({ accountId }),
+    }),
+
+  updateProviderAccountLabel: (
+    provider: MultiAccountProviderId,
+    accountId: string,
+    label: string,
+  ) =>
+    jsonFetch<{ ok: boolean; state: ProviderAccountsPublicState }>(
+      `/api/provider-accounts/${encodeURIComponent(provider)}/${encodeURIComponent(accountId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({ label }),
+      },
+    ),
+
+  removeProviderAccount: (provider: MultiAccountProviderId, accountId: string) =>
+    jsonFetch<{ ok: boolean; state: ProviderAccountsPublicState }>(
+      `/api/provider-accounts/${encodeURIComponent(provider)}/${encodeURIComponent(accountId)}`,
+      {
+        method: "DELETE",
+      },
+    ),
 
   getRoomGoal: (roomId: string) =>
     jsonFetch<{ goal: RoomGoal | null; events: GoalEvent[] }>(
@@ -3131,6 +3206,51 @@ export interface AgyAccountLoginStartResult {
   authUrl: string;
   status: "awaiting_code";
   createdAt: string;
+}
+
+export type MultiAccountProviderId =
+  | "claude-cli"
+  | "codex-cli"
+  | "opencode-cli"
+  | "gemini-robotics"
+  | "openai-compatible";
+
+export interface ProviderAccountUsage {
+  signedIn: boolean;
+  checkedAt: string;
+  email?: string;
+  accountId?: string;
+  authMethod?: string;
+  identityDisplay?: string;
+  identityKey?: string;
+  error?: string;
+}
+
+export interface ProviderAccountPublic {
+  id: string;
+  label: string;
+  isDefault: boolean;
+  isBuiltIn: boolean;
+  kind: "cli" | "api";
+  createdAt: string;
+  isolatedDir?: string;
+  loginCommand?: string;
+  baseUrl?: string;
+  hasApiKey?: boolean;
+  maskedKey?: string;
+  defaultModel?: string;
+  models?: string[];
+  email?: string;
+  identityDisplay?: string;
+  identityKey?: string;
+  usage?: ProviderAccountUsage;
+}
+
+export interface ProviderAccountsPublicState {
+  provider: MultiAccountProviderId;
+  kind: "cli" | "api";
+  activeAccountId: string;
+  accounts: ProviderAccountPublic[];
 }
 
 export type GoalState =

@@ -20,6 +20,7 @@ import {
   processGuard,
   resolvePlatformSpawn,
 } from "./process-guard.js";
+import { resolveExternalCliAccountEnv } from "./provider-accounts.js";
 
 export type GenericExternalCliProvider = Exclude<ExternalCliPluginId, "gemini-cli">;
 
@@ -614,6 +615,7 @@ export async function runExternalCliTurn(
 
   const cwd = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : os.homedir();
   const rawSessionId = unwrapScopedSessionId(provider, opts.existingSessionId);
+  const resolvedAccount = resolveExternalCliAccountEnv(provider);
   const { args, stdinText, authSummary } = buildCliInvocation(provider, {
     model: opts.model,
     prompt: opts.prompt,
@@ -621,6 +623,9 @@ export async function runExternalCliTurn(
     cwd,
     authPolicy: opts.authPolicy,
   });
+  if (provider === "opencode-cli" && resolvedAccount.isIsolated && !args.includes("--standalone")) {
+    args.splice(1, 0, "--standalone");
+  }
 
   const timeouts = resolveTurnTimeouts({
     timeoutMs: opts.timeoutMs,
@@ -1067,7 +1072,7 @@ export async function runExternalCliTurn(
       windowsVerbatimArguments: launch.windowsVerbatimArguments,
       windowsHide: true,
       env: {
-        ...process.env,
+        ...resolvedAccount.env,
         NO_COLOR: "1",
         FORCE_COLOR: "0",
       },

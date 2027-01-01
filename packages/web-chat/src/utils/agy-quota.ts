@@ -1,4 +1,5 @@
 import type { AgyAccountPublic, AgyQuotaBucket, AgyQuotaGroup } from "../api";
+import { findDuplicateAccountsByIdentity } from "./account-identity";
 
 export const AGY_QUOTA_STALE_MS = 5 * 60_000;
 
@@ -145,15 +146,36 @@ export function getAgyQuotaBadgeClass(fraction: number): string {
   return "bg-emerald-50 text-emerald-700";
 }
 
+export function getAgyAccountEmail(account: AgyAccountPublic): string | undefined {
+  const email = (account.usage?.email || account.email || "").trim();
+  return email || undefined;
+}
+
+export function findDuplicateAgyEmailSlots(
+  account: AgyAccountPublic,
+  allAccounts: AgyAccountPublic[],
+): AgyAccountPublic[] {
+  return findDuplicateAccountsByIdentity(account, allAccounts, getAgyAccountEmail);
+}
+
 export function buildAgyAccountTooltip(
   account: AgyAccountPublic,
   modelId: string | null | undefined,
   isZh: boolean,
+  allAccounts?: AgyAccountPublic[],
 ): string {
   const pool = resolveAgyQuotaPool(account, modelId);
-  const parts: string[] = [
-    `${account.label}${account.email ? ` (${account.email})` : ""}`,
-  ];
+  const email = getAgyAccountEmail(account);
+  const parts: string[] = [`${account.label}${email ? ` (${email})` : ""}`];
+  const duplicates = allAccounts ? findDuplicateAgyEmailSlots(account, allAccounts) : [];
+  if (duplicates.length > 0) {
+    const names = duplicates.map((d) => d.label).join(isZh ? "、" : ", ");
+    parts.push(
+      isZh
+        ? `⚠ 与「${names}」为同一 Google 账号，共享同一份额度`
+        : `⚠ Same Google account as ${names} (shares one quota)`,
+    );
+  }
   const fivePct = formatAgyPct(pool.fiveHour);
   const weekPct = formatAgyPct(pool.weekly);
   const poolLabel = pool.isThirdPartyPool ? "Claude / GPT" : "Gemini";
