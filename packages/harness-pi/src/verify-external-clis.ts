@@ -97,6 +97,7 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
     CODEX_CLI_BIN: process.env.CODEX_CLI_BIN,
     OPENCODE_CLI_BIN: process.env.OPENCODE_CLI_BIN,
   };
+  let kernel: SopKernel | null = null;
 
   try {
     process.env.CLAUDE_CLI_BIN = mockClaude;
@@ -223,7 +224,7 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
 
     // B. End-to-end ChatSopEngine integration with segment session persistence
     const dataDir = path.join(tmpDir, "data");
-    const kernel = new SopKernel({
+    kernel = new SopKernel({
       dataDir,
       rolloverSoftTokenLimit: 12000,
       rolloverWindowTurns: 6,
@@ -283,6 +284,8 @@ out({ type: "step_finish", sessionID: sid, part: { tokens: { input: 95, output: 
     else process.env.CODEX_CLI_BIN = prevEnv.CODEX_CLI_BIN;
     if (prevEnv.OPENCODE_CLI_BIN === undefined) delete process.env.OPENCODE_CLI_BIN;
     else process.env.OPENCODE_CLI_BIN = prevEnv.OPENCODE_CLI_BIN;
+    kernel?.dispose();
+    kernel = null;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
